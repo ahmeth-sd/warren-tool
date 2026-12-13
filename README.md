@@ -2,7 +2,7 @@
 
 Kişisel kullanım için **local-first** yatırım araştırma ve teknik analiz uygulaması.
 
-**Güncel Durum (2026-12-13):** M1.2 — Provider & Sync tamamlandı. Sıradaki aşama: M2 — Technical Analysis Engine.
+**Güncel Durum (2026-12-13):** M2 — Technical Analysis Engine tamamlandı. Sıradaki aşama: M3 — Frontend Dashboard.
 
 - Mimari ve dokümantasyon: [ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Ürün kararları (ADR): [DECISIONS.md](docs/DECISIONS.md)
@@ -81,7 +81,21 @@ Notlar:
 - 2026-12-13 geçici DB denetiminde düz aday sembollerle SMH, SPY, QQQ, NVDA, AAPL ve MSFT eşleşti; VWRA, VUAA, CSPX ve VWCE Yahoo tarafından tanınmadığı için doğrulanmamış/açık mapping olarak kaldı. Bu mapping'ler düzeltilip metadata + tarihsel veriyle doğrulanmadan senkronizasyona açılmaz.
 - Eşzamanlı sync koruması tek süreç (localhost MVP) içindir; çok süreçli dağıtımda süreçler arası kilit sağlamaz.
 
-### 5. Test ve Kalite Kontrolleri
+### 5. Teknik Analiz Endpoint'i (M2)
+
+Saklı günlük (`1d`) barlardan deterministik snapshot üretir; bu endpoint sync veya provider çağrısı tetiklemez. Önce M1.2 adımlarıyla veriyi senkronize edin, ardından:
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/api/instruments/{instrument_id}/analysis"
+```
+
+- İndikatörler (ham OHLC üzerinde, `adj_close` kullanılmaz — [D-001](docs/DECISIONS.md#d-001-fiyat-düzeltme-politikası-auto_adjustfalse)): SMA 20/50/200, EMA 12/26/50, RSI 14 (Wilder), MACD 12/26/9, Bollinger Bands 20/2 (popülasyon standart sapması), ATR 14 (Wilder). Yöntemler snapshot içindeki `methods` alanında kayıtlıdır ([D-007](docs/DECISIONS.md#d-007-m2-teknik-analiz-motoru-yöntemleri)).
+- `last_close`, saklı son günlük barın kapanışıdır (gün sonu/gecikmeli veri); canlı fiyat değildir.
+- Veri yeterliliği: 0 barda `insufficient`, 1–199 barda `partial`, 200+ barda `sufficient`. Hazır olmayan indikatörler `null` döner ve `warnings` alanında kodlu uyarılar bulunur; yalnızca `1wk` barları varsa günlük analiz `insufficient` olur.
+- Destek/direnç, son 250 günlük barda 5/5 pivot + tolerans kümelemesiyle bölge olarak hesaplanır; snapshot fiyata en yakın 3 destek ve 3 direnç bölgesini içerir.
+- Snapshot (`schema_version: 1.0.0`), enstrüman kimliği, kaynak sağlayıcı, gecikme notu, yöntem/parametre kayıtları ve üretim zamanını taşır; ileride AI raporlarında aynı sözleşme kullanılacaktır.
+
+### 6. Test ve Kalite Kontrolleri
 ```powershell
 cd backend
 uv run pytest

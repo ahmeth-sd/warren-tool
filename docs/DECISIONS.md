@@ -46,11 +46,24 @@ Onaylanmış kararlar burada kayıtlıdır. Gerçek bir teknik çelişki veya ye
 - **Durum:** Onaylandı.
 - **Karar:** Geliştirme **M0 → M5** aşamalı planına göre yürütülür ([ROADMAP.md](ROADMAP.md)). Her aşama önceki aşamanın kabul kriterleri ve testleri tamamlanmadan kapatılmaz.
 
+## D-007: M2 Teknik Analiz Motoru Yöntemleri
+- **Durum:** Onaylandı (M2 uygulaması; O-003 kapatılır).
+- **Karar:**
+  - Hesaplamalar saf Python ile yapılır; pandas/NumPy/SciPy doğrudan bağımlılığı eklenmez (yfinance'in dolaylı bağımlılıkları analiz katmanında kullanılmaz). İmzalar dizi tabanlı olduğu için ileride aynı sözleşmeyle değiştirilebilir.
+  - Seri: SMA 20/50/200, EMA 12/26/50 (EMA20 dahil değil), RSI 14 (Wilder), MACD 12/26/9, Bollinger Bands 20/2 (popülasyon standart sapması), ATR 14 (Wilder).
+  - EMA ilk değeri ilk `n` kapanışın SMA'sıdır; sonraki adımlarda `k = 2/(n+1)`. RSI ilk ortalamaları ilk 14 delta'dan alır; ATR ilk değeri ilk 14 True Range'in ortalamasıdır (ilk TR ikinci barda). MACD signal, MACD line serisinin SMA-seed EMA'sıdır (line ilk 26. barda, signal/histogram ilk 34. barda geçerli).
+  - RSI kenar durumları: kayıp yok + kazanç var → 100; kazanç yok + kayıp var → 0; ikisi de yok → 50.
+  - Hesap girdisi ham OHLC'dir (D-001); `adj_close` kullanılmaz. Hesap sırasında yuvarlama yapılmaz; yalnızca snapshot oluşturulurken 6 ondalığa yuvarlanır. Hesaplamalar nedenseldir (look-ahead yok); yetersiz geçmişte değer `null` + kodlu uyarı döner, geçersiz period gibi programcı hataları `ValueError` üretir.
+  - Girdi doğrulaması analiz katmanındadır: NaN/±inf kabul edilmez; OHLC değerleri finite ve pozitif olmalı, high/low ilişkileri tutarlı olmalı, `volume` (varsa) finite, negatif olmayan bir tamsayı ve `adj_close` (varsa) finite/pozitif olmalıdır. İhlal açık `ValueError` üretir ve snapshot üretilmez (service bunu `AnalysisValidationError` olarak bağlamıyla yükseltir, route 500 döner). Normal akışta M1 normalizasyonu aynı invariantları ingestion'da zaten garanti ettiği için davranış değişmez; koruma, DB bozulması/bypass senaryosuna karşıdır.
+  - Destek/direnç: 5/5 kesin pivotlar (plato pivot sayılmaz, sağ 5 bar oluşmadan pivot onaylanmaz), son 250 günlük bar, tolerans `max(fiyat × %1, ATR14 × 0.5)`, ayrı high/low kümelemesi; bölge alanları `zone_low/zone_high/level/touches/strength/last_touch_date` (`strength = touches`). Detector önem sırası: touches ↓, son dokunuş ↓, uzaklık ↑, level ↑. Snapshot fiyata en yakın 3 destek + 3 direnç içerir. Kümeleme toleransı, aday pivotun **o anki küme ortalamasına** mesafesine göre değerlendirilir ve ortalama her eklemede yeniden hesaplanır; bu zincirleme davranış nedeniyle bir bölgenin genişliği (`zone_high - zone_low`) nominal toleransı aşabilir. Tolerans bir bağlantı eşiğidir, küme çapı garantisi değildir; gerçek genişlik bölge alanlarından okunur.
+  - Snapshot tek kanonik sürümlü Pydantic sözleşmesidir (`schema_version: 1.0.0`); `/api/instruments/{id}/analysis` yalnızca saklı `1d` barları okur, provider/sync çağırmaz. `last_close` saklı son günlük barın kapanışıdır, canlı fiyat değildir.
+  - Veri yeterliliği: 0 bar `insufficient`, 1–199 bar `partial`, 200+ bar `sufficient`. İndikatörler tüm saklı günlük geçmişi kullanır; S/R son 250 barla sınırlıdır.
+
 ---
 
 ## Açık Teknik Kararlar (`OPEN QUESTION`)
 Aşağıdaki detaylar M0–M4 arasında ilgili aşamaya girmeden netleştirilecektir:
 1. **O-001 (M1 — Split Politikası):** `yfinance` `auto_adjust=False` kullanıldığında geçmiş split'ler nedeniyle grafikte kopukluk olursa, sadece bilgilendirme/yeniden senkronizasyon mu yapılacağı yoksa ayrı split faktörü uygulanıp uygulanmayacağı (`PENDING VALIDATION`: M1 sağlayıcı testi sonrası kesinleşecek).
 2. **O-002 (M1 — Sağlayıcı Rate-Limit & Cooldown):** Manuel yenileme butonu için minimum bekleme süresi (varsayım: enstrüman başına 30–60 sn cooldown).
-3. **O-003 (M2 — Varsayılan İndikatör ve D/D Parametreleri):** SMA (`20, 50, 200`), EMA (`12, 20, 26, 50`), RSI (`14`), MACD (`12, 26, 9`), BB (`20, 2`), ATR (`14`) ve destek/direnç pivot pencere/kümeleme toleransının ilk sürüm varsayılanları.
+3. **O-003 (M2 — Varsayılan İndikatör ve D/D Parametreleri):** **Kapatıldı** — bkz. [D-007](#d-007-m2-teknik-analiz-motoru-yöntemleri). EMA20 kapsam dışı bırakıldı; EMA serisi 12/26/50'dir.
 4. **O-004 (M4 — Gemini Varsayılan Modeli ve Rapor JSON Şeması):** Hız/maliyet dengesine göre `.env.example` içine konulacak başlangıç model adı (`PENDING VALIDATION` — M4'te Context7 ile doğrulanacak).
