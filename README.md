@@ -37,7 +37,15 @@ Geliştirme ortamında şemayı sıfırlamak için (veriler silinir):
 uv run alembic downgrade base
 ```
 
-### 4. Backend Sunucusunu Başlatma
+### 4. Başlangıç Enstrümanları, Sembol Doğrulama ve Manuel Sync (M1.2)
+`yfinance` bağımlılığı `backend/pyproject.toml` içinde tanımlıdır; `uv sync` ile kurulur. Migrasyonlardan sonra başlangıçtaki 10 enstrümanı ve sağlayıcı eşlemelerini idempotent şekilde seed edin:
+```powershell
+cd backend
+uv run python -m app.db.seed
+```
+Seed, tüm mapping'leri `is_verified=False` olarak oluşturur. Hiçbir mapping varsayımla doğrulanmış sayılmaz; senkronizasyon yalnızca aktif enstrüman ve doğrulanmış mapping ile çalışır.
+
+Backend sunucusunu başlatın:
 ```powershell
 cd backend
 uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
@@ -46,6 +54,30 @@ uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 Sağlık kontrolleri:
 - Liveness: `http://127.0.0.1:8000/api/health`
 - Readiness (DB): `http://127.0.0.1:8000/api/health/ready`
+
+Önce `GET http://127.0.0.1:8000/api/instruments` ile enstrüman ID'lerini alın. Bir mapping'i sağlayıcı metadata'sı ve kısa tarihsel örnekle doğrulamak için (`{instrument_id}` yerine gerçek ID yazın):
+```powershell
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/api/instruments/{instrument_id}/mappings/yfinance/verify"
+```
+
+Manuel senkronizasyon ve veri okuma örnekleri:
+```powershell
+# Günlük sync (6 saatlik cache geçerliyse sağlayıcı çağrılmaz)
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/api/instruments/{instrument_id}/sync?timeframe=1d"
+
+# Haftalık sync + cache bypass
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/api/instruments/{instrument_id}/sync?timeframe=1wk&refresh=true"
+
+# Saklanan barlar ve son sync durumu
+Invoke-RestMethod "http://127.0.0.1:8000/api/instruments/{instrument_id}/bars?timeframe=1d&limit=500"
+Invoke-RestMethod "http://127.0.0.1:8000/api/instruments/{instrument_id}/sync-state?timeframe=1d"
+```
+
+Notlar:
+- Varsayılan cache TTL'i 6 saattir; `refresh=true` cache'i atlar. Provider hatasında mevcut barlar korunur ve `SyncState` `failed` olarak işaretlenir.
+- Yahoo Finance haftalık barları Pazartesi etiketiyle döndürür; uygulama aynı haftanın günlük barlarından gerçek son işlem gününü bulur, haftalık OHLCV değerlerini değiştirmeden `bar_date`'i günceller.
+- 2026-12-13 geçici DB denetiminde düz aday sembollerle SMH, SPY, QQQ, NVDA, AAPL ve MSFT eşleşti; VWRA, VUAA, CSPX ve VWCE Yahoo tarafından tanınmadığı için doğrulanmamış/açık mapping olarak kaldı. Bu mapping'ler düzeltilip metadata + tarihsel veriyle doğrulanmadan senkronizasyona açılmaz.
+- Eşzamanlı sync koruması tek süreç (localhost MVP) içindir; çok süreçli dağıtımda süreçler arası kilit sağlamaz.
 
 ### 5. Test ve Kalite Kontrolleri
 ```powershell
