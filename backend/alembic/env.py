@@ -1,0 +1,59 @@
+"""Alembic environment configured from application settings."""
+
+from logging.config import fileConfig
+
+from alembic import context
+from app.core.config import get_settings
+from app.db import models  # noqa: F401
+from app.db.base import Base
+from app.db.session import create_db_engine
+
+config = context.config
+
+if config.config_file_name is not None:
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
+
+target_metadata = Base.metadata
+
+
+def _database_url() -> str:
+    """Return the application database URL from settings."""
+    return get_settings().database_url
+
+
+def run_migrations_offline() -> None:
+    """Run migrations without a live database connection."""
+    context.configure(
+        url=_database_url(),
+        target_metadata=target_metadata,
+        literal_binds=True,
+        dialect_opts={"paramstyle": "named"},
+        compare_type=True,
+    )
+
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+def run_migrations_online() -> None:
+    """Run migrations against a live database using the app engine factory."""
+    connectable = create_db_engine(_database_url())
+    try:
+        with connectable.connect() as connection:
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata,
+                compare_type=True,
+                render_as_batch=connection.dialect.name == "sqlite",
+            )
+
+            with context.begin_transaction():
+                context.run_migrations()
+    finally:
+        connectable.dispose()
+
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    run_migrations_online()
