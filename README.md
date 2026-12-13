@@ -2,6 +2,8 @@
 
 Kişisel kullanım için **local-first** yatırım araştırma ve teknik analiz uygulaması.
 
+**Güncel Durum (2026-12-13):** M1.2 — Provider & Sync tamamlandı. Sıradaki aşama: M2 — Technical Analysis Engine.
+
 - Mimari ve dokümantasyon: [ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Ürün kararları (ADR): [DECISIONS.md](docs/DECISIONS.md)
 - Yol haritası: [ROADMAP.md](docs/ROADMAP.md)
