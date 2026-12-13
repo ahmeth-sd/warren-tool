@@ -1,0 +1,1 @@
+"""MarketScope AI backend package."""
