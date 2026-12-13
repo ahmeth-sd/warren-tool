@@ -9,7 +9,7 @@ Kişisel kullanım için **local-first** yatırım araştırma ve teknik analiz 
 
 ---
 
-## Yerel Geliştirme Kurulumu (Backend — M0.1b)
+## Yerel Geliştirme Kurulumu (Backend)
 
 ### Önkoşullar
 - `uv` (Python 3.12+ otomatik yönetilir)
@@ -25,7 +25,19 @@ cd backend
 uv sync
 ```
 
-### 3. Backend Sunucusunu Başlatma
+### 3. Veritabanı Migrasyonları
+Alembic, veritabanı adresini `.env` içindeki `DATABASE_URL` üzerinden okur; varsayılan değer `sqlite:///./data/marketscope.db`'dir.
+```powershell
+cd backend
+uv run alembic upgrade head
+uv run alembic current
+```
+Geliştirme ortamında şemayı sıfırlamak için (veriler silinir):
+```powershell
+uv run alembic downgrade base
+```
+
+### 4. Backend Sunucusunu Başlatma
 ```powershell
 cd backend
 uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
@@ -35,7 +47,7 @@ Sağlık kontrolleri:
 - Liveness: `http://127.0.0.1:8000/api/health`
 - Readiness (DB): `http://127.0.0.1:8000/api/health/ready`
 
-### 4. Test ve Kalite Kontrolleri
+### 5. Test ve Kalite Kontrolleri
 ```powershell
 cd backend
 uv run pytest
