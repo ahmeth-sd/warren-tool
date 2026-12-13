@@ -42,3 +42,39 @@ uv run pytest
 uv run ruff check .
 uv run ruff format --check .
 ```
+
+---
+
+## Yerel Geliştirme Kurulumu (Frontend — M0.2)
+
+### Önkoşullar
+- Node.js `>=20.19.0` (doğrulanan sürüm: `v24.10.0`) ve npm `>=10.0.0`
+
+### 1. Ortam Dosyasını Hazırlama (Opsiyonel)
+Varsayılan olarak Vite geliştirme sunucusu `/api` isteklerini `http://127.0.0.1:8000` adresindeki FastAPI backend'ine proxy ile yönlendirir (`CORS` ayarı gerekmez). Farklı bir adres kullanmak için:
+```powershell
+Copy-Item frontend/.env.example frontend/.env
+```
+
+### 2. Bağımlılıkları Kurma
+```powershell
+cd frontend
+npm install
+```
+
+### 3. Geliştirme Sunucusunu Başlatma
+Önce backend'i `http://127.0.0.1:8000` üzerinde başlatın, ardından ayrı terminalde:
+```powershell
+cd frontend
+npm run dev
+```
+Tarayıcı adresi: `http://127.0.0.1:5173`
+
+### 4. Test, Lint, Type-Check ve Build
+```powershell
+cd frontend
+npm test
+npm run lint
+npm run typecheck
+npm run build
+```
