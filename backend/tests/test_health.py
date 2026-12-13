@@ -55,5 +55,14 @@ def test_readiness_returns_503_when_database_check_fails(
 
 
 def test_tests_do_not_touch_default_user_database(client: TestClient) -> None:
+    default_db = Path("data/marketscope.db")
+    existed_before = default_db.exists()
+    stat_before = default_db.stat() if existed_before else None
+
     client.get("/api/health/ready")
-    assert not Path("data/marketscope.db").exists()
+
+    assert default_db.exists() is existed_before
+    if stat_before is not None:
+        stat_after = default_db.stat()
+        assert stat_after.st_size == stat_before.st_size
+        assert stat_after.st_mtime_ns == stat_before.st_mtime_ns
