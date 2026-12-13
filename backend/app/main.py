@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from fastapi import FastAPI
 
+from app.api.routes.analysis import router as analysis_router
 from app.api.routes.health import router as health_router
 from app.api.routes.instruments import router as instruments_router
 from app.core.config import Settings, get_settings
@@ -58,6 +59,7 @@ def create_app(
     application.state.settings = resolved_settings
     application.include_router(health_router, prefix="/api")
     application.include_router(instruments_router, prefix="/api")
+    application.include_router(analysis_router, prefix="/api")
     return application
 
 
