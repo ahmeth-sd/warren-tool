@@ -1,0 +1,354 @@
+"""Tests for the market data sync service and cache behavior."""
+
+import threading
+from datetime import date, datetime, timedelta
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.time import utc_now_naive
+from app.db.models import Instrument, InstrumentProviderMapping, OHLCVBar, SyncState
+from app.providers.base import EmptyProviderDataError, ProviderBar
+from app.services.instruments import seed_initial_instruments
+from app.services.sync import (
+    MarketDataSyncService,
+    SyncInProgressError,
+    SyncInstrumentInactiveError,
+    SyncMappingNotVerifiedError,
+    SyncProviderError,
+    SyncValidationError,
+)
+from tests.support import FakeProvider, make_bar
+
+
+class Clock:
+    """Mutable clock for deterministic cache tests."""
+
+    def __init__(self, value: datetime) -> None:
+        self.value = value
+
+    def __call__(self) -> datetime:
+        return self.value
+
+    def advance(self, **kwargs: float) -> None:
+        self.value += timedelta(**kwargs)
+
+
+@pytest.fixture()
+def sync_setup(
+    migrated_database: tuple[sessionmaker[Session], str],
+) -> tuple[sessionmaker[Session], int]:
+    """Seed instruments and verify the AAPL mapping."""
+    factory, _ = migrated_database
+    with factory() as session:
+        seed_initial_instruments(session)
+        instrument = session.scalar(select(Instrument).where(Instrument.symbol == "AAPL"))
+        assert instrument is not None
+        mapping = session.scalar(
+            select(InstrumentProviderMapping).where(
+                InstrumentProviderMapping.instrument_id == instrument.id
+            )
+        )
+        assert mapping is not None
+        mapping.is_verified = True
+        mapping.verified_at = utc_now_naive()
+        session.commit()
+        instrument_id = instrument.id
+    return factory, instrument_id
+
+
+def _bars(factory: sessionmaker[Session]) -> list[OHLCVBar]:
+    with factory() as session:
+        return list(session.scalars(select(OHLCVBar).order_by(OHLCVBar.bar_date)).all())
+
+
+def _state(factory: sessionmaker[Session], instrument_id: int) -> SyncState | None:
+    with factory() as session:
+        return session.get(SyncState, (instrument_id, "1d"))
+
+
+def test_unverified_mapping_blocks_sync(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    with factory() as session:
+        mapping = session.scalar(
+            select(InstrumentProviderMapping).where(
+                InstrumentProviderMapping.instrument_id == instrument_id
+            )
+        )
+        assert mapping is not None
+        mapping.is_verified = False
+        mapping.verified_at = None
+        session.commit()
+
+    provider = FakeProvider(bars=[make_bar()])
+    service = MarketDataSyncService(provider)
+
+    with factory() as session, pytest.raises(SyncMappingNotVerifiedError):
+        service.sync(session, instrument_id, "1d")
+
+    assert provider.bar_requests == []
+
+
+def test_inactive_instrument_blocks_sync(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    with factory() as session:
+        instrument = session.get(Instrument, instrument_id)
+        assert instrument is not None
+        instrument.is_active = False
+        session.commit()
+
+    service = MarketDataSyncService(FakeProvider(bars=[make_bar()]))
+
+    with factory() as session, pytest.raises(SyncInstrumentInactiveError):
+        service.sync(session, instrument_id, "1d")
+
+
+def test_initial_sync_persists_bars_and_success_state(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    now = datetime(2024, 1, 10, 12, 0, 0)
+    clock = Clock(now)
+    provider = FakeProvider(
+        bars=[
+            make_bar(date(2024, 1, 2)),
+            make_bar(date(2024, 1, 3), close=105.0, high=106.0),
+        ]
+    )
+    service = MarketDataSyncService(provider, now=clock)
+
+    with factory() as session:
+        result = service.sync(session, instrument_id, "1d")
+
+    assert result.cache_hit is False
+    assert result.inserted == 2
+    assert result.updated == 0
+    assert result.last_bar_date == date(2024, 1, 3)
+    assert result.fetched_at == now
+    assert provider.bar_requests == [("AAPL", "1d", None)]
+
+    bars = _bars(factory)
+    assert [bar.bar_date for bar in bars] == [date(2024, 1, 2), date(2024, 1, 3)]
+    assert bars[-1].close == 105.0
+    assert bars[-1].source_provider == "yfinance"
+
+    state = _state(factory, instrument_id)
+    assert state is not None
+    assert state.last_status == "success"
+    assert state.last_bar_date == date(2024, 1, 3)
+    assert state.last_fetched_at == now
+    assert state.last_error is None
+
+
+def test_incremental_sync_requests_last_bar_date_and_upserts(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    clock = Clock(datetime(2024, 1, 10, 12, 0, 0))
+    initial = FakeProvider(bars=[make_bar(date(2024, 1, 2)), make_bar(date(2024, 1, 3))])
+    with factory() as session:
+        MarketDataSyncService(initial, now=clock).sync(session, instrument_id, "1d")
+
+    clock.advance(hours=7)
+    incremental = FakeProvider(
+        bars=[
+            make_bar(date(2024, 1, 3), close=110.0, high=111.0),
+            make_bar(date(2024, 1, 4), close=112.0, high=113.0),
+        ]
+    )
+    with factory() as session:
+        result = MarketDataSyncService(incremental, now=clock).sync(session, instrument_id, "1d")
+
+    assert incremental.bar_requests == [("AAPL", "1d", date(2024, 1, 3))]
+    assert result.inserted == 1
+    assert result.updated == 1
+    bars = _bars(factory)
+    assert len(bars) == 3
+    assert bars[1].bar_date == date(2024, 1, 3)
+    assert bars[1].close == 110.0
+
+
+def test_cache_hit_skips_provider_and_refresh_bypasses_cache(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    clock = Clock(datetime(2024, 1, 10, 12, 0, 0))
+    initial = FakeProvider(bars=[make_bar(date(2024, 1, 2))])
+    with factory() as session:
+        MarketDataSyncService(initial, now=clock).sync(session, instrument_id, "1d")
+
+    clock.advance(hours=1)
+    cached_provider = FakeProvider(bars=[make_bar(date(2024, 1, 4))])
+    service = MarketDataSyncService(cached_provider, now=clock)
+
+    with factory() as session:
+        cached = service.sync(session, instrument_id, "1d")
+        refreshed = service.sync(session, instrument_id, "1d", refresh=True)
+
+    assert cached.cache_hit is True
+    assert cached.inserted == 0
+    assert cached_provider.bar_requests == [("AAPL", "1d", date(2024, 1, 2))]
+    assert refreshed.cache_hit is False
+    assert refreshed.inserted == 1
+    assert len(_bars(factory)) == 2
+
+
+def test_expired_cache_calls_provider(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    clock = Clock(datetime(2024, 1, 10, 12, 0, 0))
+    with factory() as session:
+        MarketDataSyncService(FakeProvider(bars=[make_bar(date(2024, 1, 2))]), now=clock).sync(
+            session, instrument_id, "1d"
+        )
+
+    clock.advance(hours=7)
+    provider = FakeProvider(bars=[make_bar(date(2024, 1, 4))])
+    with factory() as session:
+        result = MarketDataSyncService(provider, now=clock).sync(session, instrument_id, "1d")
+
+    assert result.cache_hit is False
+    assert provider.bar_requests == [("AAPL", "1d", date(2024, 1, 2))]
+
+
+def test_provider_failure_keeps_existing_bars_and_records_state(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    clock = Clock(datetime(2024, 1, 10, 12, 0, 0))
+    with factory() as session:
+        MarketDataSyncService(
+            FakeProvider(bars=[make_bar(date(2024, 1, 2)), make_bar(date(2024, 1, 3))]),
+            now=clock,
+        ).sync(session, instrument_id, "1d")
+    fetched_at = _state(factory, instrument_id).last_fetched_at  # type: ignore[union-attr]
+
+    clock.advance(hours=7)
+    failing = FakeProvider(bar_error=EmptyProviderDataError("no data available"))
+    with factory() as session, pytest.raises(SyncProviderError, match="no data"):
+        MarketDataSyncService(failing, now=clock).sync(session, instrument_id, "1d")
+
+    assert len(_bars(factory)) == 2
+    state = _state(factory, instrument_id)
+    assert state is not None
+    assert state.last_status == "failed"
+    assert state.last_error is not None and "no data" in state.last_error
+    assert state.last_fetched_at == fetched_at
+
+    clock.advance(hours=7)
+    recovering = FakeProvider(bars=[make_bar(date(2024, 1, 4))])
+    with factory() as session:
+        result = MarketDataSyncService(recovering, now=clock).sync(session, instrument_id, "1d")
+
+    assert result.inserted == 1
+    state = _state(factory, instrument_id)
+    assert state is not None
+    assert state.last_status == "success"
+    assert state.last_error is None
+
+
+def test_invalid_provider_bars_are_rejected_without_writes(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    clock = Clock(datetime(2024, 1, 10, 12, 0, 0))
+    with factory() as session:
+        MarketDataSyncService(FakeProvider(bars=[make_bar(date(2024, 1, 2))]), now=clock).sync(
+            session, instrument_id, "1d"
+        )
+
+    clock.advance(hours=7)
+    invalid = FakeProvider(bars=[make_bar(date(2024, 1, 4), high=90.0, low=100.0)])
+    with factory() as session, pytest.raises(SyncValidationError):
+        MarketDataSyncService(invalid, now=clock).sync(session, instrument_id, "1d")
+
+    assert len(_bars(factory)) == 1
+    state = _state(factory, instrument_id)
+    assert state is not None
+    assert state.last_status == "failed"
+
+
+def test_duplicate_provider_dates_keep_last_value(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    provider = FakeProvider(
+        bars=[
+            make_bar(date(2024, 1, 3), close=100.0, high=101.0),
+            make_bar(date(2024, 1, 3), close=105.0, high=106.0),
+        ]
+    )
+
+    with factory() as session:
+        result = MarketDataSyncService(provider).sync(session, instrument_id, "1d")
+
+    assert result.inserted == 1
+    bars = _bars(factory)
+    assert len(bars) == 1
+    assert bars[0].close == 105.0
+
+
+def test_conflicting_sync_is_rejected(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_bars(
+        _symbol: str,
+        _timeframe: str,
+        _start: date | None,
+    ) -> list[ProviderBar]:
+        entered.set()
+        release.wait(timeout=5)
+        return [make_bar(date(2024, 1, 2))]
+
+    provider = FakeProvider(bars_factory=blocking_bars)
+    service = MarketDataSyncService(provider)
+    errors: list[Exception] = []
+
+    def run_first_sync() -> None:
+        try:
+            with factory() as session:
+                service.sync(session, instrument_id, "1d")
+        except Exception as exc:  # pragma: no cover - only on failure
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_first_sync)
+    worker.start()
+    try:
+        assert entered.wait(timeout=5)
+        with factory() as session, pytest.raises(SyncInProgressError):
+            service.sync(session, instrument_id, "1d")
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert errors == []
+    assert len(_bars(factory)) == 1
+
+
+def test_sync_state_counts_bars_per_timeframe(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    daily = FakeProvider(bars=[make_bar(date(2024, 1, 2))])
+    weekly = FakeProvider(bars_by_timeframe={"1d": [], "1wk": [make_bar(date(2024, 1, 5))]})
+
+    with factory() as session:
+        MarketDataSyncService(daily).sync(session, instrument_id, "1d")
+        MarketDataSyncService(weekly).sync(session, instrument_id, "1wk")
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(OHLCVBar)) == 2
+        daily_state = session.get(SyncState, (instrument_id, "1d"))
+        weekly_state = session.get(SyncState, (instrument_id, "1wk"))
+        assert daily_state is not None and daily_state.last_bar_date == date(2024, 1, 2)
+        assert weekly_state is not None and weekly_state.last_bar_date == date(2024, 1, 5)

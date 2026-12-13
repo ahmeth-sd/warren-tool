@@ -1,0 +1,42 @@
+"""Tests for OHLCV normalization and validation."""
+
+from datetime import date
+
+import pytest
+
+from app.services.normalization import BarNormalizationError, normalize_bars
+from tests.support import make_bar
+
+
+def test_normalize_sorts_and_deduplicates_keeping_last() -> None:
+    first = make_bar(date(2024, 1, 3), close=103.0)
+    duplicate = make_bar(date(2024, 1, 3), close=106.0, high=107.0)
+    earliest = make_bar(date(2024, 1, 2))
+
+    bars = normalize_bars([first, earliest, duplicate])
+
+    assert [bar.bar_date for bar in bars] == [date(2024, 1, 2), date(2024, 1, 3)]
+    assert bars[-1].close == 106.0
+
+
+def test_normalize_rejects_empty_input() -> None:
+    with pytest.raises(BarNormalizationError, match="no usable"):
+        normalize_bars([])
+
+
+@pytest.mark.parametrize(
+    "bar",
+    [
+        make_bar(open=0.0, high=0.0),
+        make_bar(close=-1.0),
+        make_bar(volume=-1),
+        make_bar(adj_close=0.0),
+        make_bar(adj_close=float("nan")),
+        make_bar(high=103.0, low=101.0, open=102.0, close=104.0),
+        make_bar(high=110.0, low=99.0, close=98.0),
+        make_bar(open=float("inf")),
+    ],
+)
+def test_normalize_rejects_invalid_bars(bar: object) -> None:
+    with pytest.raises(BarNormalizationError):
+        normalize_bars([bar])  # type: ignore[list-item]
