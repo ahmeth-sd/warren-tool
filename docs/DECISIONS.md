@@ -73,6 +73,27 @@ Onaylanmış kararlar burada kayıtlıdır. Gerçek bir teknik çelişki veya ye
   - Frontend hiçbir indikatör veya S/R hesabı yapmaz; adapter'lar yalnızca API değerlerini Lightweight Charts biçimine eşler: çizgi serileri `{time, value}`, mumlar `{time, open, high, low, close}`, hacim/MACD histogramı renkli `{time, value, color}`. `null` noktaları atlanır. `bar_date` doğrudan `YYYY-MM-DD` BusinessDay string'i olarak kullanılır; saat dilimi dönüşümü yapılmaz.
   - Grafik: TradingView Lightweight Charts `^5.4.0`, v5 `addSeries(definition, options, paneIndex)` API'si; tek chart içinde pane 0 fiyat + overlay'ler, pane 1 hacim, pane 2 RSI, pane 3 MACD. Chart bir kez oluşturulur, veri değişiminde `setData`, görünürlükte `applyOptions({visible})`/`pane.setVisible`, unmount'ta `chart.remove()` kullanılır. `autoSize` aktiftir. Lisans gereği `NOTICE` dosyası ve UI'da TradingView atıf bağlantısı korunur.
 
+## D-009: M4 Gemini AI Rapor Üretimi, Doğrulama ve Arşiv
+- **Durum:** Onaylandı (M4 uygulaması; O-004 kapatılır — varsayılan model adı `.env` üzerinden, gerçek çağrı kullanıcı anahtarıyla ilk üretimde doğrulanacak).
+- **Karar:**
+  - Gemini entegrasyonu ayrı bir provider katmanındadır: `LLMProvider` arayüzü, `GeminiProvider` (`google-genai` SDK, tek seferlik stateless `generate_content` + JSON structured output, `response_schema` ile) ve test amaçlı `MockLLMProvider`. Otomatik retry yoktur; timeout `GEMINI_TIMEOUT_SECONDS` (varsayılan 60, 5–300) ile yapılandırılır ve SDK `HttpOptions.timeout` + `asyncio.wait_for` ile uygulanır. SDK exception'ları provider sınırında iç hata tiplerine çevrilir, API yanıtına sızmaz.
+  - Model adı koda sabitlenmez; `GEMINI_MODEL` env üzerinden okunur (`.env.example` önerisi: `gemini-4-hydrogen`). API anahtarı yalnızca backend `.env`'indedir; loglara, frontend'e veya Git'e yazılmaz.
+  - Gemini'ye yalnızca M2 snapshot'ından türetilen kompakt, deterministik JSON payload gönderilir (enstrüman kimliği, zaman dilimi, son tarih/kapanış, veri kalitesi, indikatörler, S/R bölgeleri, parametreler, pack/prompt/schema sürümleri). Ham OHLCV, `adj_close`, DB instrument_id ve kişisel veri gönderilmez. Payload'ın kanonik JSON'undan SHA-256 hash hesaplanır (`generated_at` hariç tutulur).
+  - İki ayrı Pydantic şeması kullanılır: Gemini'nin `response_schema`'sına verilen, defaultsuz/`const`suz ve tüm alanları zorunlu `AIReportDraft`; doğrulama/depolama için literal ve uzunluk sınırları olan `AIReportContent`. Gemini Markdown üretmez; Markdown backend'de deterministik renderer ile, sabit yatırım riski uyarısı eklenerek oluşturulur.
+  - Doğrulama katmanları: Pydantic şema + anlamsal doğrulama (tarih eşleşmesi, yapılandırılmış fiyat referanslarının gerçek snapshot seviyelerine eşleşmesi, serbest metindeki sayıların fiyat/yüzde/periyot/sayım/tarih sınıflarına ayrıştırılması, yasak garanti/emir ifadeleri, kısmi veride veri sınırlamaları zorunluluğu). Snapshot ile doğrulanamayan iddia raporu reddeder; rapor kaydedilmez.
+  - Tekrar kullanım anahtarı: `(instrument_id, timeframe, snapshot_hash, provider_name, model_name, prompt_version, schema_version)`. `force=true` bu kontrolü atlar. Aynı `(instrument_id, timeframe)` için süreç içi tek üretim kilidi vardır (localhost MVP; çok süreçli dağıtımda süreçler arası koruma sağlamaz). DB transaction'ı LLM çağrısı boyunca açık tutulmaz; kayıt yalnızca tüm doğrulamalar sonrası yapılır.
+  - API: `POST /api/instruments/{id}/ai-reports` (yeni rapor 201 + `Location`, reuse 200 + `reused: true`), `GET /api/instruments/{id}/ai-reports` (arşiv listesi), `GET /api/ai-reports/{id}` (detay). Hata eşlemesi: 404 bulunamadı, 422 yetersiz veri/desteklenmeyen timeframe, 409 eşzamanlı üretim, 503 yapılandırma/rate limit, 504 timeout, 502 auth/provider/geçersiz çıktı, 500 DB. v1'de yalnızca `1d` desteklenir; `1wk` 422 döner ve frontend'de desteklenmiyor olarak gösterilir.
+  - Yeni migration yoktur: mevcut `ai_reports` tablosu yeterli bulundu; `snapshot_hash`, `pack_version` ve `report_schema_version` JSON kolonlarında taşınır. AI servisi piyasa verisi provider'ını çağırmaz, sync tetiklemez ve OHLCV kayıtlarını değiştirmez.
+
+## D-010: M5 SQLite Yedekleme Aracı ve Uçları
+- **Durum:** Onaylandı (M5 uygulaması).
+- **Karar:**
+  - Yedekleme, stdlib `sqlite3` online backup API (`Connection.backup()`) ile tutarlı snapshot alır; uygulama durdurulmadan çalışır. Her yedek `PRAGMA integrity_check` ile doğrulanır; `ok` değilse yedek dosyası silinir ve hata döner.
+  - Yedekler veritabanı dosyasının yanındaki `backups/` dizinine `marketscope-YYYYMMDD-HHMMSS.db` adıyla yazılır. Kullanıcı dosya yolu seçemez (path traversal yüzeyi yok).
+  - Üç giriş noktası aynı servisi kullanır: `app.db.backup.create_backup()` (servis), `python -m app.db.backup` (CLI, JSON özet basar) ve `POST /api/db/backup` (201) + `GET /api/db/backups` (liste, bütünlük sonuçları dahil). Bellek içi veya SQLite dışı `DATABASE_URL` 422 ile reddedilir.
+  - Geri yükleme, yedek dosyasının veritabanı dosyasıyla değiştirilmesiyle yapılır (uygulama kapalıyken); doğrulama, geri yüklenen dosyada `PRAGMA integrity_check = ok` ve tablo sayıları kontrolüyle test edilir.
+  - Yedek dosyaları veritabanının tam kopyasıdır (barlar, rapor snapshot'ları); veritabanı dosyasıyla aynı hassasiyetle saklanmalıdır. API anahtarı veritabanında tutulmaz. `backups/` dizini Git dışında tutulur.
+
 ---
 
 ## Açık Teknik Kararlar (`OPEN QUESTION`)
@@ -80,4 +101,4 @@ Aşağıdaki detaylar M0–M4 arasında ilgili aşamaya girmeden netleştirilece
 1. **O-001 (M1 — Split Politikası):** `yfinance` `auto_adjust=False` kullanıldığında geçmiş split'ler nedeniyle grafikte kopukluk olursa, sadece bilgilendirme/yeniden senkronizasyon mu yapılacağı yoksa ayrı split faktörü uygulanıp uygulanmayacağı (`PENDING VALIDATION`: M1 sağlayıcı testi sonrası kesinleşecek).
 2. **O-002 (M1 — Sağlayıcı Rate-Limit & Cooldown):** Manuel yenileme butonu için minimum bekleme süresi (varsayım: enstrüman başına 30–60 sn cooldown).
 3. **O-003 (M2 — Varsayılan İndikatör ve D/D Parametreleri):** **Kapatıldı** — bkz. [D-007](#d-007-m2-teknik-analiz-motoru-yöntemleri). EMA20 kapsam dışı bırakıldı; EMA serisi 12/26/50'dir.
-4. **O-004 (M4 — Gemini Varsayılan Modeli ve Rapor JSON Şeması):** Hız/maliyet dengesine göre `.env.example` içine konulacak başlangıç model adı (`PENDING VALIDATION` — M4'te Context7 ile doğrulanacak).
+4. **O-004 (M4 — Gemini Varsayılan Modeli ve Rapor JSON Şeması):** **Kapatıldı** — bkz. [D-009](#d-009-m4-gemini-ai-rapor-üretimi-doğrulama-ve-arşiv). Model adı `GEMINI_MODEL` env'i üzerinden yönetilir (`.env.example` önerisi `gemini-4-hydrogen`); SDK 3.9.0 API yüzeyi yerelde doğrulandı, gerçek model çağrısı kullanıcının kendi anahtarıyla ilk üretimde doğrulanacaktır.

@@ -2,7 +2,7 @@
 
 Kişisel kullanım için **local-first** yatırım araştırma ve teknik analiz uygulaması.
 
-**Güncel Durum (2026-12-14):** M3 — Frontend Charting tamamlandı. Sıradaki aşama: M4 — AI Reports.
+**Güncel Durum (2026-12-14):** M0–M5 tamamlandı; MVP yerel kullanım için hazır. Sıradaki öneri: M6 (watchlist, gerçek Gemini doğrulaması vb.).
 
 - Mimari ve dokümantasyon: [ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Ürün kararları (ADR): [DECISIONS.md](docs/DECISIONS.md)
@@ -113,7 +113,39 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/instruments/{instrument_id}/chart-d
 - Boş veri HTTP 200 + boş `bars/series` + `insufficient` + `no_bars`; bilinmeyen enstrüman 404; geçersiz parametre 422; bozuk saklı veri 500.
 - Haftalık grafik yalnızca saklı `1wk` barlarını kullanır; frontend resampling yapmaz. Haftalık veri yoksa UI Türkçe veri hazırlama adımlarını gösterir.
 
-### 7. Test ve Kalite Kontrolleri
+### 7. AI Analiz Raporları (M4)
+
+Manuel tetiklemeli, doğrulanmış ve arşivlenebilir Türkçe AI raporları ([D-009](docs/DECISIONS.md#d-009-m4-gemini-ai-rapor-üretimi-doğrulama-ve-arşiv)):
+
+```powershell
+Copy-Item .env.example .env   # GEMINI_API_KEY ve GEMINI_MODEL doldurun (asla Git'e eklemeyin)
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/api/instruments/{instrument_id}/ai-reports" -ContentType "application/json" -Body '{"timeframe":"1d"}'
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/api/instruments/{instrument_id}/ai-reports" -ContentType "application/json" -Body '{"timeframe":"1d","force":true}'
+Invoke-RestMethod "http://127.0.0.1:8000/api/instruments/{instrument_id}/ai-reports"
+Invoke-RestMethod "http://127.0.0.1:8000/api/ai-reports/{report_id}"
+```
+
+- Rapor yalnızca saklı `1d` barlardan üretilir; sync veya piyasa sağlayıcısı çağrılmaz. v1'de `1wk` desteklenmez (422).
+- Yeni rapor 201 (+ `Location`), aynı snapshot için reuse 200 (`reused: true`); `force=true` zorla yeniden üretir.
+- Gemini'ye ham OHLCV gönderilmez; kompakt deterministik payload + SHA-256 hash kullanılır. Çıktı Pydantic + anlamsal doğrulamadan geçer; Markdown ve sabit risk uyarısı backend'de üretilir.
+- Hatalar: 404 bulunamadı, 422 yetersiz veri, 409 eşzamanlı üretim, 503 yapılandırma/rate limit, 504 timeout, 502 sağlayıcı/geçersiz çıktı.
+- Frontend'de chart workspace altında AI paneli: manuel üretim, loading, Türkçe hatalar, arşiv listesi/detayı, zorla yeniden üretim ve risk uyarısı.
+
+### 8. Veritabanı Yedekleme (M5)
+
+SQLite online backup ([D-010](docs/DECISIONS.md#d-010-m5-sqlite-yedekleme-aracı-ve-uçları)): uygulama çalışırken tutarlı yedek alır, `PRAGMA integrity_check` ile doğrular. Yedekler veritabanının yanındaki `backups/` dizinine `marketscope-<tarih>.db` olarak yazılır.
+
+```powershell
+cd backend
+uv run python -m app.db.backup                 # CLI ile yedekle (JSON özet basar)
+uv run python -m app.db.backup --output-dir ..\backups
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/api/db/backup"
+Invoke-RestMethod "http://127.0.0.1:8000/api/db/backups"
+```
+
+Geri yükleme: uygulamayı durdurup yedek dosyasını veritabanı dosyasıyla değiştirin; açmadan önce bütünlüğü `PRAGMA integrity_check` ile doğrulayın.
+
+### 9. Test ve Kalite Kontrolleri
 ```powershell
 cd backend
 uv run pytest
@@ -123,7 +155,7 @@ uv run ruff format --check .
 
 ---
 
-## Yerel Geliştirme Kurulumu (Frontend — M3)
+## Yerel Geliştirme Kurulumu (Frontend — M3/M4)
 
 ### Önkoşullar
 - Node.js `>=20.19.0` (doğrulanan sürüm: `v24.10.0`) ve npm `>=10.0.0`

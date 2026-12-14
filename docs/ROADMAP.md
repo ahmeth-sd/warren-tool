@@ -68,7 +68,7 @@ Her milestone kendi içinde test edilebilir ve bağımsızdır. Kullanıcı onay
 
 ---
 
-## M4 – Gemini Reports
+## M4 – Gemini Reports ✅ Tamamlandı
 - **Amaç:** Manuel tetiklemeli, yapılandırılmış ve doğrulanmış Türkçe Gemini araştırma raporları ve rapor arşivi oluşturmak.
 - **Bağımlılıklar:** M2 ve M3. *(Kodlamadan önce `google-genai` SDK ve güncel model seçenekleri Context7 ile doğrulanır.)*
 - **Kapsam ve Görevler:**
@@ -85,7 +85,7 @@ Her milestone kendi içinde test edilebilir ve bağımsızdır. Kullanıcı onay
 
 ---
 
-## M5 – QA & Release
+## M5 – QA & Release ✅ Tamamlandı
 - **Amaç:** Uçtan uca güvenilirlik, veri tutarlılığı, yedekleme, güvenlik denetimi ve yerel kurulum dokümantasyonunu tamamlamak.
 - **Bağımlılıklar:** M0–M4.
 - **Kapsam ve Görevler:**
