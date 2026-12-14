@@ -107,6 +107,8 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/instruments/{instrument_id}/chart-d
 - `timeframe`: `1d` veya `1wk`; `limit`: 1–5000 (varsayılan 500).
 - İndikatörler (SMA 20/50/200, EMA 12/26/50, RSI 14 Wilder, MACD 12/26/9, Bollinger 20/2) tüm saklı geçmişte hesaplanır, ardından son `limit` bar döndürülür. `series.*` dizileri `bars` ile aynı uzunluktadır; ısınma dönemleri `null`'dır.
 - `bar_count` dönen bar, `history_bar_count` hesapta kullanılan tam geçmiş, `as_of_bar_date` son saklı bar tarihi, `last_close` son saklı kapanıştır (canlı fiyat değildir). `data_sufficiency` tam geçmişe göre hesaplanır ve `limit`'ten etkilenmez.
+- `first_bar_date` dönen son `limit` diliminin ilk bar tarihidir; `as_of_bar_date` ve `last_close` ise tam geçmişin son barına aittir. `limit` küçültüldüğünde yalnız `first_bar_date` ve `bar_count` değişir.
+- `warnings` kodları: veri yoksa `no_bars`; 200 bardan kısa geçmişte hazır olmayan göstergeler için `insufficient_bars_for_<gösterge>` (ör. `insufficient_bars_for_sma_200`); hiç destek/direnç bölgesi bulunamazsa `no_support_resistance_levels`. Uyarılar tam geçmişe ve `data_sufficiency` değerine göre üretilir, `limit`'ten bağımsızdır.
 - Destek/direnç seçili timeframe'in son 250 barından hesaplanır; fiyata en yakın 3 destek + 3 direnç döner. Günlük (`1d`) sonuçları `/analysis` snapshot'ı ile parity testiyle doğrulanır.
 - Boş veri HTTP 200 + boş `bars/series` + `insufficient` + `no_bars`; bilinmeyen enstrüman 404; geçersiz parametre 422; bozuk saklı veri 500.
 - Haftalık grafik yalnızca saklı `1wk` barlarını kullanır; frontend resampling yapmaz. Haftalık veri yoksa UI Türkçe veri hazırlama adımlarını gösterir.

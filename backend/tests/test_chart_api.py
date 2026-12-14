@@ -160,6 +160,23 @@ def test_full_daily_payload_metadata_and_alignment(
     assert body["series"]["sma_20"][19] is not None
 
 
+def test_default_limit_returns_latest_500_bars(
+    api_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _, factory, ids = api_context
+    aapl_id = ids["AAPL"]
+    insert_wave_bars(factory, aapl_id, 600)
+
+    body = client.get(f"/api/instruments/{aapl_id}/chart-data").json()
+
+    assert body["bar_count"] == 500
+    assert body["history_bar_count"] == 600
+    assert body["first_bar_date"] == (START + timedelta(days=100)).isoformat()
+    assert len(body["bars"]) == 500
+    for key in SERIES_KEYS:
+        assert len(body["series"][key]) == 500, key
+
+
 def test_limit_returns_only_trailing_window_but_uses_full_history(
     api_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
 ) -> None:
