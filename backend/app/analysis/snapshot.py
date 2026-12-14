@@ -163,7 +163,7 @@ def _last(series: Sequence[float | None]) -> float | None:
     return series[-1] if series else None
 
 
-def _zone_snapshot(zone: PriceLevelZone) -> PriceLevelZoneSnapshot:
+def zone_snapshot(zone: PriceLevelZone) -> PriceLevelZoneSnapshot:
     if not all(math.isfinite(value) for value in (zone.zone_low, zone.zone_high, zone.level)):
         raise ValueError("support/resistance zone values must be finite")
     return PriceLevelZoneSnapshot(
@@ -176,9 +176,10 @@ def _zone_snapshot(zone: PriceLevelZone) -> PriceLevelZoneSnapshot:
     )
 
 
-def _nearest_zones(
+def nearest_zones(
     zones: Sequence[PriceLevelZone], last_close: float
 ) -> list[PriceLevelZoneSnapshot]:
+    """Return the snapshot-form zones closest to ``last_close`` (shared helper)."""
     ordered = sorted(
         zones,
         key=lambda zone: (
@@ -187,7 +188,7 @@ def _nearest_zones(
             -zone.last_touch_date.toordinal(),
         ),
     )
-    return [_zone_snapshot(zone) for zone in ordered[:MAX_LEVELS_PER_SIDE]]
+    return [zone_snapshot(zone) for zone in ordered[:MAX_LEVELS_PER_SIDE]]
 
 
 def build_snapshot(
@@ -282,8 +283,8 @@ def build_snapshot(
         atr14=latest["atr_14"],
     )
     if last_close_raw is not None:
-        supports_snapshot = _nearest_zones(zones_result.supports, last_close_raw)
-        resistances_snapshot = _nearest_zones(zones_result.resistances, last_close_raw)
+        supports_snapshot = nearest_zones(zones_result.supports, last_close_raw)
+        resistances_snapshot = nearest_zones(zones_result.resistances, last_close_raw)
     else:
         supports_snapshot = []
         resistances_snapshot = []

@@ -11,6 +11,7 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.analysis.chart_data import ChartDataSnapshot, build_chart_data
 from app.analysis.indicators import DailyBar
 from app.analysis.snapshot import InstrumentIdentity, TechnicalAnalysisSnapshot, build_snapshot
 from app.analysis.support_resistance import (
@@ -20,6 +21,7 @@ from app.analysis.support_resistance import (
 )
 from app.core.time import utc_now_naive
 from app.db.models import Instrument, OHLCVBar, SyncState
+from app.providers.base import Timeframe
 
 
 class AnalysisError(Exception):
@@ -106,6 +108,68 @@ class TechnicalAnalysisService:
             source_provider=rows[-1].source_provider if rows else None,
             data_delay_note=state.data_delay_note if state is not None else None,
             generated_at=self._now(),
+            detector=self._detector,
+            support_resistance_config=self._config,
+        )
+
+    def chart_data_for_instrument(
+        self,
+        session: Session,
+        instrument_id: int,
+        timeframe: Timeframe,
+        limit: int,
+    ) -> ChartDataSnapshot:
+        """Return aligned chart series for one instrument/timeframe.
+
+        Indicators are computed over the full stored history for
+        ``timeframe`` and then sliced to the newest ``limit`` bars.  Like the
+        snapshot service, this is read-only: no provider call and no write.
+        """
+        instrument = session.get(Instrument, instrument_id)
+        if instrument is None:
+            raise AnalysisInstrumentNotFoundError(f"Instrument {instrument_id} not found")
+
+        rows = session.scalars(
+            select(OHLCVBar)
+            .where(
+                OHLCVBar.instrument_id == instrument_id,
+                OHLCVBar.timeframe == timeframe,
+            )
+            .order_by(OHLCVBar.bar_date.asc())
+        ).all()
+
+        bars: list[DailyBar] = []
+        for row in rows:
+            try:
+                bars.append(
+                    DailyBar(
+                        bar_date=row.bar_date,
+                        open=row.open,
+                        high=row.high,
+                        low=row.low,
+                        close=row.close,
+                        volume=row.volume,
+                        adj_close=row.adj_close,
+                    )
+                )
+            except ValueError as exc:
+                raise AnalysisValidationError(
+                    f"Invalid stored {timeframe} bar {row.bar_date.isoformat()}: {exc}"
+                ) from exc
+
+        state = session.get(SyncState, (instrument_id, timeframe))
+        return build_chart_data(
+            InstrumentIdentity(
+                instrument_id=instrument.id,
+                symbol=instrument.symbol,
+                exchange=instrument.exchange,
+                currency=instrument.currency,
+            ),
+            bars,
+            timeframe=timeframe,
+            limit=limit,
+            source_provider=rows[-1].source_provider if rows else None,
+            data_delay_note=state.data_delay_note if state is not None else None,
             detector=self._detector,
             support_resistance_config=self._config,
         )
