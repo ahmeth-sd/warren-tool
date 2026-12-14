@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useChartData, type ChartData, type ChartTimeframe } from "../../api/chart";
 import { useInstruments } from "../../api/instruments";
+import { AIReportPanel } from "../ai/AIReportPanel";
 import { ChartStatus } from "./ChartStatus";
 import { IndicatorToggles } from "./IndicatorToggles";
 import { InstrumentSelect } from "./InstrumentSelect";
@@ -273,6 +274,13 @@ export function ChartWorkspace() {
               </>
             ) : null}
           </div>
+
+          <AIReportPanel
+            key={activeInstrument.id}
+            instrumentId={effectiveInstrumentId}
+            instrumentLabel={`${activeInstrument.symbol} · ${activeInstrument.name}`}
+            timeframe={timeframe}
+          />
         </>
       ) : null}
     </section>

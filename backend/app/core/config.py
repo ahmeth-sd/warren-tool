@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     # M4 asamasinda kullanilacak; M0-M3 boyunca zorunlu degildir.
     gemini_api_key: SecretStr | None = None
     gemini_model: str | None = None
+    gemini_timeout_seconds: int = Field(default=60, ge=5, le=300)
 
     @field_validator("gemini_api_key", mode="before")
     @classmethod

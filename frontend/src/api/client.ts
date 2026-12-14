@@ -85,3 +85,54 @@ export async function apiGetRaw<T>(
     data: payload as T,
   };
 }
+
+/**
+ * Perform a POST request with a JSON body and return parsed JSON with HTTP
+ * status (201 for created resources, 200 for reused ones).  Throws ApiError
+ * on network failures or unexpected HTTP errors; callers must not retry
+ * blindly, especially for paid provider calls.
+ */
+export async function apiPostRaw<T>(
+  path: string,
+  body?: unknown,
+  options?: { acceptedStatuses?: readonly number[] },
+): Promise<ApiJsonResult<T>> {
+  const url = buildApiUrl(path);
+  let response: Response;
+
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (error) {
+    throw new ApiError(
+      "Backend sunucusuna bağlanılamadı. Sunucunun çalıştığından emin olun.",
+      0,
+      error instanceof Error ? error.message : undefined,
+    );
+  }
+
+  const payload = await parseJsonSafe(response);
+  const isAccepted =
+    response.ok || (options?.acceptedStatuses?.includes(response.status) ?? false);
+
+  if (!isAccepted) {
+    const detail = extractDetail(payload);
+    throw new ApiError(
+      detail ?? `Sunucu ${response.status} hata kodu döndürdü.`,
+      response.status,
+      detail,
+    );
+  }
+
+  if (payload === null) {
+    throw new ApiError("Sunucudan geçerli JSON yanıtı alınamadı.", response.status);
+  }
+
+  return {
+    status: response.status,
+    data: payload as T,
+  };
+}

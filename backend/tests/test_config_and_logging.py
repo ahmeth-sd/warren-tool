@@ -39,6 +39,18 @@ def test_settings_allow_missing_or_blank_gemini_key(monkeypatch: pytest.MonkeyPa
     assert settings.get_secret_values() == ()
 
 
+def test_configured_gemini_key_is_included_in_log_redaction_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-secret-for-redaction-42")
+
+    settings = Settings(_env_file=None)
+
+    # The lifespan wires these values into the log filter, so the real API key
+    # must be present here whenever it is configured.
+    assert settings.get_secret_values() == ("gemini-secret-for-redaction-42",)
+
+
 def test_logging_redacts_secrets_and_avoids_duplicate_handlers(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

@@ -6,7 +6,11 @@ from datetime import timedelta
 
 from fastapi import FastAPI
 
+from app.ai.providers.base import LLMProvider
+from app.ai.providers.gemini import GeminiProvider
+from app.api.routes.ai_reports import router as ai_reports_router
 from app.api.routes.analysis import router as analysis_router
+from app.api.routes.backup import router as backup_router
 from app.api.routes.chart import router as chart_router
 from app.api.routes.health import router as health_router
 from app.api.routes.instruments import router as instruments_router
@@ -15,12 +19,14 @@ from app.core.logging import configure_logging
 from app.db.session import create_db_engine, create_session_factory
 from app.providers import create_market_data_provider
 from app.providers.base import MarketDataProvider
+from app.services.ai_reports import AIReportService
 from app.services.sync import MarketDataSyncService
 
 
 def create_app(
     settings: Settings | None = None,
     market_data_provider: MarketDataProvider | None = None,
+    llm_provider: LLMProvider | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application."""
     resolved_settings = settings or get_settings()
@@ -38,12 +44,23 @@ def create_app(
             provider,
             ttl=timedelta(hours=resolved_settings.market_data_cache_ttl_hours),
         )
+        ai_provider = llm_provider or GeminiProvider(
+            api_key=(
+                resolved_settings.gemini_api_key.get_secret_value()
+                if resolved_settings.gemini_api_key is not None
+                else None
+            ),
+            model=resolved_settings.gemini_model,
+            timeout_seconds=resolved_settings.gemini_timeout_seconds,
+        )
 
         app.state.settings = resolved_settings
         app.state.db_engine = engine
         app.state.session_factory = session_factory
         app.state.market_data_provider = provider
         app.state.sync_service = sync_service
+        app.state.llm_provider = ai_provider
+        app.state.ai_report_service = AIReportService(ai_provider)
 
         logger.info("MarketScope AI backend started (env=%s)", resolved_settings.app_env)
         try:
@@ -62,6 +79,8 @@ def create_app(
     application.include_router(instruments_router, prefix="/api")
     application.include_router(analysis_router, prefix="/api")
     application.include_router(chart_router, prefix="/api")
+    application.include_router(ai_reports_router, prefix="/api")
+    application.include_router(backup_router, prefix="/api")
     return application
 
 

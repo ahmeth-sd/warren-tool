@@ -185,6 +185,9 @@ function stubFetch(options: {
     if (url.endsWith("/instruments")) {
       return Promise.resolve(jsonResponse(INSTRUMENTS));
     }
+    if (url.includes("/ai-reports")) {
+      return Promise.resolve(jsonResponse({ items: [], total: 0 }));
+    }
     if (url.includes("/chart-data")) {
       if (options.chartPending) {
         return new Promise<Response>(() => {});
