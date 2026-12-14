@@ -1,0 +1,15 @@
+MarketScope AI — Third-Party Notices
+====================================
+
+TradingView Lightweight Charts™
+-------------------------------
+This product includes software developed by TradingView, Inc.
+https://www.tradingview.com/
+
+Package: lightweight-charts (v5.4.0)
+License: Apache License 2.0
+License text: see node_modules/lightweight-charts/LICENSE after `npm install`
+             or https://www.apache.org/licenses/LICENSE-2.0
+
+The chart UI displays an attribution link to https://www.tradingview.com/
+as required by the Lightweight Charts license terms.

@@ -1,0 +1,144 @@
+import type { ChartBar, ChartData, PriceLevelZone } from "../../api/chart";
+import { CHART_COLORS } from "./chartOptions";
+
+/**
+ * Pure presentation adapters: API payload in, Lightweight Charts point shapes
+ * out.  They only re-index and drop warm-up nulls -- no indicator or
+ * support/resistance math happens on the client.
+ */
+
+export interface CandlePoint {
+  time: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+export interface LinePoint {
+  time: string;
+  value: number;
+}
+
+export interface ColoredPoint {
+  time: string;
+  value: number;
+  color: string;
+}
+
+export interface ZoneLineSpec {
+  price: number;
+  color: string;
+  title: string;
+  lineStyle: "solid" | "dotted";
+}
+
+export function toCandles(bars: ChartBar[]): CandlePoint[] {
+  return bars.map((bar) => ({
+    time: bar.bar_date,
+    open: bar.open,
+    high: bar.high,
+    low: bar.low,
+    close: bar.close,
+  }));
+}
+
+export function toLinePoints(
+  bars: ChartBar[],
+  series: (number | null)[] | undefined,
+): LinePoint[] {
+  if (!series) {
+    return [];
+  }
+  const points: LinePoint[] = [];
+  const length = Math.min(bars.length, series.length);
+  for (let index = 0; index < length; index += 1) {
+    const value = series[index];
+    const bar = bars[index];
+    if (value == null || bar == null) {
+      continue;
+    }
+    points.push({ time: bar.bar_date, value });
+  }
+  return points;
+}
+
+export function toVolumePoints(bars: ChartBar[]): ColoredPoint[] {
+  const points: ColoredPoint[] = [];
+  for (const bar of bars) {
+    if (bar.volume == null) {
+      continue;
+    }
+    points.push({
+      time: bar.bar_date,
+      value: bar.volume,
+      color: bar.close >= bar.open ? CHART_COLORS.volumeUp : CHART_COLORS.volumeDown,
+    });
+  }
+  return points;
+}
+
+export function toMacdHistogramPoints(
+  bars: ChartBar[],
+  series: (number | null)[] | undefined,
+): ColoredPoint[] {
+  if (!series) {
+    return [];
+  }
+  const points: ColoredPoint[] = [];
+  const length = Math.min(bars.length, series.length);
+  for (let index = 0; index < length; index += 1) {
+    const value = series[index];
+    const bar = bars[index];
+    if (value == null || bar == null) {
+      continue;
+    }
+    points.push({
+      time: bar.bar_date,
+      value,
+      color: value >= 0 ? CHART_COLORS.macdHistUp : CHART_COLORS.macdHistDown,
+    });
+  }
+  return points;
+}
+
+/** Return the last non-null value of a backend series (for the legend only). */
+export function lastSeriesValue(series: (number | null)[] | undefined): number | null {
+  if (!series) {
+    return null;
+  }
+  for (let index = series.length - 1; index >= 0; index -= 1) {
+    const value = series[index];
+    if (value != null) {
+      return value;
+    }
+  }
+  return null;
+}
+
+/**
+ * Expand one backend zone into its three price lines (low / level / high).
+ * The zone boundaries are never invented here; they come from the API.
+ */
+export function toZoneLines(
+  zones: PriceLevelZone[],
+  side: "support" | "resistance",
+): ZoneLineSpec[] {
+  const color = side === "support" ? CHART_COLORS.support : CHART_COLORS.resistance;
+  const label = side === "support" ? "Destek" : "Direnç";
+  const specs: ZoneLineSpec[] = [];
+  zones.forEach((zone, index) => {
+    const title = `${label} ${index + 1} · ${zone.touches} temas`;
+    specs.push({ price: zone.zone_low, color, title, lineStyle: "dotted" });
+    specs.push({ price: zone.level, color, title, lineStyle: "solid" });
+    specs.push({ price: zone.zone_high, color, title, lineStyle: "dotted" });
+  });
+  return specs;
+}
+
+export function buildZoneLines(data: ChartData): ZoneLineSpec[] {
+  return [
+    ...toZoneLines(data.support_resistance.supports, "support"),
+    ...toZoneLines(data.support_resistance.resistances, "resistance"),
+  ];
+}

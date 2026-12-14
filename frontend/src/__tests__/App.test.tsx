@@ -3,6 +3,16 @@ import { render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 
+vi.mock("lightweight-charts", () => ({
+  createChart: vi.fn(),
+  CandlestickSeries: "candlestick",
+  HistogramSeries: "histogram",
+  LineSeries: "line",
+  LineStyle: { Solid: 0, Dotted: 1, Dashed: 2 },
+  ColorType: { Solid: "solid" },
+  CrosshairMode: { Normal: 0 },
+}));
+
 function renderAppWithQueryClient() {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -19,49 +29,54 @@ function renderAppWithQueryClient() {
   );
 }
 
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
 describe("MarketScope AI App", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
   });
 
-  it("renders main heading and loading state while health request is pending", () => {
+  it("renders the chart workspace heading and loading state while requests are pending", () => {
     const pendingFetch = vi.fn(() => new Promise<Response>(() => {}));
     vi.stubGlobal("fetch", pendingFetch);
 
     renderAppWithQueryClient();
 
     expect(screen.getByRole("heading", { name: "MarketScope AI" })).toBeInTheDocument();
-    expect(screen.getByText("Temel Altyapı Hazır")).toBeInTheDocument();
-    expect(screen.getByText("Backend bağlantısı kontrol ediliyor...")).toBeInTheDocument();
+    expect(screen.getByText("Enstrümanlar yükleniyor...")).toBeInTheDocument();
     expect(screen.getByTestId("backend-status-badge")).toHaveTextContent("Kontrol ediliyor...");
   });
 
-  it("displays backend liveness and SQLite readiness when health API succeeds", async () => {
+  it("displays backend liveness and the empty instrument state on success", async () => {
     const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/health")) {
-        return new Response(
-          JSON.stringify({
-            status: "ok",
-            service: "marketscope-backend",
-            environment: "development",
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-
-      return new Response(
-        JSON.stringify({
+      if (url.endsWith("/health/ready")) {
+        return jsonResponse({
           status: "ready",
           database: {
             connected: true,
             journal_mode: "wal",
             foreign_keys: true,
           },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
+        });
+      }
+      if (url.endsWith("/health")) {
+        return jsonResponse({
+          status: "ok",
+          service: "marketscope-backend",
+          environment: "development",
+        });
+      }
+      if (url.endsWith("/instruments")) {
+        return jsonResponse([]);
+      }
+      return jsonResponse({}, 404);
     });
 
     vi.stubGlobal("fetch", fetchMock);
@@ -72,22 +87,22 @@ describe("MarketScope AI App", () => {
       expect(screen.getByTestId("backend-status-badge")).toHaveTextContent("Backend Bağlı");
     });
 
+    expect(await screen.findByText("Henüz enstrüman yok")).toBeInTheDocument();
     expect(screen.getByText("marketscope-backend (ok)")).toBeInTheDocument();
-    expect(screen.getByText("development")).toBeInTheDocument();
     expect(screen.getByText("ready (wal, FK: Aktif)")).toBeInTheDocument();
   });
 
-  it("displays Turkish error state when health API fails", async () => {
+  it("displays a Turkish error state when health API fails", async () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error("connect ECONNREFUSED"));
     vi.stubGlobal("fetch", fetchMock);
 
     renderAppWithQueryClient();
 
     await waitFor(() => {
-      expect(screen.getByRole("alert")).toBeInTheDocument();
+      expect(screen.getByTestId("backend-status-badge")).toHaveTextContent("Bağlantı Hatası");
     });
 
-    expect(screen.getByTestId("backend-status-badge")).toHaveTextContent("Bağlantı Hatası");
     expect(screen.getByText("Backend sunucusuna ulaşılamadı")).toBeInTheDocument();
+    expect(screen.getByText("Enstrüman listesi alınamadı")).toBeInTheDocument();
   });
 });
