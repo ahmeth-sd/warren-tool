@@ -62,6 +62,16 @@ describe("seriesAdapters", () => {
     expect(points).toEqual([{ time: "2024-01-02", value: 101.2 }]);
   });
 
+  it("rejects misaligned line series in development and test", () => {
+    expect(() => toLinePoints(BARS, [1, 2])).toThrow(/bars and series must be aligned/);
+  });
+
+  it("rejects misaligned MACD histogram series in development and test", () => {
+    expect(() => toMacdHistogramPoints(BARS, [0.4, 0.2])).toThrow(
+      /bars and series must be aligned/,
+    );
+  });
+
   it("skips bars without volume and colors volume by candle direction", () => {
     const points = toVolumePoints(BARS);
 

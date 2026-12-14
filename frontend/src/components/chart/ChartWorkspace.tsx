@@ -158,7 +158,7 @@ export function ChartWorkspace() {
             {data ? (
               <>
                 <span>Son veri: {formatIsoDate(data.as_of_bar_date)}</span>
-                <span>Son kapanış: {formatMoney(data.last_close, data.currency)}</span>
+                <span>Son veri kapanışı: {formatMoney(data.last_close, data.currency)}</span>
                 <span>
                   Gösterilen bar: {data.bar_count} / hesaplanan: {data.history_bar_count}
                 </span>

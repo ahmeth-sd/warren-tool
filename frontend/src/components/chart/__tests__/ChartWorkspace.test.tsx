@@ -174,10 +174,12 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 function stubFetch(options: {
   chartData?: ChartData;
+  chartDataSequence?: ChartData[];
   chartStatus?: number;
   chartPending?: boolean;
 } = {}) {
   const chartData = options.chartData ?? makeChartData();
+  let chartDataCall = 0;
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const url = String(input);
     if (url.endsWith("/instruments")) {
@@ -190,7 +192,12 @@ function stubFetch(options: {
       if (options.chartStatus && options.chartStatus !== 200) {
         return Promise.resolve(jsonResponse({ detail: "Grafik verisi hatası" }, options.chartStatus));
       }
-      return Promise.resolve(jsonResponse(chartData));
+      const sequence = options.chartDataSequence;
+      const body = sequence
+        ? (sequence[Math.min(chartDataCall, sequence.length - 1)] ?? chartData)
+        : chartData;
+      chartDataCall += 1;
+      return Promise.resolve(jsonResponse(body));
     }
     return Promise.resolve(jsonResponse({}, 404));
   });
@@ -412,6 +419,35 @@ describe("ChartWorkspace", () => {
     await waitFor(() => {
       expect(candle?.createPriceLine).toHaveBeenCalledTimes(6);
     });
+  });
+
+  it("removes old support/resistance price lines when chart data changes", async () => {
+    stubFetch({
+      chartDataSequence: [makeChartData(), makeChartData({ timeframe: "1wk" })],
+    });
+    renderWorkspace();
+    await waitFor(() => {
+      expect(mocks.createChart).toHaveBeenCalledTimes(1);
+    });
+
+    const chart = lastChart();
+    const candle = chart.addSeries.mock.results[0]?.value;
+    await waitFor(() => {
+      expect(candle?.createPriceLine).toHaveBeenCalledTimes(6);
+    });
+    const firstPriceLine = candle?.createPriceLine.mock.results[0]?.value;
+
+    fireEvent.click(screen.getByRole("button", { name: "Haftalık" }));
+
+    await waitFor(() => {
+      expect(candle?.removePriceLine).toHaveBeenCalledTimes(6);
+    });
+    expect(candle?.removePriceLine).toHaveBeenCalledWith(firstPriceLine);
+
+    await waitFor(() => {
+      expect(candle?.createPriceLine).toHaveBeenCalledTimes(12);
+    });
+    expect(mocks.createChart).toHaveBeenCalledTimes(1);
   });
 
   it("removes the chart on unmount", async () => {

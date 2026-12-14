@@ -43,6 +43,27 @@ export function toCandles(bars: ChartBar[]): CandlePoint[] {
   }));
 }
 
+/**
+ * Fail loudly in development/test when the backend contract is violated.
+ * Production keeps the previous defensive behaviour (truncate to the shorter
+ * array) so a bad payload cannot crash the whole workspace.
+ */
+function assertAlignedSeries(
+  bars: ChartBar[],
+  series: (number | null)[],
+  adapter: string,
+): void {
+  if (bars.length === series.length) {
+    return;
+  }
+  if (import.meta.env.DEV) {
+    throw new Error(
+      `${adapter}: bars and series must be aligned ` +
+        `(received ${bars.length} bars and ${series.length} values)`,
+    );
+  }
+}
+
 export function toLinePoints(
   bars: ChartBar[],
   series: (number | null)[] | undefined,
@@ -50,6 +71,7 @@ export function toLinePoints(
   if (!series) {
     return [];
   }
+  assertAlignedSeries(bars, series, "toLinePoints");
   const points: LinePoint[] = [];
   const length = Math.min(bars.length, series.length);
   for (let index = 0; index < length; index += 1) {
@@ -85,6 +107,7 @@ export function toMacdHistogramPoints(
   if (!series) {
     return [];
   }
+  assertAlignedSeries(bars, series, "toMacdHistogramPoints");
   const points: ColoredPoint[] = [];
   const length = Math.min(bars.length, series.length);
   for (let index = 0; index < length; index += 1) {
