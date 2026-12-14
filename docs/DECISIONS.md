@@ -59,6 +59,20 @@ Onaylanmış kararlar burada kayıtlıdır. Gerçek bir teknik çelişki veya ye
   - Snapshot tek kanonik sürümlü Pydantic sözleşmesidir (`schema_version: 1.0.0`); `/api/instruments/{id}/analysis` yalnızca saklı `1d` barları okur, provider/sync çağırmaz. `last_close` saklı son günlük barın kapanışıdır, canlı fiyat değildir.
   - Veri yeterliliği: 0 bar `insufficient`, 1–199 bar `partial`, 200+ bar `sufficient`. İndikatörler tüm saklı günlük geçmişi kullanır; S/R son 250 barla sınırlıdır.
 
+## D-008: M3 Grafik Verisi Sözleşmesi ve Frontend Grafik Mimarisi
+- **Durum:** Onaylandı (M3 uygulaması).
+- **Karar:**
+  - M2 analiz snapshot'ı (`TechnicalAnalysisSnapshot`, `schema_version: 1.0.0`) ve `/analysis` **değişmez**. Snapshot yalnızca son değerleri taşır ve M4 LLM girdisi olarak kompakt kalır.
+  - Grafikler için ayrı, salt-okunur ve sürümlü bir read-model eklendi: `GET /api/instruments/{instrument_id}/chart-data?timeframe=1d|1wk&limit=1..5000` (varsayılan 500). Endpoint provider çağırmaz, DB'ye yazmaz; yalnızca saklı barları okur.
+  - İndikatörler (SMA 20/50/200, EMA 12/26/50, RSI 14 Wilder, MACD 12/26/9, Bollinger 20/2) **tüm saklı geçmişte** M2 fonksiyonlarıyla hesaplanır, ardından son `limit` bar dilimlenir. Bu, SMA-200 gibi yavaş göstergelerin pencere başında doğru kalması için zorunludur.
+  - `bars` ve `series.*` aynı uzunluktadır ve indeksle hizalıdır; ısınma dönemleri JSON `null` olarak döner. Değerler yalnızca response oluşturulurken 6 ondalığa yuvarlanır.
+  - Metadata: `bar_count` dönen bar sayısı, `history_bar_count` hesapta kullanılan tam geçmiş, `first_bar_date` dönen dilimin ilk tarihi, `as_of_bar_date` tam geçmişin son bar tarihi, `last_close` tam geçmişin son saklı kapanışıdır (canlı fiyat değildir). `data_sufficiency` tam geçmişe göre hesaplanır ve `limit` değişiminden etkilenmez.
+  - Destek/direnç seçili timeframe'in son 250 barından M2 `PivotClusterSupportResistanceDetector` ile hesaplanır; snapshot ile aynı `nearest_zones` yardımcısı kullanılarak fiyata en yakın 3 destek + 3 direnç döndürülür (günlük parity testi zorunlu).
+  - `1wk` serileri yalnızca saklı haftalık barlardan üretilir; frontend günlük barlardan haftalık resampling yapmaz. Haftalık veri yoksa boş veri + `insufficient` + `no_bars` döner ve UI Türkçe veri hazırlama yönlendirmesi gösterir.
+  - Boş veri HTTP 200 + boş `bars/series`; bilinmeyen enstrüman 404; geçersiz parametre 422; bozuk saklı veri 500 (`AnalysisValidationError`, M2 ile aynı yaklaşım).
+  - Frontend hiçbir indikatör veya S/R hesabı yapmaz; adapter'lar yalnızca API değerlerini Lightweight Charts `{time, value}` biçimine eşler ve `null` noktaları atlar. `bar_date` doğrudan `YYYY-MM-DD` BusinessDay string'i olarak kullanılır; saat dilimi dönüşümü yapılmaz.
+  - Grafik: TradingView Lightweight Charts `^5.4.0`, v5 `addSeries(definition, options, paneIndex)` API'si; tek chart içinde pane 0 fiyat + overlay'ler, pane 1 hacim, pane 2 RSI, pane 3 MACD. Chart bir kez oluşturulur, veri değişiminde `setData`, görünürlükte `applyOptions({visible})`/`pane.setVisible`, unmount'ta `chart.remove()` kullanılır. `autoSize` aktiftir. Lisans gereği `NOTICE` dosyası ve UI'da TradingView atıf bağlantısı korunur.
+
 ---
 
 ## Açık Teknik Kararlar (`OPEN QUESTION`)

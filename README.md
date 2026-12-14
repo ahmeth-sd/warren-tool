@@ -2,7 +2,7 @@
 
 Kişisel kullanım için **local-first** yatırım araştırma ve teknik analiz uygulaması.
 
-**Güncel Durum (2026-12-13):** M2 — Technical Analysis Engine tamamlandı. Sıradaki aşama: M3 — Frontend Dashboard.
+**Güncel Durum (2026-12-14):** M3 — Frontend Charting tamamlandı. Sıradaki aşama: M4 — AI Reports.
 
 - Mimari ve dokümantasyon: [ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Ürün kararları (ADR): [DECISIONS.md](docs/DECISIONS.md)
@@ -95,7 +95,23 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/instruments/{instrument_id}/analysi
 - Destek/direnç, son 250 günlük barda 5/5 pivot + tolerans kümelemesiyle bölge olarak hesaplanır; snapshot fiyata en yakın 3 destek ve 3 direnç bölgesini içerir.
 - Snapshot (`schema_version: 1.0.0`), enstrüman kimliği, kaynak sağlayıcı, gecikme notu, yöntem/parametre kayıtları ve üretim zamanını taşır; ileride AI raporlarında aynı sözleşme kullanılacaktır.
 
-### 6. Test ve Kalite Kontrolleri
+### 6. Grafik Verisi Endpoint'i (M3)
+
+Frontend grafiği, M2 snapshot'ından ayrı bir salt-okunur seri sözleşmesi kullanır ([D-008](docs/DECISIONS.md#d-008-m3-grafik-verisi-sözleşmesi-ve-frontend-grafik-mimarisi)). Endpoint provider çağırmaz ve DB'ye yazmaz; önce M1.2 adımlarıyla `1d` ve/veya `1wk` veriyi senkronize edin:
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/api/instruments/{instrument_id}/chart-data?timeframe=1d&limit=500"
+Invoke-RestMethod "http://127.0.0.1:8000/api/instruments/{instrument_id}/chart-data?timeframe=1wk&limit=500"
+```
+
+- `timeframe`: `1d` veya `1wk`; `limit`: 1–5000 (varsayılan 500).
+- İndikatörler (SMA 20/50/200, EMA 12/26/50, RSI 14 Wilder, MACD 12/26/9, Bollinger 20/2) tüm saklı geçmişte hesaplanır, ardından son `limit` bar döndürülür. `series.*` dizileri `bars` ile aynı uzunluktadır; ısınma dönemleri `null`'dır.
+- `bar_count` dönen bar, `history_bar_count` hesapta kullanılan tam geçmiş, `as_of_bar_date` son saklı bar tarihi, `last_close` son saklı kapanıştır (canlı fiyat değildir). `data_sufficiency` tam geçmişe göre hesaplanır ve `limit`'ten etkilenmez.
+- Destek/direnç seçili timeframe'in son 250 barından hesaplanır; fiyata en yakın 3 destek + 3 direnç döner. Günlük (`1d`) sonuçları `/analysis` snapshot'ı ile parity testiyle doğrulanır.
+- Boş veri HTTP 200 + boş `bars/series` + `insufficient` + `no_bars`; bilinmeyen enstrüman 404; geçersiz parametre 422; bozuk saklı veri 500.
+- Haftalık grafik yalnızca saklı `1wk` barlarını kullanır; frontend resampling yapmaz. Haftalık veri yoksa UI Türkçe veri hazırlama adımlarını gösterir.
+
+### 7. Test ve Kalite Kontrolleri
 ```powershell
 cd backend
 uv run pytest
@@ -105,7 +121,7 @@ uv run ruff format --check .
 
 ---
 
-## Yerel Geliştirme Kurulumu (Frontend — M0.2)
+## Yerel Geliştirme Kurulumu (Frontend — M3)
 
 ### Önkoşullar
 - Node.js `>=20.19.0` (doğrulanan sürüm: `v24.10.0`) ve npm `>=10.0.0`
@@ -129,6 +145,8 @@ cd frontend
 npm run dev
 ```
 Tarayıcı adresi: `http://127.0.0.1:5173`
+
+Grafik çalışma alanı: enstrüman seçimi (`sembol · borsa · para birimi`), günlük/haftalık geçiş, mum + hacim, SMA 20/50/200, EMA 12/26/50, Bollinger, destek/direnç bölgeleri, RSI ve MACD panelleri. Tüm indikatör ve S/R değerleri backend'den gelir; frontend hesap yapmaz. Veri yoksa Türkçe empty state M1.2 veri hazırlama adımlarını gösterir. Lightweight Charts lisans atıfı `frontend/NOTICE` ve arayüz altbilgisinde yer alır.
 
 ### 4. Test, Lint, Type-Check ve Build
 ```powershell
