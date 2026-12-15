@@ -107,6 +107,24 @@ Onaylanmış kararlar burada kayıtlıdır. Gerçek bir teknik çelişki veya ye
   - Ücretli özellik kullanılmaz: araç/grounding/thinking gibi ek özellikler yapılandırılmaz; tek seferlik stateless çağrı ve açık `attempts=1` retry politikası korunur.
   - Token kullanımı (varsa) ve gecikme, mevcut `input_snapshot_json.token_usage` alanına kaydedilir; şema/migration değişmez. Hash/reuse/arşiv/doğrulama davranışları aynen korunur.
 
+## D-013: Resmî Dokümana Göre Interactions API + Structured Output ve Gerçek Üretim Doğrulaması
+- **Durum:** Onaylandı (gerçek Gemini çağrısı kullanıcı anahtarıyla doğrulandı; D-012'nin `gemini-2.5-flash` + GenerateContent kararı geçersizleşti).
+- **Karar:**
+  - Resmî AI Studio dokümanı (`/docs/get-started`, `/docs/structured-output`, `/docs/text-generation`, `/docs/whats-new-gemini-4-hydrogen`) güncel varsayılan olarak **Interactions API**'yi (`client.aio.interactions.create`, `store=False`, `response_format={type:text, mime_type:application/json, schema:<json_schema>}`) ve örnek model olarak `gemini-4-hydrogen`'ı gösteriyor; `generateContent` legacy kabul ediliyor. Provider bu nedenle Interactions API'ye geçirildi; model adı yine `GEMINI_MODEL` env'inden okunur.
+  - Structured output şeması `AIReportDraft.model_json_schema()`'dan üretilir; Pydantic `extra="forbid"` kaynaklı `additionalProperties` / `additional_properties` anahtarları transport şemasından özyinelemeli ayıklanır (aksi halde API 400 `INVALID_ARGUMENT` döner). Pydantic doğrulaması sunucu tarafında strict kalır.
+  - Gemini 4 Hydrogen varsayılan `high` thinking kullanır ve thinking token'ları `max_output_tokens` içinde sayılır; bu sınırlı yapılandırılmış çıkarım görevi için `generation_config={thinking_level: "low", max_output_tokens: 8192}` gönderilir. Gemini 4 sampling parametrelerini (`temperature`/`top_p`/`top_k`) yok saydığından bu alanlar gönderilmez; retry açıkça `attempts=1`'dir.
+  - `gemini-2.5-flash` ve `gemini-2.5-flash-lite` yeni kullanıcılar için 404 ("no longer available to new users") döndü. `gemini-4-hydrogen` gerçek çağrılarda hem Interactions hem GenerateContent'te sağlayıcı tarafında 503 "high demand" verdi (istek biçimi hatası değil). Bu nedenle kodda model sabitlenmedi; gerçek üretim doğrulaması API'nin önerdiği `gemini-3.5-flash-lite` ile yapıldı ve yerel `.env` (git dışı) içinde `GEMINI_MODEL=gemini-3.5-flash-lite` olarak bırakıldı. Hydrogen sağlayıcıda tekrar açıldığında yalnızca `GEMINI_MODEL=gemini-4-hydrogen` yapmak yeterlidir.
+  - Gerçek uçtan uca doğrulama: `POST /api/instruments/9/ai-reports {"timeframe":"1d"}` → HTTP 201, 11,65 sn; `ai_reports` id=1, `model_name=gemini-3.5-flash-lite`, `as_of_bar_date=2026-12-14`; `input_snapshot_json.token_usage={input_tokens:1541, output_tokens:1174, latency_ms:11537}`; aynı istek tekrarında HTTP 200 + `reused:true` (28 ms), yeni DB satırı/provider çağrısı yok. Destek/direnç seviyeleri snapshot ile birebir eşleşti; rapor Türkçe ve yatırım tavsiyesi/garanti ifadesi içermiyor; backend logunda API anahtarı yok. Tarayıcıda AAPL raporu açıldı, konsol hatası/başarısız ağ isteği yok (48 istek).
+  - Snapshot hash, reuse anahtarı, arşiv, DB şeması, M2 hesaplamaları, Türkçe Markdown ve doğrulama kuralları değişmedi; migration yok.
+
+## D-014: Thinking Seviyesi ve Token Bütçesinin Yapılandırılabilir Yapılması
+- **Durum:** Onaylandı (kullanıcı kararı: Google AI Plus üyeliği ve artırılmış kota ile `low` yerine daha makul bir thinking seviyesi).
+- **Karar:**
+  - Sabit `_THINKING_LEVEL = "low"` kaldırıldı; provider `thinking_level` ve isteğe bağlı `max_output_tokens` alır. Varsayılanlar `medium` ve `12288`'dir; `GEMINI_THINKING_LEVEL` (`minimal|low|medium|high|xhigh`) ve `GEMINI_MAX_OUTPUT_TOKENS` (`1024–65536`) env değişkenleriyle yönetilir ve `.env.example` içinde belgelenir.
+  - Thinking token'ları Gemini 4'te `max_output_tokens` içinden sayıldığı için bütçe 8192'den 12288'e çıkarıldı; geçersiz thinking seviyesi hem Settings doğrulamasında hem provider sınırında reddedilir.
+  - Gerçek doğrulama (`force=true`, AAPL `1d`, `gemini-3.5-flash-lite`): `medium` thinking ile HTTP 201, 13,56 sn, `token_usage={input_tokens:1541, output_tokens:1116, latency_ms:13561}`; yeni rapor id=2 daha isabetli bir ifadeyle (fiyat Bollinger alt bandının altında) üretildi ve tüm doğrulamalardan geçti. `low` raporu id=1 arşivde korunur; kuvvet uygulanmamış tekrar isteği en güncel eşleşen raporu (id=2) 200 + `reused:true` ile döndürdü.
+  - Reuse anahtarı/snapshot hash/arşiv/DB şeması değişmedi; env değişikliği sonrası farklı bir thinking seviyesiyle yeni rapor istenirse arayüzdeki "Zorla yeniden üret" (`force=true`) kullanılır.
+
 ---
 
 ## Açık Teknik Kararlar (`OPEN QUESTION`)
