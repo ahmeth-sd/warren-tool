@@ -14,6 +14,8 @@ def test_settings_read_environment_variables(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("MARKET_DATA_CACHE_TTL_HOURS", "12")
     monkeypatch.setenv("GEMINI_API_KEY", "test-secret-value-12345")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-test-model")
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", "HIGH")
+    monkeypatch.setenv("GEMINI_MAX_OUTPUT_TOKENS", "16384")
     get_settings.cache_clear()
 
     settings = Settings(_env_file=None)
@@ -22,6 +24,8 @@ def test_settings_read_environment_variables(monkeypatch: pytest.MonkeyPatch) ->
     assert settings.log_level == "WARNING"
     assert settings.market_data_cache_ttl_hours == 12
     assert settings.gemini_model == "gemini-test-model"
+    assert settings.gemini_thinking_level == "high"
+    assert settings.gemini_max_output_tokens == 16384
     assert settings.gemini_api_key is not None
     assert settings.gemini_api_key.get_secret_value() == "test-secret-value-12345"
     assert "test-secret-value-12345" not in repr(settings)
@@ -36,6 +40,8 @@ def test_settings_allow_missing_or_blank_gemini_key(monkeypatch: pytest.MonkeyPa
 
     assert settings.gemini_api_key is None
     assert settings.gemini_model is None
+    assert settings.gemini_thinking_level == "medium"
+    assert settings.gemini_max_output_tokens == 12288
     assert settings.get_secret_values() == ()
 
 

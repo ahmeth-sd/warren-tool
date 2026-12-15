@@ -52,6 +52,8 @@ def create_app(
             ),
             model=resolved_settings.gemini_model,
             timeout_seconds=resolved_settings.gemini_timeout_seconds,
+            thinking_level=resolved_settings.gemini_thinking_level,
+            max_output_tokens=resolved_settings.gemini_max_output_tokens,
         )
 
         app.state.settings = resolved_settings

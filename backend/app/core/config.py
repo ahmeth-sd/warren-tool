@@ -1,9 +1,12 @@
 """Application configuration loaded from environment variables and .env."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ThinkingLevel = Literal["minimal", "low", "medium", "high", "xhigh"]
 
 
 class Settings(BaseSettings):
@@ -25,6 +28,15 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr | None = None
     gemini_model: str | None = None
     gemini_timeout_seconds: int = Field(default=60, ge=5, le=300)
+    gemini_thinking_level: ThinkingLevel = "medium"
+    gemini_max_output_tokens: int = Field(default=12288, ge=1024, le=65536)
+
+    @field_validator("gemini_thinking_level", mode="before")
+    @classmethod
+    def _normalize_thinking_level(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
     @field_validator("gemini_api_key", mode="before")
     @classmethod

@@ -469,13 +469,13 @@ def test_mock_provider_raises_configured_failure() -> None:
 # --- gemini provider (fake SDK client, no network) ------------------------
 
 
-class FakeModels:
+class FakeInteractions:
     def __init__(self, response: Any = None, error: Exception | None = None) -> None:
         self._response = response
         self._error = error
         self.calls: list[dict[str, Any]] = []
 
-    async def generate_content(self, **kwargs: Any) -> Any:
+    async def create(self, **kwargs: Any) -> Any:
         self.calls.append(kwargs)
         if self._error is not None:
             raise self._error
@@ -484,28 +484,23 @@ class FakeModels:
 
 class FakeClient:
     def __init__(self, response: Any = None, error: Exception | None = None) -> None:
-        self.aio = SimpleNamespace(models=FakeModels(response, error))
+        self.aio = SimpleNamespace(interactions=FakeInteractions(response, error))
         self.closed = False
 
     def close(self) -> None:
         self.closed = True
 
 
-def make_response(
+def make_interaction(
     payload: dict[str, Any] | None = None,
     *,
-    parsed_via_model: bool = True,
-    finish_reason: str = "STOP",
+    status: str = "completed",
     text: str | None = None,
 ) -> Any:
-    parsed: Any = None
-    if parsed_via_model and payload is not None:
-        parsed = AIReportDraft.model_validate(payload)
     return SimpleNamespace(
-        parsed=parsed,
-        candidates=[SimpleNamespace(finish_reason=SimpleNamespace(name=finish_reason))],
-        usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=20),
-        text=json.dumps(payload) if (text is None and payload is not None) else text,
+        status=status,
+        output_text=json.dumps(payload) if (text is None and payload is not None) else text,
+        usage=SimpleNamespace(total_input_tokens=10, total_output_tokens=20),
     )
 
 
@@ -551,53 +546,112 @@ def test_gemini_provider_requires_configuration() -> None:
 
 def test_gemini_provider_parses_structured_response() -> None:
     payload = build_mock_report(build_prompt_payload(make_snapshot()))
-    client = FakeClient(response=make_response(payload))
+    client = FakeClient(response=make_interaction(payload))
     result = asyncio.run(provider_with(client).generate(make_request()))
     assert result.content == payload
     assert result.model_name == "gemini-test"
     assert result.input_tokens == 10
     assert result.output_tokens == 20
-    assert result.finish_reason == "STOP"
+    assert result.finish_reason == "completed"
     assert client.closed is True
-    sent = client.aio.models.calls[0]
+    sent = client.aio.interactions.calls[0]
     assert sent["model"] == "gemini-test"
-    assert sent["config"].response_mime_type == "application/json"
-    assert sent["config"].response_schema is AIReportDraft
-    assert sent["config"].system_instruction == "sys"
-    assert sent["config"].temperature == 0.2
+    assert sent["store"] is False
+    response_format = sent["response_format"]
+    assert response_format["type"] == "text"
+    assert response_format["mime_type"] == "application/json"
+    schema = response_format["schema"]
+    assert isinstance(schema, dict)
+    assert "headline" in schema["properties"]
+    assert "additionalProperties" not in json.dumps(schema)
+    assert "additional_properties" not in json.dumps(schema)
+    assert sent["system_instruction"] == "sys"
+    assert sent["generation_config"] == {
+        "thinking_level": "medium",
+        "max_output_tokens": 8192,
+    }
+    assert "temperature" not in sent
+    assert "temperature" not in sent["generation_config"]
 
 
-def test_gemini_provider_parses_json_text_fallback() -> None:
+def test_gemini_provider_uses_configured_thinking_and_token_budget() -> None:
     payload = build_mock_report(build_prompt_payload(make_snapshot()))
-    response = make_response(payload, parsed_via_model=False)
-    result = asyncio.run(provider_with(FakeClient(response=response)).generate(make_request()))
-    assert result.content == payload
+    client = FakeClient(response=make_interaction(payload))
+    provider = GeminiProvider(
+        api_key="test-key",
+        model="gemini-test",
+        thinking_level="HIGH",
+        max_output_tokens=16384,
+        client_factory=lambda _key, _timeout: client,
+    )
+    asyncio.run(provider.generate(make_request()))
+    sent = client.aio.interactions.calls[0]
+    assert sent["generation_config"] == {
+        "thinking_level": "high",
+        "max_output_tokens": 16384,
+    }
 
 
-def test_draft_schema_converts_to_gemini_schema() -> None:
-    from google.genai import types as genai_types
+def test_gemini_provider_rejects_unknown_thinking_level() -> None:
+    with pytest.raises(ValueError):
+        GeminiProvider(api_key="test-key", model="gemini-test", thinking_level="turbo")
 
-    json_schema = genai_types.JSONSchema(**AIReportDraft.model_json_schema())
-    schema = genai_types.Schema.from_json_schema(json_schema=json_schema)
-    dumped = schema.model_dump(exclude_none=True)
-    assert "headline" in dumped["properties"]
-    assert dumped["properties"]["trend"]["type"] == "OBJECT"
+
+def test_gemini_response_schema_strips_additional_properties() -> None:
+    schema = gemini_module._gemini_response_schema(AIReportDraft)
+    serialized = json.dumps(schema)
+
+    # extra="forbid" on the Pydantic draft models emits additionalProperties,
+    # which GenerateContent rejects with 400 INVALID_ARGUMENT at every depth.
+    assert "additionalProperties" not in serialized
+    assert "additional_properties" not in serialized
+    assert "headline" in schema["properties"]
+    assert schema["properties"]["trend"] == {"$ref": "#/$defs/TrendDraft"}
+    # Nested models live under $defs and must be stripped as well.
+    evidence = schema["$defs"]["TrendDraft"]["properties"]["evidence"]
+    assert evidence["items"] == {"$ref": "#/$defs/EvidenceItemDraft"}
+    assert set(schema["$defs"]["EvidenceItemDraft"]["properties"]) == {"title", "detail"}
+    assert "additionalProperties" not in schema["$defs"]["EvidenceItemDraft"]
+
+
+def test_draft_schema_still_rejects_extra_fields() -> None:
+    payload = build_mock_report(build_prompt_payload(make_snapshot()))
+    with pytest.raises(ValidationError):
+        AIReportDraft.model_validate({**payload, "extra_field": "x"})
 
 
 def test_gemini_provider_rejects_empty_response() -> None:
-    response = SimpleNamespace(parsed=None, candidates=[], usage_metadata=None, text="")
+    response = make_interaction(status="completed", text="")
     with pytest.raises(LLMInvalidOutputError):
         asyncio.run(provider_with(FakeClient(response=response)).generate(make_request()))
 
 
 def test_gemini_provider_rejects_truncated_response() -> None:
-    response = make_response({}, parsed_via_model=False, finish_reason="MAX_TOKENS", text="{}")
+    response = make_interaction(status="incomplete", text="{}")
+    with pytest.raises(LLMInvalidOutputError):
+        asyncio.run(provider_with(FakeClient(response=response)).generate(make_request()))
+
+
+def test_gemini_provider_rejects_budget_exceeded_response() -> None:
+    response = make_interaction(status="budget_exceeded", text="{}")
+    with pytest.raises(LLMInvalidOutputError):
+        asyncio.run(provider_with(FakeClient(response=response)).generate(make_request()))
+
+
+def test_gemini_provider_rejects_non_completed_status() -> None:
+    response = make_interaction(status="failed", text="{}")
     with pytest.raises(LLMInvalidOutputError):
         asyncio.run(provider_with(FakeClient(response=response)).generate(make_request()))
 
 
 def test_gemini_provider_rejects_non_json_output() -> None:
-    response = make_response(parsed_via_model=False, text="json olmayan metin")
+    response = make_interaction(text="json olmayan metin")
+    with pytest.raises(LLMInvalidOutputError):
+        asyncio.run(provider_with(FakeClient(response=response)).generate(make_request()))
+
+
+def test_gemini_provider_rejects_non_object_json_output() -> None:
+    response = make_interaction(text="[]")
     with pytest.raises(LLMInvalidOutputError):
         asyncio.run(provider_with(FakeClient(response=response)).generate(make_request()))
 

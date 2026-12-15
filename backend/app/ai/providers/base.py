@@ -17,7 +17,10 @@ class LLMRequest:
     payload: dict[str, Any]
     user_instruction: str
     response_schema: type[BaseModel]
-    max_output_tokens: int = 2000
+    # Gemini 4 counts thinking tokens against max_output_tokens; keep enough
+    # headroom for a full structured report plus configured reasoning.
+    max_output_tokens: int = 8192
+    # Kept for provider-agnostic callers; Gemini 4 ignores sampling parameters.
     temperature: float = 0.2
     metadata: dict[str, Any] = field(default_factory=dict)
 
