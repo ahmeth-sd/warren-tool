@@ -205,7 +205,7 @@ export function ChartWorkspace() {
               <PriceChart data={data ?? null} visibility={visibility} />
 
               {chartQuery.isLoading ? (
-                <div className="absolute inset-0 flex items-center justify-center bg-white/85 p-4">
+                <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/85 p-4">
                   <ChartStatus
                     variant="loading"
                     title="Grafik verisi yükleniyor..."
@@ -215,7 +215,7 @@ export function ChartWorkspace() {
               ) : null}
 
               {chartQuery.isError ? (
-                <div className="absolute inset-0 flex items-center justify-center bg-white/85 p-4">
+                <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/85 p-4">
                   <ChartStatus
                     variant="error"
                     title="Grafik verisi alınamadı"
@@ -232,7 +232,7 @@ export function ChartWorkspace() {
               ) : null}
 
               {data && data.bar_count === 0 ? (
-                <div className="absolute inset-0 flex items-center justify-center bg-white/85 p-4">
+                <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/85 p-4">
                   <ChartStatus
                     variant="empty"
                     title="Seçili zaman diliminde saklı veri yok"
