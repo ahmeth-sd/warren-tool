@@ -94,6 +94,19 @@ Onaylanmış kararlar burada kayıtlıdır. Gerçek bir teknik çelişki veya ye
   - Geri yükleme, yedek dosyasının veritabanı dosyasıyla değiştirilmesiyle yapılır (uygulama kapalıyken); doğrulama, geri yüklenen dosyada `PRAGMA integrity_check = ok` ve tablo sayıları kontrolüyle test edilir.
   - Yedek dosyaları veritabanının tam kopyasıdır (barlar, rapor snapshot'ları); veritabanı dosyasıyla aynı hassasiyetle saklanmalıdır. API anahtarı veritabanında tutulmaz. `backups/` dizini Git dışında tutulur.
 
+## D-011: Gemini Interactions API'ye Geçiş ve Güvenli Tanılama Loglaması
+- **Durum:** Onaylandı (M4 sonrası düzeltme; D-009'un provider taşıması güncellenir, şema/doğrulama/reuse davranışları aynı kalır).
+- **Karar:**
+  - `gemini-4-hydrogen` için resmi dokümantasyon (AI Studio get-started) **Interactions API**'yi (`client.aio.interactions.create`, `store=False`, `response_format={type:text, mime_type:application/json, schema:<json_schema>}`, `generation_config={temperature, max_output_tokens}`) gösteriyor. Klasik `models.generate_content` bu modelde ~0,6 sn içinde 502 ile reddedildi (ilk gerçek çağrı kanıtı); provider bu nedenle Interactions API'ye taşındı. Çıktı `interaction.output_text` içindeki JSON'dan okunur; `status != completed` geçersiz çıktı sayılır; token sayıları `usage.total_input_tokens/total_output_tokens` alanlarından alınır.
+  - Provider hataları backend loguna yalnızca güvenli tanılama alanlarıyla yazılır: `error_class`, `http_code`, `provider_status`, `request_id` (yoksa `unknown`). Hata mesajı, response gövdesi, başlıklar (istek kimliği dışında) ve API anahtarı loglanmaz; loglama hatası asıl hatayı maskelemez. API kullanıcı mesajları değişmez.
+
+## D-012: Ücretsiz Kota için `gemini-2.5-flash` + GenerateContent API'sine Dönüş
+- **Durum:** Onaylandı (kullanıcı kararı; D-011'deki Interactions taşıması yalnızca `gemini-4-hydrogen` için geçerliydi ve gerçek çağrılarda 503 verdi).
+- **Karar:**
+  - Varsayılan hedef model `gemini-2.5-flash` (ücretsiz kota); provider, bu model için resmi olarak desteklenen **GenerateContent API**'sini (`client.aio.models.generate_content` + `GenerateContentConfig(response_schema=<Pydantic sınıfı>, response_mime_type="application/json")`) kullanır. Model adı yine `GEMINI_MODEL` env'inden okunur; kodda sabitlenmez.
+  - Ücretli özellik kullanılmaz: araç/grounding/thinking gibi ek özellikler yapılandırılmaz; tek seferlik stateless çağrı ve açık `attempts=1` retry politikası korunur.
+  - Token kullanımı (varsa) ve gecikme, mevcut `input_snapshot_json.token_usage` alanına kaydedilir; şema/migration değişmez. Hash/reuse/arşiv/doğrulama davranışları aynen korunur.
+
 ---
 
 ## Açık Teknik Kararlar (`OPEN QUESTION`)
