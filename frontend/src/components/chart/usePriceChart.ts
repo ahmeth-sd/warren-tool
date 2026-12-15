@@ -306,7 +306,7 @@ export function usePriceChart(
             color: spec.color,
             lineWidth: 1,
             lineStyle: ZONE_LINE_STYLE[spec.lineStyle],
-            axisLabelVisible: zonesVisible,
+            axisLabelVisible: zonesVisible && spec.showAxisLabel,
             lineVisible: zonesVisible,
             title: spec.title,
           }),

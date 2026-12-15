@@ -96,8 +96,26 @@ describe("seriesAdapters", () => {
     expect(specs.map((spec) => spec.price)).toEqual([98, 99, 100]);
     expect(specs.map((spec) => spec.lineStyle)).toEqual(["dotted", "solid", "dotted"]);
     expect(specs.every((spec) => spec.color === CHART_COLORS.support)).toBe(true);
-    expect(specs[1]?.title).toContain("Destek 1");
+    // Only the level line carries the visible label; boundaries stay unlabeled.
+    expect(specs.map((spec) => spec.title)).toEqual([
+      "",
+      expect.stringContaining("Destek 1"),
+      "",
+    ]);
     expect(specs[1]?.title).toContain("3 temas");
+    expect(specs.map((spec) => spec.showAxisLabel)).toEqual([false, true, false]);
+  });
+
+  it("draws a single labeled line for zero-width zones", () => {
+    const specs = toZoneLines(
+      [{ zone_low: 99, zone_high: 99, level: 99, touches: 1, strength: 1, last_touch_date: "2024-01-02" }],
+      "support",
+    );
+
+    expect(specs).toHaveLength(1);
+    expect(specs[0]?.price).toBe(99);
+    expect(specs[0]?.title).toContain("Destek 1");
+    expect(specs[0]?.title).toContain("1 temas");
   });
 
   it("builds support and resistance lines from a full chart payload", () => {

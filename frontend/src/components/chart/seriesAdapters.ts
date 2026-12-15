@@ -31,6 +31,8 @@ export interface ZoneLineSpec {
   color: string;
   title: string;
   lineStyle: "solid" | "dotted";
+  /** Only the zone level line carries a title and axis label. */
+  showAxisLabel: boolean;
 }
 
 export function toCandles(bars: ChartBar[]): CandlePoint[] {
@@ -140,8 +142,13 @@ export function lastSeriesValue(series: (number | null)[] | undefined): number |
 }
 
 /**
- * Expand one backend zone into its three price lines (low / level / high).
- * The zone boundaries are never invented here; they come from the API.
+ * Expand one backend zone into price lines without repeating its label.
+ *
+ * Only the zone `level` (the mean of the clustered pivot prices) gets the
+ * visible title/axis label.  The zone_low/zone_high boundaries are drawn as
+ * unlabeled dotted lines so the band stays visible, and are skipped entirely
+ * for zero-width (single-touch) zones where all three prices coincide.
+ * Boundaries are never invented here; they come from the API.
  */
 export function toZoneLines(
   zones: PriceLevelZone[],
@@ -152,9 +159,25 @@ export function toZoneLines(
   const specs: ZoneLineSpec[] = [];
   zones.forEach((zone, index) => {
     const title = `${label} ${index + 1} · ${zone.touches} temas`;
-    specs.push({ price: zone.zone_low, color, title, lineStyle: "dotted" });
-    specs.push({ price: zone.level, color, title, lineStyle: "solid" });
-    specs.push({ price: zone.zone_high, color, title, lineStyle: "dotted" });
+    if (zone.zone_low < zone.level) {
+      specs.push({
+        price: zone.zone_low,
+        color,
+        title: "",
+        lineStyle: "dotted",
+        showAxisLabel: false,
+      });
+    }
+    specs.push({ price: zone.level, color, title, lineStyle: "solid", showAxisLabel: true });
+    if (zone.zone_high > zone.level) {
+      specs.push({
+        price: zone.zone_high,
+        color,
+        title: "",
+        lineStyle: "dotted",
+        showAxisLabel: false,
+      });
+    }
   });
   return specs;
 }
