@@ -159,6 +159,11 @@ class AIReportService:
                     "snapshot": snapshot.model_dump(mode="json"),
                     "pack_version": INPUT_PACK_VERSION,
                     "snapshot_hash": snapshot_hash,
+                    "token_usage": {
+                        "input_tokens": result.input_tokens,
+                        "output_tokens": result.output_tokens,
+                        "latency_ms": result.latency_ms,
+                    },
                 },
                 report_json=content.model_dump(mode="json"),
                 report_markdown=markdown,

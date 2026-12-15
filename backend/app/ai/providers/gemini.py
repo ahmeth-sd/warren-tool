@@ -1,15 +1,20 @@
 """Google Gen AI (`google-genai`) provider using structured output.
 
-A single stateless ``generate_content`` call is used per report.  The provider
-owns SDK-specific concerns: timeout, error translation, empty/truncated
-response detection, and JSON extraction.  It never exposes raw SDK exceptions
-or the API key to callers.
+Uses the GenerateContent API (``client.aio.models.generate_content``) with
+JSON structured output via ``response_schema`` — the officially supported
+path for ``gemini-2.5-flash``.  (The Interactions API used for
+``gemini-4-hydrogen`` returned provider 503s in real calls; see D-011/D-012.)
+A single stateless call is made per report.  The provider owns SDK-specific
+concerns: timeout, error translation, safe diagnostic logging,
+empty/truncated response detection, and JSON extraction.  It never exposes
+raw SDK exceptions or the API key to callers.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -28,6 +33,8 @@ from app.ai.errors import (
     LLMTimeoutError,
 )
 from app.ai.providers.base import LLMRequest, LLMResult
+
+logger = logging.getLogger(__name__)
 
 _BLOCKED_FINISH_REASONS = {
     "SAFETY",
@@ -99,10 +106,13 @@ class GeminiProvider:
                 timeout=self._timeout_seconds + 5,
             )
         except TimeoutError as exc:
+            _log_provider_error(exc)
             raise LLMTimeoutError("AI sağlayıcı zaman aşımına uğradı.") from exc
         except errors.APIError as exc:
+            _log_provider_error(exc)
             raise _translate_api_error(exc) from exc
         except Exception as exc:  # noqa: BLE001 - provider boundary translates all
+            _log_provider_error(exc)
             if "timeout" in type(exc).__name__.lower():
                 raise LLMTimeoutError("AI sağlayıcı zaman aşımına uğradı.") from exc
             raise LLMProviderError("AI sağlayıcısına ulaşılamadı.") from exc
@@ -195,6 +205,48 @@ def _usage(response: Any) -> tuple[int | None, int | None]:
         getattr(usage, "prompt_token_count", None),
         getattr(usage, "candidates_token_count", None),
     )
+
+
+def _log_provider_error(exc: BaseException) -> None:
+    """Log safe diagnostic fields only; never mask the original error.
+
+    Logs the exception class, HTTP/provider status codes, and request id when
+    available.  Error messages, response bodies, headers (other than the
+    request id), and the API key are never logged.
+    """
+    with suppress(Exception):
+        error_class = type(exc).__name__
+        code = getattr(exc, "code", None)
+        response = getattr(exc, "response", None)
+        if not isinstance(code, int):
+            status_code = getattr(response, "status_code", None)
+            code = status_code if isinstance(status_code, int) else "unknown"
+        provider_status = _sanitize_token(getattr(exc, "status", None)) or "unknown"
+        request_id = "unknown"
+        headers = getattr(response, "headers", None)
+        if headers is not None:
+            for header_name in ("x-request-id", "x-goog-request-id", "request-id"):
+                try:
+                    value = headers.get(header_name)
+                except Exception:  # noqa: BLE001 - diagnostic only
+                    value = None
+                if value:
+                    request_id = _sanitize_token(value) or "unknown"
+                    break
+        logger.warning(
+            "llm_provider_error error_class=%s http_code=%s provider_status=%s request_id=%s",
+            error_class,
+            code,
+            provider_status,
+            request_id,
+        )
+
+
+def _sanitize_token(value: Any) -> str:
+    if value is None:
+        return ""
+    cleaned = "".join(char if (char.isalnum() or char in "._-") else "_" for char in str(value))
+    return cleaned[:128]
 
 
 def _close_client(client: Any) -> None:

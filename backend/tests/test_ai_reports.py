@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -19,6 +20,7 @@ from app.ai.errors import (
 )
 from app.ai.markdown import DISCLAIMER, render_report_markdown
 from app.ai.prompt import build_prompt_payload, compute_payload_hash
+from app.ai.providers import gemini as gemini_module
 from app.ai.providers.base import LLMRequest
 from app.ai.providers.gemini import GeminiProvider
 from app.ai.providers.mock import MockLLMProvider, build_mock_report
@@ -489,6 +491,40 @@ class FakeClient:
         self.closed = True
 
 
+def make_response(
+    payload: dict[str, Any] | None = None,
+    *,
+    parsed_via_model: bool = True,
+    finish_reason: str = "STOP",
+    text: str | None = None,
+) -> Any:
+    parsed: Any = None
+    if parsed_via_model and payload is not None:
+        parsed = AIReportDraft.model_validate(payload)
+    return SimpleNamespace(
+        parsed=parsed,
+        candidates=[SimpleNamespace(finish_reason=SimpleNamespace(name=finish_reason))],
+        usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=20),
+        text=json.dumps(payload) if (text is None and payload is not None) else text,
+    )
+
+
+def make_api_error(
+    code: int,
+    status_text: str,
+    *,
+    request_id: str | None = None,
+    secret: str = "SECRET_TOKEN_XYZ",
+) -> genai_errors.APIError:
+    headers = {"x-request-id": request_id} if request_id else {}
+    response = SimpleNamespace(headers=headers, status_code=code)
+    return genai_errors.APIError(
+        code,
+        {"error": {"message": f"{secret} ile gecersiz istek", "status": status_text}},
+        response=response,
+    )
+
+
 def make_request() -> LLMRequest:
     return LLMRequest(
         model="gemini-test",
@@ -515,32 +551,37 @@ def test_gemini_provider_requires_configuration() -> None:
 
 def test_gemini_provider_parses_structured_response() -> None:
     payload = build_mock_report(build_prompt_payload(make_snapshot()))
-    response = SimpleNamespace(
-        parsed=payload,
-        candidates=[SimpleNamespace(finish_reason=SimpleNamespace(name="STOP"))],
-        usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=20),
-        text=None,
-    )
-    client = FakeClient(response=response)
+    client = FakeClient(response=make_response(payload))
     result = asyncio.run(provider_with(client).generate(make_request()))
     assert result.content == payload
     assert result.model_name == "gemini-test"
+    assert result.input_tokens == 10
+    assert result.output_tokens == 20
+    assert result.finish_reason == "STOP"
     assert client.closed is True
     sent = client.aio.models.calls[0]
+    assert sent["model"] == "gemini-test"
     assert sent["config"].response_mime_type == "application/json"
     assert sent["config"].response_schema is AIReportDraft
+    assert sent["config"].system_instruction == "sys"
+    assert sent["config"].temperature == 0.2
 
 
 def test_gemini_provider_parses_json_text_fallback() -> None:
     payload = build_mock_report(build_prompt_payload(make_snapshot()))
-    response = SimpleNamespace(
-        parsed=None,
-        candidates=[SimpleNamespace(finish_reason=SimpleNamespace(name="STOP"))],
-        usage_metadata=None,
-        text=json.dumps(payload),
-    )
+    response = make_response(payload, parsed_via_model=False)
     result = asyncio.run(provider_with(FakeClient(response=response)).generate(make_request()))
     assert result.content == payload
+
+
+def test_draft_schema_converts_to_gemini_schema() -> None:
+    from google.genai import types as genai_types
+
+    json_schema = genai_types.JSONSchema(**AIReportDraft.model_json_schema())
+    schema = genai_types.Schema.from_json_schema(json_schema=json_schema)
+    dumped = schema.model_dump(exclude_none=True)
+    assert "headline" in dumped["properties"]
+    assert dumped["properties"]["trend"]["type"] == "OBJECT"
 
 
 def test_gemini_provider_rejects_empty_response() -> None:
@@ -550,12 +591,13 @@ def test_gemini_provider_rejects_empty_response() -> None:
 
 
 def test_gemini_provider_rejects_truncated_response() -> None:
-    response = SimpleNamespace(
-        parsed=None,
-        candidates=[SimpleNamespace(finish_reason=SimpleNamespace(name="MAX_TOKENS"))],
-        usage_metadata=None,
-        text="{}",
-    )
+    response = make_response({}, parsed_via_model=False, finish_reason="MAX_TOKENS", text="{}")
+    with pytest.raises(LLMInvalidOutputError):
+        asyncio.run(provider_with(FakeClient(response=response)).generate(make_request()))
+
+
+def test_gemini_provider_rejects_non_json_output() -> None:
+    response = make_response(parsed_via_model=False, text="json olmayan metin")
     with pytest.raises(LLMInvalidOutputError):
         asyncio.run(provider_with(FakeClient(response=response)).generate(make_request()))
 
@@ -591,3 +633,120 @@ def test_gemini_provider_translates_generic_failure_without_leaking() -> None:
 
     assert isinstance(excinfo.value, LLMProviderError)
     assert "secret-token-123" not in str(excinfo.value)
+
+
+# --- gemini provider diagnostic logging (safe fields only) ----------------
+
+
+def _logged(caplog: pytest.LogCaptureFixture) -> str:
+    return "\n".join(record.getMessage() for record in caplog.records)
+
+
+def test_provider_error_400_is_logged_safely_without_secrets(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.ai.errors import LLMProviderError
+
+    error = make_api_error(400, "INVALID_ARGUMENT", request_id="req-abc-123")
+    with (
+        caplog.at_level(logging.WARNING, logger="app.ai.providers.gemini"),
+        pytest.raises(LLMProviderError),
+    ):
+        asyncio.run(provider_with(FakeClient(error=error)).generate(make_request()))
+
+    logged = _logged(caplog)
+    assert "llm_provider_error" in logged
+    assert "error_class=APIError" in logged
+    assert "http_code=400" in logged
+    assert "provider_status=INVALID_ARGUMENT" in logged
+    assert "request_id=req-abc-123" in logged
+    assert "SECRET_TOKEN_XYZ" not in logged
+    assert "test-key" not in logged
+
+
+def test_provider_error_401_is_logged_and_mapped_to_auth(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    error = make_api_error(401, "UNAUTHENTICATED", request_id="req-auth-1")
+    with (
+        caplog.at_level(logging.WARNING, logger="app.ai.providers.gemini"),
+        pytest.raises(LLMAuthError),
+    ):
+        asyncio.run(provider_with(FakeClient(error=error)).generate(make_request()))
+
+    logged = _logged(caplog)
+    assert "http_code=401" in logged
+    assert "provider_status=UNAUTHENTICATED" in logged
+    assert "SECRET_TOKEN_XYZ" not in logged
+
+
+def test_provider_error_429_is_logged_and_mapped_to_rate_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    error = make_api_error(429, "RESOURCE_EXHAUSTED")
+    with (
+        caplog.at_level(logging.WARNING, logger="app.ai.providers.gemini"),
+        pytest.raises(LLMRateLimitError),
+    ):
+        asyncio.run(provider_with(FakeClient(error=error)).generate(make_request()))
+
+    logged = _logged(caplog)
+    assert "http_code=429" in logged
+    assert "provider_status=RESOURCE_EXHAUSTED" in logged
+    assert "request_id=unknown" in logged
+
+
+def test_provider_error_503_is_logged_safely(caplog: pytest.LogCaptureFixture) -> None:
+    from app.ai.errors import LLMProviderError
+
+    error = make_api_error(503, "UNAVAILABLE", request_id="req-503")
+    with (
+        caplog.at_level(logging.WARNING, logger="app.ai.providers.gemini"),
+        pytest.raises(LLMProviderError),
+    ):
+        asyncio.run(provider_with(FakeClient(error=error)).generate(make_request()))
+
+    logged = _logged(caplog)
+    assert "http_code=503" in logged
+    assert "provider_status=UNAVAILABLE" in logged
+    assert "request_id=req-503" in logged
+    assert "SECRET_TOKEN_XYZ" not in logged
+
+
+def test_generic_provider_error_logs_class_only_without_secret(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.ai.errors import LLMProviderError
+
+    client = FakeClient(error=RuntimeError("SECRET_TOKEN_XYZ patladi"))
+    with (
+        caplog.at_level(logging.WARNING, logger="app.ai.providers.gemini"),
+        pytest.raises(LLMProviderError),
+    ):
+        asyncio.run(provider_with(client).generate(make_request()))
+
+    logged = _logged(caplog)
+    assert "error_class=RuntimeError" in logged
+    assert "http_code=unknown" in logged
+    assert "SECRET_TOKEN_XYZ" not in logged
+    assert "test-key" not in logged
+
+
+def test_logging_failure_does_not_mask_provider_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.ai.errors import LLMProviderError
+
+    def broken_warning(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("logger bozuk")
+
+    monkeypatch.setattr(gemini_module.logger, "warning", broken_warning)
+
+    error = make_api_error(400, "INVALID_ARGUMENT", request_id="req-mask")
+    with pytest.raises(LLMProviderError):
+        asyncio.run(provider_with(FakeClient(error=error)).generate(make_request()))
+
+    with pytest.raises(LLMProviderError):
+        asyncio.run(
+            provider_with(FakeClient(error=RuntimeError("asıl hata"))).generate(make_request())
+        )

@@ -138,6 +138,8 @@ def test_create_report_returns_201_with_location_and_full_body(
     assert "Genel Değerlendirme" in report["report_markdown"]
     assert "Yatırım riski uyarısı" in report["report_markdown"]
     assert report["input_snapshot_json"]["snapshot_hash"]
+    assert report["input_snapshot_json"]["token_usage"]["input_tokens"] is not None
+    assert report["input_snapshot_json"]["token_usage"]["output_tokens"] is not None
     assert report["as_of_bar_date"]
 
 
