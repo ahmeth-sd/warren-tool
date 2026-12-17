@@ -11,6 +11,7 @@ import {
 } from "lightweight-charts";
 import type { ChartData } from "../../api/chart";
 import { CHART_COLORS, ZONE_LINE_STYLE, buildChartOptions } from "./chartOptions";
+import { buildChartTimeOptions } from "./timeFormat";
 import {
   buildZoneLines,
   toCandles,
@@ -276,21 +277,25 @@ export function usePriceChart(
     }
 
     const bars = data?.bars ?? [];
-    series.candle.setData(toCandles(bars));
-    series.volume.setData(toVolumePoints(bars));
-    series.sma20.setData(toLinePoints(bars, data?.series.sma_20));
-    series.sma50.setData(toLinePoints(bars, data?.series.sma_50));
-    series.sma200.setData(toLinePoints(bars, data?.series.sma_200));
-    series.ema12.setData(toLinePoints(bars, data?.series.ema_12));
-    series.ema26.setData(toLinePoints(bars, data?.series.ema_26));
-    series.ema50.setData(toLinePoints(bars, data?.series.ema_50));
-    series.bollingerUpper.setData(toLinePoints(bars, data?.series.bollinger_upper));
-    series.bollingerBasis.setData(toLinePoints(bars, data?.series.bollinger_basis));
-    series.bollingerLower.setData(toLinePoints(bars, data?.series.bollinger_lower));
-    series.rsi.setData(toLinePoints(bars, data?.series.rsi_14));
-    series.macdLine.setData(toLinePoints(bars, data?.series.macd_line));
-    series.macdSignal.setData(toLinePoints(bars, data?.series.macd_signal));
-    series.macdHistogram.setData(toMacdHistogramPoints(bars, data?.series.macd_histogram));
+    const isIntraday = data?.is_intraday === true;
+    chart.applyOptions(buildChartTimeOptions(isIntraday, data?.timezone));
+    series.candle.setData(toCandles(bars, isIntraday));
+    series.volume.setData(toVolumePoints(bars, isIntraday));
+    series.sma20.setData(toLinePoints(bars, data?.series.sma_20, isIntraday));
+    series.sma50.setData(toLinePoints(bars, data?.series.sma_50, isIntraday));
+    series.sma200.setData(toLinePoints(bars, data?.series.sma_200, isIntraday));
+    series.ema12.setData(toLinePoints(bars, data?.series.ema_12, isIntraday));
+    series.ema26.setData(toLinePoints(bars, data?.series.ema_26, isIntraday));
+    series.ema50.setData(toLinePoints(bars, data?.series.ema_50, isIntraday));
+    series.bollingerUpper.setData(toLinePoints(bars, data?.series.bollinger_upper, isIntraday));
+    series.bollingerBasis.setData(toLinePoints(bars, data?.series.bollinger_basis, isIntraday));
+    series.bollingerLower.setData(toLinePoints(bars, data?.series.bollinger_lower, isIntraday));
+    series.rsi.setData(toLinePoints(bars, data?.series.rsi_14, isIntraday));
+    series.macdLine.setData(toLinePoints(bars, data?.series.macd_line, isIntraday));
+    series.macdSignal.setData(toLinePoints(bars, data?.series.macd_signal, isIntraday));
+    series.macdHistogram.setData(
+      toMacdHistogramPoints(bars, data?.series.macd_histogram, isIntraday),
+    );
 
     for (const priceLine of series.priceLines) {
       series.candle.removePriceLine(priceLine);

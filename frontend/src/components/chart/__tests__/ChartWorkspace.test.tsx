@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChartData, ChartSeries } from "../../../api/chart";
+import type { ChartData, ChartSeries, InstrumentTimeframe } from "../../../api/chart";
 import { ChartWorkspace } from "../ChartWorkspace";
 
 const mocks = vi.hoisted(() => {
@@ -172,11 +172,42 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function makeTimeframe(overrides: Partial<InstrumentTimeframe> = {}): InstrumentTimeframe {
+  return {
+    timeframe: "1d",
+    label: "Günlük",
+    is_intraday: false,
+    bar_count: 3,
+    first_bar_date: "2024-01-01",
+    first_bar_timestamp: null,
+    as_of_bar_date: "2024-01-03",
+    as_of_bar_timestamp: null,
+    last_bar_complete: true,
+    incomplete_bar_count: 0,
+    timezone: "America/New_York",
+    data_delay_note: "End-of-day data may be delayed.",
+    ...overrides,
+  };
+}
+
+const DEFAULT_TIMEFRAMES: InstrumentTimeframe[] = [
+  makeTimeframe(),
+  makeTimeframe({
+    timeframe: "1wk",
+    label: "Haftalık",
+    bar_count: 2,
+  }),
+];
+
 function stubFetch(options: {
   chartData?: ChartData;
   chartDataSequence?: ChartData[];
   chartStatus?: number;
   chartPending?: boolean;
+  pendingInstrumentId?: number;
+  timeframesByInstrument?: Record<number, InstrumentTimeframe[]>;
+  timeframesStatus?: number;
+  timeframesPending?: boolean;
 } = {}) {
   const chartData = options.chartData ?? makeChartData();
   let chartDataCall = 0;
@@ -188,8 +219,29 @@ function stubFetch(options: {
     if (url.includes("/ai-reports")) {
       return Promise.resolve(jsonResponse({ items: [], total: 0 }));
     }
+    const timeframesMatch = /\/instruments\/(\d+)\/timeframes/.exec(url);
+    if (timeframesMatch) {
+      if (options.timeframesPending) {
+        return new Promise<Response>(() => {});
+      }
+      if (options.timeframesStatus && options.timeframesStatus !== 200) {
+        return Promise.resolve(
+          jsonResponse({ detail: "Zaman dilimi hatası" }, options.timeframesStatus),
+        );
+      }
+      const instrumentId = Number(timeframesMatch[1]);
+      const body =
+        options.timeframesByInstrument?.[instrumentId] ?? DEFAULT_TIMEFRAMES;
+      return Promise.resolve(jsonResponse(body));
+    }
     if (url.includes("/chart-data")) {
       if (options.chartPending) {
+        return new Promise<Response>(() => {});
+      }
+      if (
+        options.pendingInstrumentId != null &&
+        url.includes(`/instruments/${options.pendingInstrumentId}/chart-data`)
+      ) {
         return new Promise<Response>(() => {});
       }
       if (options.chartStatus && options.chartStatus !== 200) {
@@ -297,7 +349,7 @@ describe("ChartWorkspace", () => {
       expect(mocks.createChart).toHaveBeenCalledTimes(1);
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Haftalık" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Haftalık" }));
 
     await waitFor(() => {
       const urls = fetchMock.mock.calls.map((call) => String(call[0]));
@@ -335,7 +387,7 @@ describe("ChartWorkspace", () => {
       expect(urls.some((url) => url.includes("/instruments/2/chart-data"))).toBe(true);
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Haftalık" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Haftalık" }));
 
     await waitFor(() => {
       const urls = fetchMock.mock.calls.map((call) => String(call[0]));
@@ -440,7 +492,7 @@ describe("ChartWorkspace", () => {
     });
     const firstPriceLine = candle?.createPriceLine.mock.results[0]?.value;
 
-    fireEvent.click(screen.getByRole("button", { name: "Haftalık" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Haftalık" }));
 
     await waitFor(() => {
       expect(candle?.removePriceLine).toHaveBeenCalledTimes(6);
@@ -464,5 +516,213 @@ describe("ChartWorkspace", () => {
     unmount();
 
     expect(chart.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders timeframe options from the API and requests the selected timeframe", async () => {
+    const timeframes = [
+      makeTimeframe({
+        timeframe: "1h",
+        label: "1 saat",
+        is_intraday: true,
+        as_of_bar_timestamp: "2024-01-03T15:30:00-05:00",
+      }),
+      makeTimeframe(),
+      makeTimeframe({ timeframe: "1wk", label: "Haftalık" }),
+    ];
+    const fetchMock = stubFetch({ timeframesByInstrument: { 1: timeframes, 2: timeframes } });
+    renderWorkspace();
+
+    const hourly = await screen.findByRole("button", { name: "1 saat" });
+    expect(screen.getByRole("button", { name: "Günlük" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Haftalık" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /4 saat/i })).toBeNull();
+
+    fireEvent.click(hourly);
+
+    await waitFor(() => {
+      const urls = fetchMock.mock.calls.map((call) => String(call[0]));
+      expect(urls.some((url) => url.includes("chart-data") && url.includes("timeframe=1h"))).toBe(
+        true,
+      );
+    });
+  });
+
+  it("updates timeframe options for the selected instrument and avoids unsupported choices", async () => {
+    const fetchMock = stubFetch({
+      timeframesByInstrument: {
+        1: DEFAULT_TIMEFRAMES,
+        2: [
+          makeTimeframe({
+            timeframe: "1h",
+            label: "1 saat",
+            is_intraday: true,
+          }),
+          makeTimeframe(),
+        ],
+      },
+    });
+    renderWorkspace();
+    await screen.findByRole("button", { name: "Haftalık" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Haftalık" }));
+    await waitFor(() => {
+      const urls = fetchMock.mock.calls.map((call) => String(call[0]));
+      expect(urls.some((url) => url.includes("instruments/1/chart-data") && url.includes("timeframe=1wk"))).toBe(
+        true,
+      );
+    });
+
+    fireEvent.change(screen.getByLabelText("Enstrüman"), { target: { value: "2" } });
+
+    expect(await screen.findByRole("button", { name: "1 saat" })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Haftalık" })).toBeNull();
+    });
+
+    await waitFor(() => {
+      const urls = fetchMock.mock.calls.map((call) => String(call[0]));
+      expect(
+        urls.some(
+          (url) => url.includes("instruments/2/chart-data") && url.includes("timeframe=1d"),
+        ),
+      ).toBe(true);
+      expect(
+        urls.some(
+          (url) => url.includes("instruments/2/chart-data") && url.includes("timeframe=1wk"),
+        ),
+      ).toBe(false);
+    });
+  });
+
+  it("shows loading, error and empty states for timeframe metadata", async () => {
+    stubFetch({ timeframesPending: true });
+    const first = renderWorkspace();
+    expect(await screen.findByText("Zaman dilimleri yükleniyor...")).toBeInTheDocument();
+    first.unmount();
+    vi.unstubAllGlobals();
+
+    stubFetch({ timeframesStatus: 500 });
+    const second = renderWorkspace();
+    expect(await screen.findByText("Zaman dilimleri alınamadı")).toBeInTheDocument();
+    expect(screen.getByText("Zaman dilimi hatası")).toBeInTheDocument();
+    second.unmount();
+    vi.unstubAllGlobals();
+
+    stubFetch({ timeframesByInstrument: { 1: [], 2: [] } });
+    renderWorkspace();
+    expect(await screen.findByText("Saklı veri bulunan zaman dilimi yok")).toBeInTheDocument();
+  });
+
+  it("shows intraday metadata, incomplete-bar warning and exchange-local chart times", async () => {
+    const hourlyBars = [
+      {
+        bar_date: "2024-01-03",
+        bar_timestamp: "2024-01-03T14:30:00-05:00",
+        open: 100,
+        high: 101,
+        low: 99,
+        close: 100.5,
+        volume: 1_000,
+        is_complete: true,
+      },
+      {
+        bar_date: "2024-01-03",
+        bar_timestamp: "2024-01-03T15:30:00-05:00",
+        open: 100.5,
+        high: 101.5,
+        low: 100,
+        close: 101,
+        volume: 900,
+        is_complete: false,
+      },
+    ];
+    const intraday = makeChartData({
+      timeframe: "1h",
+      is_intraday: true,
+      timezone: "America/New_York",
+      bar_count: 2,
+      history_bar_count: 2,
+      first_bar_date: "2024-01-03",
+      first_bar_timestamp: "2024-01-03T14:30:00-05:00",
+      as_of_bar_date: "2024-01-03",
+      as_of_bar_timestamp: "2024-01-03T15:30:00-05:00",
+      last_close: 101,
+      data_delay_note: "Intraday data may be delayed and is not a live quote.",
+      warnings: ["incomplete_last_bar"],
+      bar_scope: "all_stored_bars",
+      last_bar_complete: false,
+      incomplete_bar_count: 1,
+      bars: hourlyBars,
+      series: {
+        ...SERIES,
+        sma_20: [null, 100.8],
+        sma_50: [null, 100.7],
+        sma_200: [null, null],
+        ema_12: [null, 100.9],
+        ema_26: [null, 100.8],
+        ema_50: [null, null],
+        bollinger_upper: [null, 102],
+        bollinger_basis: [null, 100.9],
+        bollinger_lower: [null, 99.8],
+        rsi_14: [null, 54],
+        macd_line: [null, 0.3],
+        macd_signal: [null, 0.25],
+        macd_histogram: [null, 0.05],
+      },
+    });
+    stubFetch({
+      timeframesByInstrument: {
+        1: [makeTimeframe(), makeTimeframe({ timeframe: "1h", label: "1 saat", is_intraday: true })],
+        2: DEFAULT_TIMEFRAMES,
+      },
+      chartDataSequence: [makeChartData(), intraday],
+    });
+    renderWorkspace();
+    await screen.findByText(/Son veri: 03\.01\.2024/);
+
+    fireEvent.click(screen.getByRole("button", { name: "1 saat" }));
+
+    expect(
+      await screen.findByText(/Son bar: 03\.01\.2024 15:30 \(America\/New_York\)/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Son fiyat:/)).toBeInTheDocument();
+    expect(screen.queryByText(/Son veri kapanışı/)).toBeNull();
+    expect(screen.getByText("Son bar tamamlanmamış")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Teknik analiz ve AI raporu yalnızca tamamlanmış barları kullanır/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Intraday data may be delayed and is not a live quote."),
+    ).toBeInTheDocument();
+
+    const chart = lastChart();
+    const candle = chart.addSeries.mock.results[0]?.value;
+    await waitFor(() => {
+      const points = candle?.setData.mock.calls.at(-1)?.[0] as { time: number | string }[];
+      expect(points).toHaveLength(2);
+      expect(points[0]?.time).toBe(Math.floor(Date.parse("2024-01-03T14:30:00-05:00") / 1000));
+      expect(points[1]?.time).toBe(Math.floor(Date.parse("2024-01-03T15:30:00-05:00") / 1000));
+    });
+    const appliedOptions = chart.applyOptions.mock.calls.at(-1)?.[0] as {
+      timeScale?: { timeVisible?: boolean };
+    };
+    expect(appliedOptions.timeScale?.timeVisible).toBe(true);
+  });
+
+  it("never displays the previous instrument's payload while the new instrument loads", async () => {
+    stubFetch({ pendingInstrumentId: 2 });
+    renderWorkspace();
+    expect(await screen.findByText(/Son veri: 03\.01\.2024/)).toBeInTheDocument();
+
+    const chart = lastChart();
+    const candle = chart.addSeries.mock.results[0]?.value;
+
+    fireEvent.change(screen.getByLabelText("Enstrüman"), { target: { value: "2" } });
+
+    await waitFor(() => {
+      expect(screen.queryByText(/Son veri: 03\.01\.2024/)).toBeNull();
+      expect(candle?.setData.mock.calls.at(-1)?.[0]).toEqual([]);
+    });
+    expect(screen.getByText("Grafik verisi yükleniyor...")).toBeInTheDocument();
   });
 });

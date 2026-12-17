@@ -1,17 +1,32 @@
 import { useQuery } from "@tanstack/react-query";
 import { apiGetRaw } from "./client";
 
-export type ChartTimeframe = "1d" | "1wk";
+/** Provider-native timeframes supported by the backend (no resampling). */
+export type ChartTimeframe =
+  | "1m"
+  | "2m"
+  | "5m"
+  | "15m"
+  | "30m"
+  | "1h"
+  | "90m"
+  | "1d"
+  | "5d"
+  | "1wk"
+  | "1mo"
+  | "3mo";
 
 export type DataSufficiency = "sufficient" | "partial" | "insufficient";
 
 export interface ChartBar {
   bar_date: string;
+  bar_timestamp?: string | null;
   open: number;
   high: number;
   low: number;
   close: number;
   volume: number | null;
+  is_complete?: boolean;
 }
 
 export interface ChartSeries {
@@ -51,18 +66,40 @@ export interface ChartData {
   exchange: string;
   currency: string;
   timeframe: ChartTimeframe;
+  is_intraday?: boolean;
+  timezone?: string | null;
   bar_count: number;
   history_bar_count: number;
   first_bar_date: string | null;
+  first_bar_timestamp?: string | null;
   as_of_bar_date: string | null;
+  as_of_bar_timestamp?: string | null;
   last_close: number | null;
   source_provider: string | null;
   data_delay_note: string | null;
   data_sufficiency: DataSufficiency;
   warnings: string[];
+  bar_scope?: "all_stored_bars";
+  last_bar_complete?: boolean | null;
+  incomplete_bar_count?: number;
   bars: ChartBar[];
   series: ChartSeries;
   support_resistance: SupportResistance;
+}
+
+export interface InstrumentTimeframe {
+  timeframe: ChartTimeframe;
+  label: string;
+  is_intraday: boolean;
+  bar_count: number;
+  first_bar_date: string | null;
+  first_bar_timestamp: string | null;
+  as_of_bar_date: string | null;
+  as_of_bar_timestamp: string | null;
+  last_bar_complete: boolean | null;
+  incomplete_bar_count: number;
+  timezone: string;
+  data_delay_note: string | null;
 }
 
 export const DEFAULT_CHART_LIMIT = 500;
@@ -73,6 +110,10 @@ export function chartDataQueryKey(
   limit: number,
 ) {
   return ["chart-data", instrumentId, timeframe, limit] as const;
+}
+
+export function instrumentTimeframesQueryKey(instrumentId: number | null) {
+  return ["instrument-timeframes", instrumentId] as const;
 }
 
 /** Fetch the backend-computed chart series; no indicator math happens here. */
@@ -102,6 +143,27 @@ export function useChartData(
     queryKey: chartDataQueryKey(instrumentId, timeframe, limit),
     queryFn: ({ signal }) =>
       fetchChartData(instrumentId as number, timeframe, limit, signal),
+    enabled: instrumentId != null,
+  });
+}
+
+/** Fetch the timeframes that have stored bars for one instrument. */
+export async function fetchInstrumentTimeframes(
+  instrumentId: number,
+  signal?: AbortSignal,
+): Promise<InstrumentTimeframe[]> {
+  const result = await apiGetRaw<InstrumentTimeframe[]>(
+    `/instruments/${instrumentId}/timeframes`,
+    { signal },
+  );
+  return result.data;
+}
+
+export function useInstrumentTimeframes(instrumentId: number | null) {
+  return useQuery({
+    queryKey: instrumentTimeframesQueryKey(instrumentId),
+    queryFn: ({ signal }) =>
+      fetchInstrumentTimeframes(instrumentId as number, signal),
     enabled: instrumentId != null,
   });
 }

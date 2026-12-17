@@ -163,4 +163,34 @@ describe("seriesAdapters", () => {
     expect(lastSeriesValue([null, null])).toBeNull();
     expect(lastSeriesValue(undefined)).toBeNull();
   });
+
+  it("uses provider epoch seconds for intraday bars without altering OHLCV", () => {
+    const intradayBars: ChartBar[] = [
+      {
+        ...BARS[0]!,
+        bar_timestamp: "2024-01-03T14:30:00-05:00",
+        is_complete: true,
+      },
+      {
+        ...BARS[1]!,
+        bar_timestamp: "2024-01-03T15:30:00-05:00",
+        is_complete: false,
+      },
+    ];
+    const expected0 = Math.floor(Date.parse("2024-01-03T14:30:00-05:00") / 1000);
+    const expected1 = Math.floor(Date.parse("2024-01-03T15:30:00-05:00") / 1000);
+
+    expect(toCandles(intradayBars, true)).toEqual([
+      { time: expected0, open: 100, high: 101, low: 99, close: 100.5 },
+      { time: expected1, open: 101, high: 102, low: 100, close: 101.5 },
+    ]);
+    expect(toLinePoints(intradayBars, [null, 101.2], true)).toEqual([
+      { time: expected1, value: 101.2 },
+    ]);
+    expect(toVolumePoints(intradayBars, true)[0]?.time).toBe(expected0);
+    expect(toMacdHistogramPoints(intradayBars, [0.4, -0.2], true).map((p) => p.time)).toEqual([
+      expected0,
+      expected1,
+    ]);
+  });
 });

@@ -110,7 +110,8 @@ export function AIReportPanel({ instrumentId, instrumentLabel, timeframe }: AIRe
         <h2 className="text-base font-semibold text-slate-900">AI Teknik Analiz Raporu</h2>
         <p className="mt-2 text-sm leading-relaxed text-slate-600">
           AI raporları şu anda yalnızca <strong>günlük (1d)</strong> zaman diliminde destekleniyor.
-          Haftalık (1wk) raporlama desteklenmiyor; günlük görünüme geçerek rapor üretebilirsiniz.
+          {timeframe === "1wk" ? " Haftalık (1wk) raporlama desteklenmiyor;" : ` Seçili zaman dilimi (${timeframe}) için raporlama desteklenmiyor;`}{" "}
+          günlük görünüme geçerek rapor üretebilirsiniz.
         </p>
       </section>
     );

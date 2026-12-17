@@ -1,3 +1,4 @@
+import type { Time, UTCTimestamp } from "lightweight-charts";
 import type { ChartBar, ChartData, PriceLevelZone } from "../../api/chart";
 import { CHART_COLORS } from "./chartOptions";
 
@@ -7,8 +8,10 @@ import { CHART_COLORS } from "./chartOptions";
  * support/resistance math happens on the client.
  */
 
+export type ChartTimeValue = Time;
+
 export interface CandlePoint {
-  time: string;
+  time: ChartTimeValue;
   open: number;
   high: number;
   low: number;
@@ -16,12 +19,12 @@ export interface CandlePoint {
 }
 
 export interface LinePoint {
-  time: string;
+  time: ChartTimeValue;
   value: number;
 }
 
 export interface ColoredPoint {
-  time: string;
+  time: ChartTimeValue;
   value: number;
   color: string;
 }
@@ -35,9 +38,25 @@ export interface ZoneLineSpec {
   showAxisLabel: boolean;
 }
 
-export function toCandles(bars: ChartBar[]): CandlePoint[] {
+/**
+ * Convert provider-local intraday timestamps to epoch seconds (UTCTimestamp).
+ * Lightweight Charts renders these with our exchange-timezone formatter, so
+ * the displayed exchange-local day/hour never shifts.
+ */
+function epochSeconds(timestamp: string): ChartTimeValue {
+  return Math.floor(Date.parse(timestamp) / 1000) as UTCTimestamp;
+}
+
+function barTime(bar: ChartBar, isIntraday: boolean): ChartTimeValue {
+  if (isIntraday) {
+    return epochSeconds(bar.bar_timestamp ?? bar.bar_date);
+  }
+  return bar.bar_date;
+}
+
+export function toCandles(bars: ChartBar[], isIntraday = false): CandlePoint[] {
   return bars.map((bar) => ({
-    time: bar.bar_date,
+    time: barTime(bar, isIntraday),
     open: bar.open,
     high: bar.high,
     low: bar.low,
@@ -69,6 +88,7 @@ function assertAlignedSeries(
 export function toLinePoints(
   bars: ChartBar[],
   series: (number | null)[] | undefined,
+  isIntraday = false,
 ): LinePoint[] {
   if (!series) {
     return [];
@@ -82,19 +102,19 @@ export function toLinePoints(
     if (value == null || bar == null) {
       continue;
     }
-    points.push({ time: bar.bar_date, value });
+    points.push({ time: barTime(bar, isIntraday), value });
   }
   return points;
 }
 
-export function toVolumePoints(bars: ChartBar[]): ColoredPoint[] {
+export function toVolumePoints(bars: ChartBar[], isIntraday = false): ColoredPoint[] {
   const points: ColoredPoint[] = [];
   for (const bar of bars) {
     if (bar.volume == null) {
       continue;
     }
     points.push({
-      time: bar.bar_date,
+      time: barTime(bar, isIntraday),
       value: bar.volume,
       color: bar.close >= bar.open ? CHART_COLORS.volumeUp : CHART_COLORS.volumeDown,
     });
@@ -105,6 +125,7 @@ export function toVolumePoints(bars: ChartBar[]): ColoredPoint[] {
 export function toMacdHistogramPoints(
   bars: ChartBar[],
   series: (number | null)[] | undefined,
+  isIntraday = false,
 ): ColoredPoint[] {
   if (!series) {
     return [];
@@ -119,7 +140,7 @@ export function toMacdHistogramPoints(
       continue;
     }
     points.push({
-      time: bar.bar_date,
+      time: barTime(bar, isIntraday),
       value,
       color: value >= 0 ? CHART_COLORS.macdHistUp : CHART_COLORS.macdHistDown,
     });

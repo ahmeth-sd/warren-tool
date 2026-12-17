@@ -1,5 +1,10 @@
 import { useState } from "react";
-import { useChartData, type ChartData, type ChartTimeframe } from "../../api/chart";
+import {
+  useChartData,
+  useInstrumentTimeframes,
+  type ChartData,
+  type ChartTimeframe,
+} from "../../api/chart";
 import { useInstruments } from "../../api/instruments";
 import { AIReportPanel } from "../ai/AIReportPanel";
 import { ChartStatus } from "./ChartStatus";
@@ -9,6 +14,7 @@ import { PriceChart } from "./PriceChart";
 import { TimeframeSwitch } from "./TimeframeSwitch";
 import { CHART_COLORS } from "./chartOptions";
 import { lastSeriesValue } from "./seriesAdapters";
+import { formatIsoDateTime } from "./timeFormat";
 import { DEFAULT_CHART_VISIBILITY, type ChartVisibility } from "./usePriceChart";
 
 type VisibilityKey = keyof ChartVisibility;
@@ -46,6 +52,21 @@ function formatNumber(value: number | null, digits = 2): string {
   return new Intl.NumberFormat("tr-TR", {
     maximumFractionDigits: digits,
   }).format(value);
+}
+
+function resolveActiveTimeframe(
+  selected: ChartTimeframe,
+  options: { timeframe: ChartTimeframe }[],
+  isSuccess: boolean,
+): ChartTimeframe {
+  if (!isSuccess || options.length === 0) {
+    return selected;
+  }
+  if (options.some((option) => option.timeframe === selected)) {
+    return selected;
+  }
+  const daily = options.find((option) => option.timeframe === "1d");
+  return daily?.timeframe ?? options[0]!.timeframe;
 }
 
 interface LegendEntry {
@@ -88,13 +109,37 @@ export function ChartWorkspace() {
     selectedInstrumentId ?? (instruments.length > 0 ? instruments[0]!.id : null);
   const activeInstrument =
     instruments.find((instrument) => instrument.id === effectiveInstrumentId) ?? null;
-  const chartQuery = useChartData(effectiveInstrumentId, timeframe);
-  const data = chartQuery.data;
+
+  const timeframesQuery = useInstrumentTimeframes(effectiveInstrumentId);
+  const availableTimeframes = timeframesQuery.data ?? [];
+  const activeTimeframe = resolveActiveTimeframe(
+    timeframe,
+    availableTimeframes,
+    timeframesQuery.isSuccess,
+  );
+
+  const chartInstrumentId = timeframesQuery.isSuccess ? effectiveInstrumentId : null;
+  const chartQuery = useChartData(chartInstrumentId, activeTimeframe);
+  const rawData = chartQuery.data;
+  // Never render a payload that belongs to the previous instrument/timeframe.
+  const data =
+    rawData &&
+    rawData.instrument_id === effectiveInstrumentId &&
+    rawData.timeframe === activeTimeframe
+      ? rawData
+      : undefined;
   const legend = buildLegend(data, visibility);
+  const incompleteBarCount = data?.incomplete_bar_count ?? 0;
+  const hasIncompleteBar =
+    data != null &&
+    data.bar_count > 0 &&
+    (data.last_bar_complete === false || incompleteBarCount > 0);
 
   const handleToggle = (key: VisibilityKey) => {
     setVisibility((previous) => ({ ...previous, [key]: !previous[key] }));
   };
+
+  const chartLoading = timeframesQuery.isLoading || chartQuery.isLoading;
 
   return (
     <section className="space-y-4">
@@ -108,7 +153,12 @@ export function ChartWorkspace() {
               setSelectedInstrumentId(instrumentId);
             }}
           />
-          <TimeframeSwitch value={timeframe} onChange={setTimeframe} />
+          <TimeframeSwitch
+            value={activeTimeframe}
+            options={availableTimeframes}
+            disabled={timeframesQuery.isLoading || availableTimeframes.length === 0}
+            onChange={setTimeframe}
+          />
         </div>
 
         {instrumentsQuery.isLoading ? (
@@ -148,6 +198,45 @@ export function ChartWorkspace() {
           </div>
         ) : null}
 
+        {activeInstrument && timeframesQuery.isLoading ? (
+          <div className="mt-4">
+            <ChartStatus
+              variant="loading"
+              title="Zaman dilimleri yükleniyor..."
+              message="Kullanılabilir zaman dilimleri backend'den alınıyor."
+            />
+          </div>
+        ) : null}
+
+        {activeInstrument && timeframesQuery.isError ? (
+          <div className="mt-4">
+            <ChartStatus
+              variant="error"
+              title="Zaman dilimleri alınamadı"
+              message={
+                timeframesQuery.error instanceof Error
+                  ? timeframesQuery.error.message
+                  : "Bilinmeyen bir hata oluştu."
+              }
+              onRetry={() => {
+                void timeframesQuery.refetch();
+              }}
+            />
+          </div>
+        ) : null}
+
+        {activeInstrument &&
+        timeframesQuery.isSuccess &&
+        availableTimeframes.length === 0 ? (
+          <div className="mt-4">
+            <ChartStatus
+              variant="empty"
+              title="Saklı veri bulunan zaman dilimi yok"
+              message="Bu enstrüman için doğrulanmış eşleme ile veri senkronize edin; ardından kullanılabilir zaman dilimleri burada listelenir."
+            />
+          </div>
+        ) : null}
+
         {activeInstrument ? (
           <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-1 text-sm text-slate-600">
             <span className="font-semibold text-slate-900">
@@ -158,8 +247,26 @@ export function ChartWorkspace() {
             </span>
             {data ? (
               <>
-                <span>Son veri: {formatIsoDate(data.as_of_bar_date)}</span>
-                <span>Son veri kapanışı: {formatMoney(data.last_close, data.currency)}</span>
+                {data.is_intraday ? (
+                  <>
+                    <span>
+                      Son bar:{" "}
+                      {formatIsoDateTime(
+                        data.as_of_bar_timestamp ?? data.as_of_bar_date,
+                      ) ?? "—"}
+                      {data.timezone ? ` (${data.timezone})` : ""}
+                    </span>
+                    <span>Son fiyat: {formatMoney(data.last_close, data.currency)}</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Son veri: {formatIsoDate(data.as_of_bar_date)}</span>
+                    <span>
+                      {data.timeframe === "1d" ? "Son veri kapanışı" : "Son kapanış"}:{" "}
+                      {formatMoney(data.last_close, data.currency)}
+                    </span>
+                  </>
+                )}
                 <span>
                   Gösterilen bar: {data.bar_count} / hesaplanan: {data.history_bar_count}
                 </span>
@@ -201,10 +308,20 @@ export function ChartWorkspace() {
               </div>
             ) : null}
 
+            {hasIncompleteBar ? (
+              <div className="mb-2">
+                <ChartStatus
+                  variant="insufficient"
+                  title="Son bar tamamlanmamış"
+                  message={`Grafikte tüm saklı barlar gösterilir (${incompleteBarCount} tamamlanmamış bar). Teknik analiz ve AI raporu yalnızca tamamlanmış barları kullanır; devam eden son bar hesaplamalara dahil edilmez.`}
+                />
+              </div>
+            ) : null}
+
             <div className="relative">
               <PriceChart data={data ?? null} visibility={visibility} />
 
-              {chartQuery.isLoading ? (
+              {chartLoading ? (
                 <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/85 p-4">
                   <ChartStatus
                     variant="loading"
@@ -236,7 +353,7 @@ export function ChartWorkspace() {
                   <ChartStatus
                     variant="empty"
                     title="Seçili zaman diliminde saklı veri yok"
-                    message="Veri hazırlamak için sağlayıcı sembol eşlemesini doğrulayın ve ilgili zaman dilimiyle senkronizasyonu çalıştırın (README M1.2). Haftalık görünüm için timeframe=1wk ile sync gerekir."
+                    message="Veri hazırlamak için sağlayıcı sembol eşlemesini doğrulayın ve ilgili zaman dilimiyle senkronizasyonu çalıştırın (README M1.2)."
                   />
                 </div>
               ) : null}
@@ -247,8 +364,11 @@ export function ChartWorkspace() {
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs text-slate-500">
                   <span>
                     {data.data_delay_note ??
-                      "Veriler gün sonu (EOD) olabilir; canlı fiyat değildir."}
+                      (data.is_intraday
+                        ? "İntraday veriler gecikmeli olabilir; canlı fiyat değildir."
+                        : "Veriler gün sonu (EOD) olabilir; canlı fiyat değildir.")}
                   </span>
+                  <span>Analiz ve AI raporu yalnızca tamamlanmış barları kullanır.</span>
                   <a
                     href="https://www.tradingview.com/"
                     target="_blank"
@@ -279,7 +399,7 @@ export function ChartWorkspace() {
             key={activeInstrument.id}
             instrumentId={effectiveInstrumentId}
             instrumentLabel={`${activeInstrument.symbol} · ${activeInstrument.name}`}
-            timeframe={timeframe}
+            timeframe={activeTimeframe}
           />
         </>
       ) : null}
