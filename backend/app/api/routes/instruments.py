@@ -132,6 +132,7 @@ def get_sync_state(
             state.last_bar_timestamp,
             timezone_name=instrument.timezone,
             now=utc_now_naive(),
+            exchange=instrument.exchange,
         )
     return SyncStateRead(
         instrument_id=instrument_id,

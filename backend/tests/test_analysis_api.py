@@ -224,7 +224,7 @@ def test_corrupt_stored_bar_never_produces_snapshot(
     response = client.get(f"/api/instruments/{ids['AAPL']}/analysis")
 
     assert response.status_code == 500
-    assert "Invalid stored daily bar" in response.json()["detail"]
+    assert "Invalid stored 1d bar" in response.json()["detail"]
 
 
 def test_inactive_instrument_analysis_matches_bars_behaviour(

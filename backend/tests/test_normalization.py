@@ -4,7 +4,11 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
-from app.services.normalization import BarNormalizationError, normalize_bars
+from app.services.normalization import (
+    BarNormalizationError,
+    normalize_bars,
+    normalize_bars_report,
+)
 from tests.support import make_bar
 
 
@@ -90,3 +94,22 @@ def test_normalize_rejects_intraday_timestamp_whose_date_does_not_match_bar_date
 
     with pytest.raises(BarNormalizationError, match="date must match"):
         normalize_bars([bad])
+
+
+def test_normalize_report_skips_bounded_malformed_bars() -> None:
+    valid = make_bar(date(2024, 1, 2))
+    malformed = make_bar(date(2024, 1, 3), high=90.0, low=100.0)
+
+    with pytest.raises(BarNormalizationError):
+        normalize_bars([valid, malformed])
+
+    report = normalize_bars_report([valid, malformed], max_invalid=1)
+    assert [bar.bar_date for bar in report.bars] == [date(2024, 1, 2)]
+    assert len(report.skipped) == 1
+    assert "2024-01-03" in report.skipped[0]
+
+    with pytest.raises(BarNormalizationError):
+        normalize_bars_report(
+            [valid, malformed, make_bar(date(2024, 1, 4), high=90.0, low=100.0)],
+            max_invalid=1,
+        )

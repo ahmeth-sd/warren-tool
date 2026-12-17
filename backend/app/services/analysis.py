@@ -4,12 +4,14 @@ This service only reads persisted bars (``adj_close`` is ignored, per D-001).
 It never calls a market-data provider or the sync service, so an analysis
 request cannot trigger network access or mutation.
 
-Daily snapshots (used by the existing API and Gemini flow) remain restricted
-to ``1d`` bars.  Chart data and timeframe availability can be read for any
-supported provider-native timeframe; indicators and support/resistance are
-always computed from the selected timeframe's own stored bars.  Analysis and
-AI snapshots use complete bars only, while chart payloads include all stored
-bars and explicitly flag an unfinished last bar.
+The public analysis endpoint uses ``1d`` bars as before; the M4.1 AI report
+flow builds separate ``1d`` (short-term) and ``1wk`` (medium/long-term)
+snapshots, never mixing their indicators.  Chart data and timeframe
+availability can be read for any supported provider-native timeframe;
+indicators and support/resistance are always computed from the selected
+timeframe's own stored bars.  Analysis and AI snapshots use complete bars
+only, while chart payloads include all stored bars and explicitly flag an
+unfinished last bar.
 """
 
 from __future__ import annotations
@@ -23,7 +25,12 @@ from sqlalchemy.orm import Session
 
 from app.analysis.chart_data import ChartDataSnapshot, build_chart_data
 from app.analysis.indicators import DailyBar
-from app.analysis.snapshot import InstrumentIdentity, TechnicalAnalysisSnapshot, build_snapshot
+from app.analysis.snapshot import (
+    InstrumentIdentity,
+    SnapshotTimeframe,
+    TechnicalAnalysisSnapshot,
+    build_snapshot,
+)
 from app.analysis.support_resistance import (
     PivotClusterSupportResistanceDetector,
     SupportResistanceConfig,
@@ -96,29 +103,38 @@ class TechnicalAnalysisService:
         self._now = now
 
     def snapshot_for_instrument(
-        self, session: Session, instrument_id: int
+        self,
+        session: Session,
+        instrument_id: int,
+        *,
+        timeframe: SnapshotTimeframe = "1d",
     ) -> TechnicalAnalysisSnapshot:
-        """Return the latest stored-daily-bar snapshot for an instrument.
+        """Return the latest complete-bar snapshot for one instrument/timeframe.
 
-        Stored daily bars that are still in progress at request time are
+        The public analysis endpoint and existing callers default to ``1d``.
+        M4.1 AI reports request ``1wk`` separately for the medium/long-term
+        view.  Stored bars that are still in progress at request time are
         excluded from the snapshot and counted in the additive metadata.
         """
+        if timeframe not in ("1d", "1wk"):
+            raise AnalysisValidationError(f"Unsupported snapshot timeframe: {timeframe}")
         instrument = session.get(Instrument, instrument_id)
         if instrument is None:
             raise AnalysisInstrumentNotFoundError(f"Instrument {instrument_id} not found")
 
         now = self._now()
-        rows = self._query_rows(session, instrument_id, "1d")
+        rows = self._query_rows(session, instrument_id, timeframe)
         bars = self._build_bars(
             rows,
-            "1d",
+            timeframe,
             timezone_name=instrument.timezone,
+            exchange_name=instrument.exchange,
             now=now,
-            error_label="daily",
+            error_label=timeframe,
         )
         complete_bars = [bar for bar in bars if bar.is_complete]
         excluded_count = len(bars) - len(complete_bars)
-        state = session.get(SyncState, (instrument_id, "1d"))
+        state = session.get(SyncState, (instrument_id, timeframe))
         return build_snapshot(
             InstrumentIdentity(
                 instrument_id=instrument.id,
@@ -134,6 +150,7 @@ class TechnicalAnalysisService:
             support_resistance_config=self._config,
             excluded_incomplete_bars=excluded_count,
             last_bar_complete=bars[-1].is_complete if bars else None,
+            timeframe=timeframe,
         )
 
     def chart_data_for_instrument(
@@ -162,6 +179,7 @@ class TechnicalAnalysisService:
             rows,
             timeframe,
             timezone_name=instrument.timezone,
+            exchange_name=instrument.exchange,
             now=now,
             error_label=timeframe,
         )
@@ -229,6 +247,7 @@ class TechnicalAnalysisService:
                     item_storage,
                     timezone_name=instrument.timezone,
                     now=now,
+                    exchange=instrument.exchange,
                 ):
                     incomplete_count += 1
             last_complete = bar_is_complete(
@@ -237,6 +256,7 @@ class TechnicalAnalysisService:
                 last_storage,
                 timezone_name=instrument.timezone,
                 now=now,
+                exchange=instrument.exchange,
             )
             state = session.get(SyncState, (instrument_id, spec.code))
             delay_note = (
@@ -282,6 +302,7 @@ class TechnicalAnalysisService:
         timeframe: Timeframe,
         *,
         timezone_name: str,
+        exchange_name: str,
         now: datetime,
         error_label: str,
     ) -> list[DailyBar]:
@@ -295,6 +316,7 @@ class TechnicalAnalysisService:
                     row.bar_timestamp,
                     timezone_name=timezone_name,
                     now=now,
+                    exchange=exchange_name,
                 )
                 bars.append(
                     DailyBar(

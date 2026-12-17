@@ -1,5 +1,6 @@
 """Instrument seeding and provider-symbol verification."""
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -29,11 +30,7 @@ class InitialInstrument:
     asset_type: str
     name: str
     timezone: str
-
-    @property
-    def provider_symbol(self) -> str:
-        """Return the unverified candidate provider symbol."""
-        return self.symbol
+    provider_symbol: str
 
 
 INITIAL_INSTRUMENTS: tuple[InitialInstrument, ...] = (
@@ -44,6 +41,7 @@ INITIAL_INSTRUMENTS: tuple[InitialInstrument, ...] = (
         "etf",
         "Vanguard FTSE All-World UCITS ETF Acc",
         "Europe/London",
+        "VWRA.L",
     ),
     InitialInstrument(
         "VUAA",
@@ -52,9 +50,16 @@ INITIAL_INSTRUMENTS: tuple[InitialInstrument, ...] = (
         "etf",
         "Vanguard S&P 500 UCITS ETF Acc",
         "Europe/London",
+        "VUAA.L",
     ),
     InitialInstrument(
-        "SMH", "NASDAQ", "USD", "etf", "VanEck Semiconductor ETF", "America/New_York"
+        "SMH",
+        "NASDAQ",
+        "USD",
+        "etf",
+        "VanEck Semiconductor ETF",
+        "America/New_York",
+        "SMH",
     ),
     InitialInstrument(
         "VWCE",
@@ -63,6 +68,7 @@ INITIAL_INSTRUMENTS: tuple[InitialInstrument, ...] = (
         "etf",
         "Vanguard FTSE All-World UCITS ETF Acc",
         "Europe/Berlin",
+        "VWCE.DE",
     ),
     InitialInstrument(
         "CSPX",
@@ -71,15 +77,32 @@ INITIAL_INSTRUMENTS: tuple[InitialInstrument, ...] = (
         "etf",
         "iShares Core S&P 500 UCITS ETF Acc",
         "Europe/London",
+        "CSPX.L",
     ),
     InitialInstrument(
-        "SPY", "NYSE Arca", "USD", "etf", "SPDR S&P 500 ETF Trust", "America/New_York"
+        "SPY",
+        "NYSE Arca",
+        "USD",
+        "etf",
+        "SPDR S&P 500 ETF Trust",
+        "America/New_York",
+        "SPY",
     ),
-    InitialInstrument("QQQ", "NASDAQ", "USD", "etf", "Invesco QQQ Trust", "America/New_York"),
-    InitialInstrument("NVDA", "NASDAQ", "USD", "equity", "NVIDIA Corporation", "America/New_York"),
-    InitialInstrument("AAPL", "NASDAQ", "USD", "equity", "Apple Inc.", "America/New_York"),
     InitialInstrument(
-        "MSFT", "NASDAQ", "USD", "equity", "Microsoft Corporation", "America/New_York"
+        "QQQ", "NASDAQ", "USD", "etf", "Invesco QQQ Trust", "America/New_York", "QQQ"
+    ),
+    InitialInstrument(
+        "NVDA", "NASDAQ", "USD", "equity", "NVIDIA Corporation", "America/New_York", "NVDA"
+    ),
+    InitialInstrument("AAPL", "NASDAQ", "USD", "equity", "Apple Inc.", "America/New_York", "AAPL"),
+    InitialInstrument(
+        "MSFT",
+        "NASDAQ",
+        "USD",
+        "equity",
+        "Microsoft Corporation",
+        "America/New_York",
+        "MSFT",
     ),
 )
 
@@ -158,6 +181,10 @@ def seed_initial_instruments(session: Session) -> SeedResult:
                 )
             )
             mappings_created += 1
+        elif not mapping.is_verified and mapping.provider_symbol != item.provider_symbol:
+            # Correct stale unverified candidates while leaving already
+            # verified mappings untouched.
+            mapping.provider_symbol = item.provider_symbol
 
     session.commit()
     return SeedResult(
@@ -227,6 +254,11 @@ def verify_mapping(
     elif not _exchange_matches(instrument.exchange, metadata.exchange, metadata.exchange_name):
         reported = metadata.exchange_name or metadata.exchange
         reasons.append(f"exchange mismatch: expected {instrument.exchange}, got {reported}")
+
+    if not metadata.name:
+        reasons.append("provider did not report a name")
+    elif not _name_matches(instrument.name, metadata.name):
+        reasons.append(f"name mismatch: expected {instrument.name!r}, got {metadata.name!r}")
 
     if (
         metadata.timezone
@@ -315,3 +347,27 @@ def _exchange_matches(
     aliases = _EXCHANGE_ALIASES.get(normalized_expected, {normalized_expected})
     reported = {_normalize(value) for value in (exchange, exchange_name) if value}
     return bool(aliases & reported)
+
+
+def _name_matches(expected: str, reported: str) -> bool:
+    """Require every meaningful expected product-name token to be present.
+
+    Tokens match exactly or by prefix (so "Acc" matches "Accumulation") while
+    conflicting share classes such as "Acc" vs "Distributing" are rejected.
+    """
+    expected_tokens = re.findall(r"[a-z0-9]+", expected.casefold())
+    reported_tokens = re.findall(r"[a-z0-9]+", reported.casefold())
+    if not expected_tokens or not reported_tokens:
+        return False
+    return all(
+        any(_token_matches(token, candidate) for candidate in reported_tokens)
+        for token in expected_tokens
+    )
+
+
+def _token_matches(expected: str, reported: str) -> bool:
+    if expected == reported:
+        return True
+    if len(expected) >= 3 and len(reported) >= 3:
+        return expected.startswith(reported) or reported.startswith(expected)
+    return False

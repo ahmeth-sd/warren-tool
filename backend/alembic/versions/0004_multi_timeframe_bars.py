@@ -1,4 +1,4 @@
-﻿"""multi-timeframe provider-native bars
+"""multi-timeframe provider-native bars
 
 Revision ID: 0004_multi_timeframe_bars
 Revises: 0003_market_data_reports
@@ -45,8 +45,7 @@ def upgrade() -> None:
         sa.Column("bar_timestamp", sa.String(length=40), nullable=True),
     )
     op.execute(
-        "UPDATE ohlcv_bars SET bar_timestamp = CAST(bar_date AS TEXT) "
-        "WHERE bar_timestamp IS NULL"
+        "UPDATE ohlcv_bars SET bar_timestamp = CAST(bar_date AS TEXT) WHERE bar_timestamp IS NULL"
     )
     with op.batch_alter_table("ohlcv_bars", schema=None, recreate="always") as batch_op:
         batch_op.alter_column(
@@ -65,9 +64,7 @@ def upgrade() -> None:
     # 2. Per-timeframe sync state: widen the timeframe CHECK and keep the last
     # provider timestamp for intraday bars.
     with op.batch_alter_table("sync_states", schema=None, recreate="always") as batch_op:
-        batch_op.add_column(
-            sa.Column("last_bar_timestamp", sa.String(length=40), nullable=True)
-        )
+        batch_op.add_column(sa.Column("last_bar_timestamp", sa.String(length=40), nullable=True))
         batch_op.drop_constraint("timeframe", type_="check")
         batch_op.create_check_constraint("timeframe", _TIMEFRAME_CHECK)
 
@@ -87,15 +84,10 @@ def downgrade() -> None:
         )
         batch_op.drop_column("bar_timestamp")
         batch_op.drop_constraint("timeframe", type_="check")
-        batch_op.create_check_constraint("timeframe", _LEGACY_TIMEFRAME_CHECK
-        )
+        batch_op.create_check_constraint("timeframe", _LEGACY_TIMEFRAME_CHECK)
 
     op.execute("DELETE FROM sync_states WHERE timeframe NOT IN ('1d', '1wk')")
     with op.batch_alter_table("sync_states", schema=None, recreate="always") as batch_op:
         batch_op.drop_column("last_bar_timestamp")
         batch_op.drop_constraint("timeframe", type_="check")
-        batch_op.create_check_constraint(
-            "timeframe", _LEGACY_TIMEFRAME_CHECK
-        )
-
-
+        batch_op.create_check_constraint("timeframe", _LEGACY_TIMEFRAME_CHECK)

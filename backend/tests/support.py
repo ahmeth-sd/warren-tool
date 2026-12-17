@@ -35,6 +35,16 @@ def make_bar(
     )
 
 
+_DEFAULT_NAMES = {
+    "AAPL": "Apple Inc.",
+    "MSFT": "Microsoft Corporation",
+    "NVDA": "NVIDIA Corporation",
+    "QQQ": "Invesco QQQ Trust",
+    "SMH": "VanEck Semiconductor ETF",
+    "SPY": "SPDR S&P 500 ETF Trust",
+}
+
+
 def default_metadata(symbol: str = "AAPL") -> SymbolMetadata:
     """Return provider metadata that matches a US NASDAQ instrument."""
     return SymbolMetadata(
@@ -43,7 +53,7 @@ def default_metadata(symbol: str = "AAPL") -> SymbolMetadata:
         exchange="NMS",
         exchange_name="NasdaqGS",
         timezone="America/New_York",
-        name="Apple Inc.",
+        name=_DEFAULT_NAMES.get(symbol, "Apple Inc."),
         last_price=104.0,
     )
 

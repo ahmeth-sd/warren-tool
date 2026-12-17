@@ -274,6 +274,32 @@ def test_invalid_provider_bars_are_rejected_without_writes(
     assert state.last_status == "failed"
 
 
+def test_isolated_malformed_provider_bars_are_skipped_and_noted(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    provider = FakeProvider(
+        bars=[
+            make_bar(date(2024, 1, 2)),
+            make_bar(date(2024, 1, 3), high=90.0, low=100.0),
+            make_bar(date(2024, 1, 4)),
+        ]
+    )
+
+    with factory() as session:
+        result = MarketDataSyncService(provider).sync(session, instrument_id, "1d")
+
+    assert result.inserted == 2
+    assert [bar.bar_date for bar in _bars(factory)] == [date(2024, 1, 2), date(2024, 1, 4)]
+    assert result.data_delay_note is not None
+    assert "skipped 1 malformed provider bar" in result.data_delay_note
+    state = _state(factory, instrument_id)
+    assert state is not None
+    assert state.last_status == "success"
+    assert state.data_delay_note is not None
+    assert "skipped 1 malformed provider bar" in state.data_delay_note
+
+
 def test_duplicate_provider_dates_keep_last_value(
     sync_setup: tuple[sessionmaker[Session], int],
 ) -> None:

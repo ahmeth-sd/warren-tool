@@ -18,7 +18,11 @@ from app.providers.base import (
     ProviderBar,
     Timeframe,
 )
-from app.services.normalization import BarNormalizationError, normalize_bars
+from app.services.normalization import (
+    MAX_SKIPPED_INVALID_BARS,
+    BarNormalizationError,
+    normalize_bars_report,
+)
 from app.timeframes import (
     bar_is_complete,
     bar_storage_key,
@@ -161,6 +165,7 @@ class MarketDataSyncService:
                             state.last_bar_timestamp,
                             timezone_name=instrument.timezone,
                             now=now,
+                            exchange=instrument.exchange,
                         )
                         if state.last_bar_date is not None
                         else None
@@ -179,10 +184,20 @@ class MarketDataSyncService:
                 raise SyncProviderError(str(exc)) from exc
 
             try:
-                bars = normalize_bars(raw_bars)
+                report = normalize_bars_report(
+                    raw_bars,
+                    max_invalid=MAX_SKIPPED_INVALID_BARS,
+                )
             except BarNormalizationError as exc:
                 self._record_failure(session, key, str(exc))
                 raise SyncValidationError(str(exc)) from exc
+            bars = report.bars
+            data_delay_note = spec.data_delay_note
+            if report.skipped:
+                data_delay_note = (
+                    f"{spec.data_delay_note} "
+                    f"Data quality: skipped {len(report.skipped)} malformed provider bar(s)."
+                )
 
             self._delete_superseded_weekly_bars(session, instrument_id, timeframe, bars)
             inserted, updated = self._upsert_bars(session, instrument_id, timeframe, bars, now)
@@ -190,7 +205,7 @@ class MarketDataSyncService:
             last_bar_timestamp = (
                 last_bar.bar_timestamp.isoformat() if last_bar.bar_timestamp is not None else None
             )
-            self._record_success(session, key, last_bar, now)
+            self._record_success(session, key, last_bar, now, data_delay_note=data_delay_note)
             session.commit()
 
             return SyncResult(
@@ -203,7 +218,7 @@ class MarketDataSyncService:
                 last_bar_date=last_bar.bar_date,
                 fetched_at=now,
                 cache_hit=False,
-                data_delay_note=spec.data_delay_note,
+                data_delay_note=data_delay_note,
                 last_bar_timestamp=last_bar_timestamp,
                 last_bar_complete=bar_is_complete(
                     timeframe,
@@ -211,6 +226,7 @@ class MarketDataSyncService:
                     last_bar.bar_timestamp,
                     timezone_name=instrument.timezone,
                     now=now,
+                    exchange=instrument.exchange,
                 ),
             )
 
@@ -369,6 +385,8 @@ class MarketDataSyncService:
         key: tuple[int, Timeframe],
         last_bar: ProviderBar,
         fetched_at: datetime,
+        *,
+        data_delay_note: str | None = None,
     ) -> None:
         state = session.get(SyncState, key)
         if state is None:
@@ -382,7 +400,7 @@ class MarketDataSyncService:
         )
         state.last_status = "success"
         state.last_error = None
-        state.data_delay_note = spec.data_delay_note
+        state.data_delay_note = data_delay_note or spec.data_delay_note
 
     def _record_failure(
         self,

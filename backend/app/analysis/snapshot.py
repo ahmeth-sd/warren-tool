@@ -1,8 +1,10 @@
-"""Canonical, versioned analysis snapshot (API contract and future AI input).
+"""Canonical, versioned analysis snapshot (API contract and AI input).
 
-The snapshot is built from stored raw daily (``1d``) OHLC bars only.  Internal
-calculations are unrounded; values are rounded to 6 decimal places only here,
-at snapshot construction.  ``adj_close`` is never an input (D-001).
+The snapshot is built from one timeframe's stored raw OHLC bars only (``1d``
+for the public analysis endpoint, ``1d`` or ``1wk`` for the M4.1 AI report
+context).  Internal calculations are unrounded; values are rounded to 6
+decimal places only here, at snapshot construction.  ``adj_close`` is never an
+input (D-001).
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ ATR_PERIOD = 14
 MAX_LEVELS_PER_SIDE = 3
 
 DataSufficiency = Literal["sufficient", "partial", "insufficient"]
+SnapshotTimeframe = Literal["1d", "1wk"]
+MacdHistogramDirection = Literal["rising", "falling", "flat", "unavailable"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +97,20 @@ class IndicatorsSnapshot(BaseModel):
     atr_14: float | None
 
 
+class IndicatorContextSnapshot(BaseModel):
+    """Additive M4.1 deterministic context computed from the same series.
+
+    The MACD histogram change requires the previous value, which is not part
+    of the compact indicator block.  Computing it here keeps the formula in
+    one place (the indicator engine's own series) instead of re-deriving it
+    in the AI layer.
+    """
+
+    macd_histogram_previous: float | None = None
+    macd_histogram_change: float | None = None
+    macd_histogram_direction: MacdHistogramDirection = "unavailable"
+
+
 class SupportResistanceSnapshot(BaseModel):
     supports: list[PriceLevelZoneSnapshot]
     resistances: list[PriceLevelZoneSnapshot]
@@ -138,7 +156,7 @@ class TechnicalAnalysisSnapshot(BaseModel):
     symbol: str
     exchange: str
     currency: str
-    timeframe: Literal["1d"] = "1d"
+    timeframe: SnapshotTimeframe = "1d"
     as_of_bar_date: date | None
     last_close: float | None
     price_basis: Literal["raw_ohlc"] = "raw_ohlc"
@@ -153,6 +171,7 @@ class TechnicalAnalysisSnapshot(BaseModel):
     excluded_incomplete_bars: int = 0
     last_bar_complete: bool | None = None
     indicators: IndicatorsSnapshot
+    indicator_context: IndicatorContextSnapshot | None = None
     support_resistance: SupportResistanceSnapshot
     methods: MethodsSnapshot
     parameters: ParametersSnapshot
@@ -207,6 +226,7 @@ def build_snapshot(
     bar_scope: Literal["complete_bars_only"] = "complete_bars_only",
     excluded_incomplete_bars: int = 0,
     last_bar_complete: bool | None = None,
+    timeframe: SnapshotTimeframe = "1d",
 ) -> TechnicalAnalysisSnapshot:
     """Build a snapshot from bars sorted ascending by ``bar_date``.
 
@@ -255,6 +275,21 @@ def build_snapshot(
         "bollinger_lower": _last(bollinger_series.lower),
         "atr_14": _last(atr_series),
     }
+    histogram_series = macd_series.histogram
+    histogram_previous = histogram_series[-2] if len(histogram_series) >= 2 else None
+    histogram_latest = latest["macd_histogram"]
+    if histogram_latest is None or histogram_previous is None:
+        histogram_change = None
+        histogram_direction: MacdHistogramDirection = "unavailable"
+    else:
+        histogram_change = histogram_latest - histogram_previous
+        if histogram_change > 1e-12:
+            histogram_direction = "rising"
+        elif histogram_change < -1e-12:
+            histogram_direction = "falling"
+        else:
+            histogram_direction = "flat"
+
     all_ready = all(value is not None for value in latest.values())
     bar_count = len(ordered)
     last_bar = ordered[-1] if ordered else None
@@ -305,6 +340,7 @@ def build_snapshot(
         symbol=identity.symbol,
         exchange=identity.exchange,
         currency=identity.currency,
+        timeframe=timeframe,
         as_of_bar_date=last_bar.bar_date if last_bar is not None else None,
         last_close=_round6(last_close_raw),
         source_provider=source_provider,
@@ -335,6 +371,11 @@ def build_snapshot(
                 lower=_round6(latest["bollinger_lower"]),
             ),
             atr_14=_round6(latest["atr_14"]),
+        ),
+        indicator_context=IndicatorContextSnapshot(
+            macd_histogram_previous=_round6(histogram_previous),
+            macd_histogram_change=_round6(histogram_change),
+            macd_histogram_direction=histogram_direction,
         ),
         support_resistance=SupportResistanceSnapshot(
             supports=supports_snapshot,
