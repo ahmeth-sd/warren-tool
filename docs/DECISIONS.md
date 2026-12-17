@@ -125,6 +125,28 @@ Onaylanmış kararlar burada kayıtlıdır. Gerçek bir teknik çelişki veya ye
   - Gerçek doğrulama (`force=true`, AAPL `1d`, `gemini-3.5-flash-lite`): `medium` thinking ile HTTP 201, 13,56 sn, `token_usage={input_tokens:1541, output_tokens:1116, latency_ms:13561}`; yeni rapor id=2 daha isabetli bir ifadeyle (fiyat Bollinger alt bandının altında) üretildi ve tüm doğrulamalardan geçti. `low` raporu id=1 arşivde korunur; kuvvet uygulanmamış tekrar isteği en güncel eşleşen raporu (id=2) 200 + `reused:true` ile döndürdü.
   - Reuse anahtarı/snapshot hash/arşiv/DB şeması değişmedi; env değişikliği sonrası farklı bir thinking seviyesiyle yeni rapor istenirse arayüzdeki "Zorla yeniden üret" (`force=true`) kullanılır.
 
+## D-015: M6 Çoklu Enstrüman ve Provider-Native Timeframe Desteği
+- **Durum:** Onaylandı (M6 uygulaması; 4h/resampling kesinlikle yok).
+- **Karar:**
+  - Desteklenen timeframe'ler merkezi `app/timeframes.py` registry'sinde tanımlanır: `1m, 2m, 5m, 15m, 30m, 1h, 90m, 1d, 5d, 1wk, 1mo, 3mo`. Her biri provider'ın doğrudan interval'idir (`1h` → Yahoo `1h`); hiçbir timeframe başka timeframe'den resample/aggregate edilmez. `4h` desteklenmez ve API'de 422 döner. Gerçek provider testleriyle doğrulanan interval'ler AAPL/SPY/`VWCE.DE` üzerinde 12/12 çalıştı; kullanılmayan interval frontend'de gösterilmez (frontend seçenekleri yalnız saklı barı olan timeframe'lerden gelir).
+  - DB (`0004_multi_timeframe_bars`): `ohlcv_bars.bar_timestamp` (String 40) PK bileşenidir; mevcut `1d/1wk` satırları `bar_date` ISO string'iyle backfill edilir (anahtarlar değişmez), intraday satırlar provider-local tz-aware ISO timestamp taşır (offset korunur, UTC/local kayması yok). `sync_states`'e `last_bar_timestamp` eklendi ve her iki tablonun timeframe CHECK'i genişletildi. `ai_reports` CHECK'i (`1d,1wk`) ve Gemini akışı değişmedi; AI yalnız `1d` destekler (M7 konusu).
+  - Her timeframe'in kendi geçmişi ve `SyncState`'i vardır. Varsayılan provider periyotları: `1d=5y`, `1wk=10y` (M1 davranışı korunur), diğerleri `max`. Intraday geçmiş sınırı sabitle kodlanmaz; provider'ın döndürdüğü ilk bar gerçek sınırdır (örn. AAPL `1m` 2026-12-07'den, `1h` 2024-12-16'dan itibaren). Incremental `start` provider sınırından eskiyse provider `period`'a fallback yapılır.
+  - Tamamlanmamış mum: intraday'de `bar_start + süre <= şimdi(UTC)`; takvim barlarında exchange-local cari dönem bitene kadar tamamlanmamış sayılır (muhafazakâr). Chart tüm saklı barları `is_complete` bayraklarıyla gösterir; teknik analiz snapshot'ı ve Gemini girdisi **yalnız tamamlanmış barları** kullanır (`bar_scope=complete_bars_only`, `excluded_incomplete_bars`, `last_bar_complete` additive metadata). Normal (tamamlanmış) günlük durumda Gemini payload'ı bayt-bayt aynıdır; metadata yalnız dışlanan bar varsa eklenir.
+  - Haftalık retiming (M1): Yahoo haftalık barı aynı haftanın son gerçek işlem gününe tarihlenir; cari hafta içinde tarih her gün ilerlediği için aynı ISO haftanın eski retime kopyası sync'te silinir (tek provider haftası = tek satır). Değerler provider'dan aynen alınır.
+  - Büyük intraday setleri SQLite değişken sınırına takılmaması için 80'arlı chunk'larla upsert edilir.
+  - Enstrüman doğrulama: düz ABD sembolleri (SMH, SPY, QQQ, NVDA, AAPL, MSFT) metadata (currency/exchange/timezone) + tarihsel örnekle `verify_mapping` üzerinden doğrulandı ve kullanıcı DB'sinde `1d/1wk` (AAPL ayrıca `1h`) senkronize edildi. Düz Avrupa sembolleri (VWRA, VUAA, CSPX, VWCE) Yahoo'da tanınmıyor; adaylar `VWRA.L/VUAA.L/CSPX.L/VWCE.DE` metadata+geçmişle eşleşti ancak **kullanıcı DB'sinde uygulanmadı** (alternatif sembol otomatik kabul edilmez); yalnız izole test DB'sinde `VWCE.DE` doğrulama+sync kanıtı üretildi. Avrupa adaylarının uygulanması kullanıcı kararına bırakıldı.
+  - Frontend: timeframe seçenekleri `GET /instruments/{id}/timeframes` API'sinden gelir; intraday grafik Lightweight Charts'a epoch saniye (UTCTimestamp) ile basılır ve eksen/crosshair exchange timezone'unda formatlanır. Son fiyat etiketi intraday'de "Son fiyat", takvimde "Son veri kapanışı"dır.
+
+---
+
+## D-016: Bar Tamamlanma Kurallarının Seans Kapanışına Göre İnceltilmesi
+- **Durum:** Onaylandı (M6 final denetimi sonrası, 2026-12-17; D-015 takvim kuralını inceltir).
+- **Karar:**
+  - Bilinen exchange timezone'ları için düzenli seans kapanışına göre tamamlama: `America/New_York` 16:00, `Europe/London` 16:30, `Europe/Berlin` 17:30 (`app/timeframes.py` `_MARKET_CLOSE_BY_ZONE`). Bilinmeyen zone'larda D-015'teki muhafazakâr takvim rollover kuralı korunur.
+  - `1d`: bugünün barı seans kapanışında tamamlanmış sayılır (ertesi güne beklemez). `1wk`: ISO haftanın Cuma günü kapanışında (veya hafta sonunda) tamamlanır. `1mo`/`3mo`: dönemin son takvim gününün kapanışında tamamlanır. `5d` mevcut kuralıyla kalır (Yahoo 5d gruplama semantiği ayrıca doğrulanmadı).
+  - Intraday: bar süresi hesabı seans kapanışıyla sınırlanır; örn. Yahoo'nun 15:30 etiketli son `1h` barı (15:30-16:00'ı kapsar) 16:00 kapanışında tamamlanır, bir saat sonraya sarkmaz. Erken kapanış günleri (örn. 13:00) için varsayım düzenli kapanıştır; sapma ≤30 dk muhafazakâr yönde kalır.
+  - `bar_is_complete` sözleşmesi: naive `now` UTC sayılır (üretim saati `utc_now_naive`); normalization artık naive intraday `bar_timestamp`'i reddeder (tz-aware zorunlu).
+
 ---
 
 ## Açık Teknik Kararlar (`OPEN QUESTION`)
