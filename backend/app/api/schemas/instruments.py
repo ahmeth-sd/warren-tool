@@ -32,6 +32,7 @@ class OHLCVBarRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     bar_date: date
+    bar_timestamp: str
     open: float
     high: float
     low: float
@@ -59,6 +60,8 @@ class SyncResultRead(BaseModel):
     inserted: int
     updated: int
     last_bar_date: date | None
+    last_bar_timestamp: str | None = None
+    last_bar_complete: bool | None = None
     fetched_at: datetime | None
     data_delay_note: str | None
 
@@ -69,9 +72,26 @@ class SyncStateRead(BaseModel):
     last_status: str | None
     last_fetched_at: datetime | None
     last_bar_date: date | None
+    last_bar_timestamp: str | None = None
+    last_bar_complete: bool | None = None
     last_error: str | None
     data_delay_note: str | None
     cache_valid: bool
+
+
+class InstrumentTimeframeRead(BaseModel):
+    timeframe: Timeframe
+    label: str
+    is_intraday: bool
+    bar_count: int
+    first_bar_date: date | None
+    first_bar_timestamp: datetime | None
+    as_of_bar_date: date | None
+    as_of_bar_timestamp: datetime | None
+    last_bar_complete: bool | None
+    incomplete_bar_count: int
+    timezone: str
+    data_delay_note: str | None
 
 
 class MappingVerificationRead(BaseModel):

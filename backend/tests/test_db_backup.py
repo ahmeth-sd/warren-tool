@@ -47,6 +47,7 @@ def seeded_database(
                     instrument_id=instrument_id,
                     timeframe="1d",
                     bar_date=date(2024, 1, 1) + timedelta(days=i),
+                    bar_timestamp=(date(2024, 1, 1) + timedelta(days=i)).isoformat(),
                     open=100.0,
                     high=101.0,
                     low=99.0,

@@ -1,4 +1,4 @@
-"""Normalized daily and weekly OHLCV bars."""
+"""Normalized provider-native OHLCV bars (daily, weekly, and intraday)."""
 
 from __future__ import annotations
 
@@ -17,17 +17,23 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
+from app.timeframes import TIMEFRAME_CHECK_SQL
 
 if TYPE_CHECKING:
     from app.db.models.instrument import Instrument
 
 
 class OHLCVBar(Base):
-    """A normalized OHLCV bar keyed by instrument, timeframe, and bar date."""
+    """A normalized OHLCV bar keyed by instrument, timeframe, and bar timestamp.
+
+    ``bar_timestamp`` is the storage identity: ``YYYY-MM-DD`` for calendar bars
+    (preserving existing 1d/1wk keys) or the provider-local timezone-aware ISO
+    timestamp for intraday bars.  ``bar_date`` is always the local date part.
+    """
 
     __tablename__ = "ohlcv_bars"
     __table_args__ = (
-        CheckConstraint("timeframe IN ('1d', '1wk')", name="timeframe"),
+        CheckConstraint(TIMEFRAME_CHECK_SQL, name="timeframe"),
         CheckConstraint(
             "open > 0 AND high > 0 AND low > 0 AND close > 0",
             name="prices_positive",
@@ -43,7 +49,8 @@ class OHLCVBar(Base):
         primary_key=True,
     )
     timeframe: Mapped[str] = mapped_column(String(10), primary_key=True)
-    bar_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    bar_timestamp: Mapped[str] = mapped_column(String(40), primary_key=True)
+    bar_date: Mapped[date] = mapped_column(Date, nullable=False)
     open: Mapped[float] = mapped_column(Float, nullable=False)
     high: Mapped[float] = mapped_column(Float, nullable=False)
     low: Mapped[float] = mapped_column(Float, nullable=False)

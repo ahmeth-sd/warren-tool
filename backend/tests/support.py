@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 
 from app.providers.base import (
     ProviderBar,
@@ -20,6 +20,7 @@ def make_bar(
     close: float = 104.0,
     adj_close: float | None = 104.0,
     volume: int = 1_000_000,
+    bar_timestamp: datetime | None = None,
 ) -> ProviderBar:
     """Build a valid provider bar with sensible defaults."""
     return ProviderBar(
@@ -30,6 +31,7 @@ def make_bar(
         close=close,
         adj_close=adj_close,
         volume=volume,
+        bar_timestamp=bar_timestamp,
     )
 
 

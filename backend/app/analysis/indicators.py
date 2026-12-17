@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 
 
 def _require_finite(name: str, value: float) -> None:
@@ -71,6 +71,10 @@ class DailyBar:
     close: float
     volume: int | None = None
     adj_close: float | None = None
+    # Optional provider metadata used by multi-timeframe chart/analysis
+    # read models; indicators never use these fields in their formulas.
+    bar_timestamp: datetime | None = None
+    is_complete: bool = True
 
     def __post_init__(self) -> None:
         _validate_daily_bar_values(

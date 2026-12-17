@@ -1,7 +1,7 @@
 """Tests for the market data sync service and cache behavior."""
 
 import threading
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import func, select
@@ -352,3 +352,205 @@ def test_sync_state_counts_bars_per_timeframe(
         weekly_state = session.get(SyncState, (instrument_id, "1wk"))
         assert daily_state is not None and daily_state.last_bar_date == date(2024, 1, 2)
         assert weekly_state is not None and weekly_state.last_bar_date == date(2024, 1, 5)
+
+
+def test_hourly_sync_stores_provider_timestamps_and_separate_state(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    new_york = timezone(timedelta(hours=-5))
+    clock = Clock(datetime(2024, 1, 2, 16, 0))
+    provider = FakeProvider(
+        bars=[
+            make_bar(
+                date(2024, 1, 2),
+                close=100.0,
+                bar_timestamp=datetime(2024, 1, 2, 9, 30, tzinfo=new_york),
+            ),
+            make_bar(
+                date(2024, 1, 2),
+                close=101.0,
+                high=106.0,
+                bar_timestamp=datetime(2024, 1, 2, 10, 30, tzinfo=new_york),
+            ),
+        ]
+    )
+
+    with factory() as session:
+        result = MarketDataSyncService(provider, now=clock).sync(session, instrument_id, "1h")
+
+    assert result.inserted == 2
+    assert result.updated == 0
+    assert result.last_bar_date == date(2024, 1, 2)
+    assert result.last_bar_timestamp == "2024-01-02T10:30:00-05:00"
+    # Last bar ends at 16:30 UTC, so it is still in progress at 16:00 UTC.
+    assert result.last_bar_complete is False
+    assert "Intraday" in (result.data_delay_note or "")
+
+    with factory() as session:
+        rows = list(
+            session.scalars(
+                select(OHLCVBar).where(OHLCVBar.timeframe == "1h").order_by(OHLCVBar.bar_timestamp)
+            ).all()
+        )
+        assert [row.bar_timestamp for row in rows] == [
+            "2024-01-02T09:30:00-05:00",
+            "2024-01-02T10:30:00-05:00",
+        ]
+        assert [row.bar_date for row in rows] == [date(2024, 1, 2), date(2024, 1, 2)]
+        assert [row.close for row in rows] == [100.0, 101.0]
+        hourly_state = session.get(SyncState, (instrument_id, "1h"))
+        assert hourly_state is not None
+        assert hourly_state.last_bar_timestamp == "2024-01-02T10:30:00-05:00"
+        assert hourly_state.last_status == "success"
+        assert session.get(SyncState, (instrument_id, "1d")) is None
+
+    # Daily sync keeps its own bars and SyncState; hourly rows are untouched.
+    daily_provider = FakeProvider(bars=[make_bar(date(2024, 1, 2), close=102.0)])
+    with factory() as session:
+        daily_result = MarketDataSyncService(daily_provider, now=clock).sync(
+            session, instrument_id, "1d"
+        )
+        daily_state = session.get(SyncState, (instrument_id, "1d"))
+        hourly_state = session.get(SyncState, (instrument_id, "1h"))
+
+    assert daily_result.inserted == 1
+    assert daily_provider.bar_requests == [("AAPL", "1d", None)]
+    assert daily_state is not None and daily_state.last_bar_timestamp is None
+    assert hourly_state is not None and hourly_state.last_bar_date == date(2024, 1, 2)
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(OHLCVBar)) == 3
+
+
+def test_hourly_incremental_overlap_updates_incomplete_bar_and_inserts_new(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    new_york = timezone(timedelta(hours=-5))
+    clock = Clock(datetime(2024, 1, 2, 16, 0))
+    first_provider = FakeProvider(
+        bars=[
+            make_bar(
+                date(2024, 1, 2),
+                close=100.0,
+                bar_timestamp=datetime(2024, 1, 2, 9, 30, tzinfo=new_york),
+            ),
+            make_bar(
+                date(2024, 1, 2),
+                close=101.0,
+                high=106.0,
+                bar_timestamp=datetime(2024, 1, 2, 10, 30, tzinfo=new_york),
+            ),
+        ]
+    )
+    with factory() as session:
+        MarketDataSyncService(first_provider, now=clock).sync(session, instrument_id, "1h")
+
+    clock.advance(hours=7)
+    incremental_provider = FakeProvider(
+        bars=[
+            make_bar(
+                date(2024, 1, 2),
+                close=102.0,
+                high=107.0,
+                bar_timestamp=datetime(2024, 1, 2, 10, 30, tzinfo=new_york),
+            ),
+            make_bar(
+                date(2024, 1, 2),
+                close=103.0,
+                high=108.0,
+                bar_timestamp=datetime(2024, 1, 2, 11, 30, tzinfo=new_york),
+            ),
+        ]
+    )
+    with factory() as session:
+        result = MarketDataSyncService(incremental_provider, now=clock).sync(
+            session, instrument_id, "1h"
+        )
+
+    assert incremental_provider.bar_requests == [("AAPL", "1h", date(2024, 1, 2))]
+    assert result.inserted == 1
+    assert result.updated == 1
+    assert result.last_bar_timestamp == "2024-01-02T11:30:00-05:00"
+    assert result.last_bar_complete is True
+    with factory() as session:
+        rows = list(
+            session.scalars(
+                select(OHLCVBar).where(OHLCVBar.timeframe == "1h").order_by(OHLCVBar.bar_timestamp)
+            ).all()
+        )
+        assert [row.bar_timestamp for row in rows] == [
+            "2024-01-02T09:30:00-05:00",
+            "2024-01-02T10:30:00-05:00",
+            "2024-01-02T11:30:00-05:00",
+        ]
+        assert rows[1].close == 102.0
+        assert rows[2].close == 103.0
+        state = session.get(SyncState, (instrument_id, "1h"))
+        assert state is not None
+        assert state.last_bar_timestamp == "2024-01-02T11:30:00-05:00"
+
+
+def test_large_hourly_sync_is_chunked_and_persists_all_bars(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    new_york = timezone(timedelta(hours=-5))
+    start = datetime(2024, 1, 2, 9, 30, tzinfo=new_york)
+    provider = FakeProvider(
+        bars=[
+            make_bar(
+                (start + timedelta(hours=i)).date(),
+                bar_timestamp=start + timedelta(hours=i),
+            )
+            for i in range(250)
+        ]
+    )
+
+    with factory() as session:
+        result = MarketDataSyncService(provider).sync(session, instrument_id, "1h")
+
+    assert result.inserted == 250
+    assert result.updated == 0
+    with factory() as session:
+        count = session.scalar(
+            select(func.count()).select_from(OHLCVBar).where(OHLCVBar.timeframe == "1h")
+        )
+    assert count == 250
+
+
+def test_weekly_resync_replaces_retimed_current_week_bar(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    clock = Clock(datetime(2024, 1, 4, 12, 0, 0))
+    first = FakeProvider(bars=[make_bar(date(2024, 1, 4), close=100.0, high=101.0)])
+    with factory() as session:
+        MarketDataSyncService(first, now=clock).sync(session, instrument_id, "1wk")
+
+    clock.advance(hours=7)
+    second = FakeProvider(bars=[make_bar(date(2024, 1, 5), close=101.0, high=102.0)])
+    with factory() as session:
+        result = MarketDataSyncService(second, now=clock).sync(session, instrument_id, "1wk")
+
+    assert second.bar_requests == [("AAPL", "1wk", date(2024, 1, 4))]
+    assert result.last_bar_date == date(2024, 1, 5)
+    with factory() as session:
+        rows = list(session.scalars(select(OHLCVBar).where(OHLCVBar.timeframe == "1wk")).all())
+    assert len(rows) == 1
+    assert rows[0].bar_date == date(2024, 1, 5)
+    assert rows[0].bar_timestamp == "2024-01-05"
+    assert rows[0].close == 101.0
+
+
+def test_unsupported_timeframe_is_rejected_without_provider_call(
+    sync_setup: tuple[sessionmaker[Session], int],
+) -> None:
+    factory, instrument_id = sync_setup
+    provider = FakeProvider(bars=[make_bar()])
+    service = MarketDataSyncService(provider)
+
+    with factory() as session, pytest.raises(SyncValidationError, match="Unsupported timeframe"):
+        service.sync(session, instrument_id, "4h")  # type: ignore[arg-type]
+
+    assert provider.bar_requests == []

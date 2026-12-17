@@ -2,9 +2,10 @@
 
 import math
 from collections.abc import Iterable
-from datetime import date
+from datetime import UTC, datetime
 
 from app.providers.base import ProviderBar
+from app.timeframes import bar_storage_key
 
 
 class BarNormalizationError(ValueError):
@@ -12,16 +13,23 @@ class BarNormalizationError(ValueError):
 
 
 def normalize_bars(bars: Iterable[ProviderBar]) -> list[ProviderBar]:
-    """Validate bars, drop duplicate dates keeping the last row, and sort ascending."""
-    by_date: dict[date, ProviderBar] = {}
+    """Validate bars, drop duplicate bar identities keeping the last, and sort ascending.
+
+    Calendar bars are deduplicated by date; intraday bars by their provider
+    timestamp (preserving the original offset).  No value is aggregated or
+    resampled here.
+    """
+    by_key: dict[str, tuple[float | int, ProviderBar]] = {}
     problems: list[str] = []
 
     for bar in bars:
+        label = _bar_label(bar)
         problem = _validate_bar(bar)
         if problem is not None:
-            problems.append(f"{bar.bar_date.isoformat()}: {problem}")
+            problems.append(f"{label}: {problem}")
         else:
-            by_date[bar.bar_date] = bar
+            key = bar_storage_key(bar.bar_date, bar.bar_timestamp)
+            by_key[key] = (_sort_key(bar), bar)
 
     if problems:
         detail = "; ".join(problems[:5])
@@ -29,10 +37,26 @@ def normalize_bars(bars: Iterable[ProviderBar]) -> list[ProviderBar]:
             detail += f"; ... ({len(problems)} invalid bars)"
         raise BarNormalizationError(f"Invalid OHLCV bars: {detail}")
 
-    if not by_date:
+    if not by_key:
         raise BarNormalizationError("Provider returned no usable OHLCV bars")
 
-    return [by_date[bar_date] for bar_date in sorted(by_date)]
+    ordered_keys = sorted(by_key, key=lambda item: by_key[item][0])
+    return [by_key[key][1] for key in ordered_keys]
+
+
+def _bar_label(bar: ProviderBar) -> str:
+    if bar.bar_timestamp is not None:
+        return bar.bar_timestamp.isoformat()
+    return bar.bar_date.isoformat()
+
+
+def _sort_key(bar: ProviderBar) -> float | int:
+    if bar.bar_timestamp is not None:
+        timestamp = bar.bar_timestamp
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=UTC)
+        return timestamp.astimezone(UTC).timestamp()
+    return bar.bar_date.toordinal()
 
 
 def _validate_bar(bar: ProviderBar) -> str | None:
@@ -56,6 +80,14 @@ def _validate_bar(bar: ProviderBar) -> str | None:
 
     if not isinstance(bar.volume, int) or bar.volume < 0:
         return "volume must be a non-negative integer"
+
+    if bar.bar_timestamp is not None:
+        if not isinstance(bar.bar_timestamp, datetime):
+            return "bar_timestamp must be a datetime"
+        if bar.bar_timestamp.tzinfo is None or bar.bar_timestamp.utcoffset() is None:
+            return "bar_timestamp must be timezone-aware"
+        if bar.bar_timestamp.date() != bar.bar_date:
+            return "bar_timestamp date must match bar_date (no timezone date shift)"
 
     if bar.high < max(bar.open, bar.close):
         return "high must be >= open and close"

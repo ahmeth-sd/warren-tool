@@ -1,15 +1,21 @@
 """Provider-independent market data contracts."""
 
 from dataclasses import dataclass
-from datetime import date
-from typing import Literal, Protocol
+from datetime import date, datetime
+from typing import Protocol
 
-Timeframe = Literal["1d", "1wk"]
+from app.timeframes import Timeframe
 
 
 @dataclass(frozen=True, slots=True)
 class ProviderBar:
-    """A single normalized bar returned by a market data provider."""
+    """A single normalized bar returned by a market data provider.
+
+    ``bar_date`` is always the provider-local calendar date.  Intraday bars
+    additionally carry the timezone-aware provider timestamp in
+    ``bar_timestamp`` exactly as returned by the provider (no UTC/local
+    conversion or date shifting).
+    """
 
     bar_date: date
     open: float
@@ -18,6 +24,7 @@ class ProviderBar:
     close: float
     adj_close: float | None
     volume: int
+    bar_timestamp: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +71,7 @@ class MarketDataProvider(Protocol):
         timeframe: Timeframe,
         start: date | None = None,
     ) -> list[ProviderBar]:
-        """Return normalized bars for a provider symbol."""
+        """Return provider-native bars for a symbol (no resampling)."""
         ...
 
     def fetch_metadata(self, provider_symbol: str) -> SymbolMetadata:

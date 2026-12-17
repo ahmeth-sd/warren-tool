@@ -17,6 +17,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
+from app.timeframes import TIMEFRAME_CHECK_SQL
 
 if TYPE_CHECKING:
     from app.db.models.instrument import Instrument
@@ -27,7 +28,7 @@ class SyncState(Base):
 
     __tablename__ = "sync_states"
     __table_args__ = (
-        CheckConstraint("timeframe IN ('1d', '1wk')", name="timeframe"),
+        CheckConstraint(TIMEFRAME_CHECK_SQL, name="timeframe"),
         CheckConstraint(
             "last_status IN ('success', 'failed', 'pending')",
             name="last_status",
@@ -41,6 +42,7 @@ class SyncState(Base):
     timeframe: Mapped[str] = mapped_column(String(10), primary_key=True)
     last_fetched_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_bar_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    last_bar_timestamp: Mapped[str | None] = mapped_column(String(40), nullable=True)
     data_delay_note: Mapped[str | None] = mapped_column(String(255), nullable=True)
     last_status: Mapped[str] = mapped_column(
         String(20),

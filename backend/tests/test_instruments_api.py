@@ -165,7 +165,7 @@ def test_invalid_timeframe_returns_422(
 ) -> None:
     client, _, _, aapl_id, _ = api_context
 
-    response = client.get(f"/api/instruments/{aapl_id}/bars?timeframe=1h")
+    response = client.get(f"/api/instruments/{aapl_id}/bars?timeframe=4h")
 
     assert response.status_code == 422
 

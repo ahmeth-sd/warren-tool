@@ -16,7 +16,7 @@ rounded to 6 decimal places here, matching the analysis snapshot.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -57,7 +57,12 @@ CHART_SCHEMA_VERSION = "1.0.0"
 
 
 class ChartBarSnapshot(BaseModel):
-    """One OHLCV bar returned for charting (raw prices, D-001)."""
+    """One OHLCV bar returned for charting (raw prices, D-001).
+
+    ``bar_timestamp`` is set only for intraday provider-native bars and keeps
+    the provider-local timezone offset.  ``is_complete`` marks whether the bar
+    period has finished at response time.
+    """
 
     bar_date: date
     open: float
@@ -65,6 +70,8 @@ class ChartBarSnapshot(BaseModel):
     low: float
     close: float
     volume: int | None
+    bar_timestamp: datetime | None = None
+    is_complete: bool = True
 
 
 class ChartSeriesSnapshot(BaseModel):
@@ -94,15 +101,22 @@ class ChartDataSnapshot(BaseModel):
     exchange: str
     currency: str
     timeframe: Timeframe
+    is_intraday: bool = False
+    timezone: str | None = None
     bar_count: int
     history_bar_count: int
     first_bar_date: date | None
+    first_bar_timestamp: datetime | None = None
     as_of_bar_date: date | None
+    as_of_bar_timestamp: datetime | None = None
     last_close: float | None
     source_provider: str | None
     data_delay_note: str | None
     data_sufficiency: DataSufficiency
     warnings: list[str] = Field(default_factory=list)
+    bar_scope: Literal["all_stored_bars"] = "all_stored_bars"
+    last_bar_complete: bool | None = None
+    incomplete_bar_count: int = 0
     bars: list[ChartBarSnapshot]
     series: ChartSeriesSnapshot
     support_resistance: SupportResistanceSnapshot
@@ -124,6 +138,8 @@ def build_chart_data(
     limit: int,
     source_provider: str | None,
     data_delay_note: str | None,
+    timezone_name: str | None = None,
+    is_intraday: bool = False,
     detector: SupportResistanceDetector | None = None,
     support_resistance_config: SupportResistanceConfig | None = None,
 ) -> ChartDataSnapshot:
@@ -208,6 +224,11 @@ def build_chart_data(
             if latest[key] is None:
                 warnings.append(f"insufficient_bars_for_{key}")
 
+    incomplete_bar_count = sum(1 for bar in ordered if not bar.is_complete)
+    last_bar_complete = last_bar.is_complete if last_bar is not None else None
+    if last_bar is not None and not last_bar.is_complete:
+        warnings.append("incomplete_last_bar")
+
     zones_result = active_detector.detect(
         ordered,
         last_close=last_close_raw,
@@ -234,15 +255,21 @@ def build_chart_data(
         exchange=identity.exchange,
         currency=identity.currency,
         timeframe=timeframe,
+        is_intraday=is_intraday,
+        timezone=timezone_name,
         bar_count=len(window),
         history_bar_count=history_bar_count,
         first_bar_date=window[0].bar_date if window else None,
+        first_bar_timestamp=window[0].bar_timestamp if window else None,
         as_of_bar_date=last_bar.bar_date if last_bar is not None else None,
+        as_of_bar_timestamp=last_bar.bar_timestamp if last_bar is not None else None,
         last_close=_round6(last_close_raw),
         source_provider=source_provider,
         data_delay_note=data_delay_note,
         data_sufficiency=sufficiency,
         warnings=warnings,
+        last_bar_complete=last_bar_complete,
+        incomplete_bar_count=incomplete_bar_count,
         bars=[
             ChartBarSnapshot(
                 bar_date=bar.bar_date,
@@ -251,6 +278,8 @@ def build_chart_data(
                 low=bar.low,
                 close=bar.close,
                 volume=bar.volume,
+                bar_timestamp=bar.bar_timestamp,
+                is_complete=bar.is_complete,
             )
             for bar in window
         ],

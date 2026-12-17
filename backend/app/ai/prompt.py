@@ -62,16 +62,7 @@ def build_prompt_payload(snapshot: TechnicalAnalysisSnapshot) -> dict[str, Any]:
         if snapshot.as_of_bar_date is not None
         else None,
         "last_close": snapshot.last_close,
-        "data_quality": {
-            "sufficiency": snapshot.data_sufficiency,
-            "bar_count": snapshot.bar_count,
-            "first_bar_date": snapshot.first_bar_date.isoformat()
-            if snapshot.first_bar_date is not None
-            else None,
-            "warnings": list(snapshot.warnings),
-            "source_provider": snapshot.source_provider,
-            "data_delay_note": snapshot.data_delay_note,
-        },
+        "data_quality": _data_quality_payload(snapshot),
         "indicators": {
             "sma_20": indicators.sma_20,
             "sma_50": indicators.sma_50,
@@ -127,6 +118,30 @@ def _zone_payload(zone: PriceLevelZoneSnapshot) -> dict[str, Any]:
         "strength": zone.strength,
         "last_touch_date": zone.last_touch_date.isoformat(),
     }
+
+
+def _data_quality_payload(snapshot: TechnicalAnalysisSnapshot) -> dict[str, Any]:
+    """Return the existing compact data-quality block.
+
+    M6's bar-scope metadata is only added to the prompt payload when an
+    incomplete last bar was actually excluded, keeping the payload (and reuse
+    hash) byte-identical for the normal all-complete daily case.
+    """
+    data_quality: dict[str, Any] = {
+        "sufficiency": snapshot.data_sufficiency,
+        "bar_count": snapshot.bar_count,
+        "first_bar_date": snapshot.first_bar_date.isoformat()
+        if snapshot.first_bar_date is not None
+        else None,
+        "warnings": list(snapshot.warnings),
+        "source_provider": snapshot.source_provider,
+        "data_delay_note": snapshot.data_delay_note,
+    }
+    if snapshot.excluded_incomplete_bars > 0 or snapshot.last_bar_complete is False:
+        data_quality["bar_scope"] = snapshot.bar_scope
+        data_quality["excluded_incomplete_bars"] = snapshot.excluded_incomplete_bars
+        data_quality["last_bar_complete"] = snapshot.last_bar_complete
+    return data_quality
 
 
 def canonical_payload_json(payload: dict[str, Any]) -> str:

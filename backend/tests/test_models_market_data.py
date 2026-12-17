@@ -40,6 +40,7 @@ def _bar(instrument: Instrument, **overrides: object) -> OHLCVBar:
         "instrument": instrument,
         "timeframe": "1d",
         "bar_date": date(2024, 1, 2),
+        "bar_timestamp": "2024-01-02",
         "open": 100.0,
         "high": 105.0,
         "low": 99.0,
@@ -110,7 +111,14 @@ def test_ohlcv_bar_roundtrip_and_composite_identity(session: Session) -> None:
     assert bar.adj_close == 104.0
     assert isinstance(bar.fetched_at, datetime)
 
-    session.add(_bar(instrument, timeframe="1wk", bar_date=date(2024, 1, 5)))
+    session.add(
+        _bar(
+            instrument,
+            timeframe="1wk",
+            bar_date=date(2024, 1, 5),
+            bar_timestamp="2024-01-05",
+        )
+    )
     session.commit()
 
     session.expunge(bar)
@@ -136,7 +144,7 @@ def test_ohlcv_bar_allows_null_adj_close(session: Session) -> None:
 @pytest.mark.parametrize(
     ("overrides", "constraint"),
     [
-        ({"timeframe": "1h"}, "ck_ohlcv_bars_timeframe"),
+        ({"timeframe": "4h"}, "ck_ohlcv_bars_timeframe"),
         (
             {"open": -5.0, "high": -1.0, "low": -10.0, "close": -2.0},
             "ck_ohlcv_bars_prices_positive",
@@ -192,6 +200,7 @@ def test_sync_state_defaults_and_constraints(session: Session) -> None:
     assert state.last_status == "pending"
     assert state.last_fetched_at is None
     assert state.last_bar_date is None
+    assert state.last_bar_timestamp is None
     assert state.last_error is None
 
     session.expunge(state)
@@ -211,7 +220,7 @@ def test_sync_state_defaults_and_constraints(session: Session) -> None:
     )
     session.commit()
 
-    session.add(SyncState(instrument=instrument, timeframe="1h"))
+    session.add(SyncState(instrument=instrument, timeframe="4h"))
     with pytest.raises(IntegrityError):
         session.commit()
     session.rollback()

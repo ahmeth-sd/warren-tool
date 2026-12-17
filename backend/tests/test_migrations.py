@@ -69,7 +69,7 @@ def test_full_schema_upgrade_and_downgrade(
             version = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert version == "0003_market_data_reports"
+        assert version == "0004_multi_timeframe_bars"
     finally:
         engine.dispose()
 
@@ -81,6 +81,104 @@ def test_full_schema_upgrade_and_downgrade(
         with engine.connect() as connection:
             versions = connection.execute(text("SELECT version_num FROM alembic_version")).all()
         assert versions == []
+    finally:
+        engine.dispose()
+
+
+def test_0004_migration_preserves_daily_weekly_and_supports_intraday_round_trip(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0003_market_data_reports")
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO instruments "
+                    "(id, symbol, exchange, currency, asset_type, name, timezone, is_active) "
+                    "VALUES (1, 'AAPL', 'NASDAQ', 'USD', 'equity', 'Apple Inc.', "
+                    "'America/New_York', 1)"
+                )
+            )
+            for timeframe, bar_date, close in (
+                ("1d", "2024-01-02", 100.0),
+                ("1wk", "2024-01-05", 101.0),
+            ):
+                connection.execute(
+                    text(
+                        "INSERT INTO ohlcv_bars "
+                        "(instrument_id, timeframe, bar_date, open, high, low, close, "
+                        "adj_close, volume, source_provider, fetched_at) VALUES "
+                        "(:instrument_id, :timeframe, :bar_date, :open, :high, :low, "
+                        ":close, :close, 1000000, 'yfinance', '2024-01-06 00:00:00')"
+                    ),
+                    {
+                        "instrument_id": 1,
+                        "timeframe": timeframe,
+                        "bar_date": bar_date,
+                        "open": close,
+                        "high": close + 1.0,
+                        "low": close - 1.0,
+                        "close": close,
+                    },
+                )
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "head")
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            rows = connection.execute(
+                text(
+                    "SELECT timeframe, bar_date, bar_timestamp, close FROM ohlcv_bars "
+                    "ORDER BY timeframe, bar_timestamp"
+                )
+            ).all()
+            assert rows == [
+                ("1d", "2024-01-02", "2024-01-02", 100.0),
+                ("1wk", "2024-01-05", "2024-01-05", 101.0),
+            ]
+            connection.execute(
+                text(
+                    "INSERT INTO ohlcv_bars "
+                    "(instrument_id, timeframe, bar_timestamp, bar_date, open, high, low, "
+                    "close, adj_close, volume, source_provider, fetched_at) VALUES "
+                    "(1, '1h', '2024-01-02T09:30:00-05:00', '2024-01-02', "
+                    "100, 101, 99, 100.5, 100.5, 1000, 'yfinance', '2024-01-02 15:00:00')"
+                )
+            )
+            count = connection.execute(text("SELECT COUNT(*) FROM ohlcv_bars")).scalar_one()
+            assert count == 3
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, "0003_market_data_reports")
+
+    engine = _create_engine(url)
+    try:
+        inspector = inspect(engine)
+        assert "bar_timestamp" not in {
+            column["name"] for column in inspector.get_columns("ohlcv_bars")
+        }
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text("SELECT timeframe, bar_date, close FROM ohlcv_bars ORDER BY timeframe")
+            ).all()
+        assert rows == [("1d", "2024-01-02", 100.0), ("1wk", "2024-01-05", 101.0)]
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "head")
+
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            count = connection.execute(text("SELECT COUNT(*) FROM ohlcv_bars")).scalar_one()
+        assert count == 2
     finally:
         engine.dispose()
 

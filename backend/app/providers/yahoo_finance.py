@@ -1,7 +1,7 @@
 """yfinance-backed market data provider."""
 
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pandas as pd
@@ -14,16 +14,20 @@ from app.providers.base import (
     ProviderUnavailableError,
     SymbolMetadata,
     SymbolNotFoundError,
-    Timeframe,
 )
+from app.timeframes import Timeframe, bar_storage_key, get_timeframe_spec
 
 
 class YahooFinanceProvider:
-    """Fetch daily and weekly EOD data from Yahoo Finance."""
+    """Fetch provider-native OHLCV bars from Yahoo Finance.
+
+    Each supported MarketScope timeframe maps to exactly one Yahoo interval;
+    bars are never resampled or aggregated.  The legacy weekly retiming to the
+    last actual trading day of the ISO week is preserved from M1.
+    """
 
     name = "yfinance"
 
-    _DEFAULT_PERIODS = {"1d": "5y", "1wk": "10y"}
     _REQUIRED_COLUMNS = ("Open", "High", "Low", "Close", "Volume")
 
     def fetch_bars(
@@ -32,17 +36,17 @@ class YahooFinanceProvider:
         timeframe: Timeframe,
         start: date | None = None,
     ) -> list[ProviderBar]:
-        """Return bars with raw OHLC and a separate adjusted close."""
-        if timeframe == "1wk":
+        """Return provider-native bars with raw OHLC and a separate adjusted close."""
+        spec = get_timeframe_spec(timeframe)
+        if spec.code == "1wk":
             return self._fetch_weekly_bars(provider_symbol, start)
-        return self._fetch_daily_bars(provider_symbol, start)
-
-    def _fetch_daily_bars(
-        self,
-        provider_symbol: str,
-        start: date | None,
-    ) -> list[ProviderBar]:
-        return self._download(provider_symbol, "1d", start, self._DEFAULT_PERIODS["1d"])
+        return self._download(
+            provider_symbol,
+            spec.provider_interval,
+            start,
+            spec.default_period,
+            is_intraday=spec.is_intraday,
+        )
 
     def _fetch_weekly_bars(
         self,
@@ -58,17 +62,20 @@ class YahooFinanceProvider:
         without assuming Friday and avoids weekend/timezone date drift.
         """
         effective_start = _week_start(start) if start is not None else None
+        spec = get_timeframe_spec("1wk")
         weekly = self._download(
             provider_symbol,
-            "1wk",
+            spec.provider_interval,
             effective_start,
-            self._DEFAULT_PERIODS["1wk"],
+            spec.default_period,
+            is_intraday=False,
         )
         daily = self._download(
             provider_symbol,
             "1d",
             effective_start,
-            self._DEFAULT_PERIODS["1wk"],
+            spec.default_period,
+            is_intraday=False,
         )
         return _retime_weekly_bars(weekly, daily)
 
@@ -78,6 +85,8 @@ class YahooFinanceProvider:
         interval: str,
         start: date | None,
         period: str,
+        *,
+        is_intraday: bool,
     ) -> list[ProviderBar]:
         """Fetch one Yahoo interval and convert the frame to provider bars."""
         ticker = yf.Ticker(provider_symbol)
@@ -98,6 +107,24 @@ class YahooFinanceProvider:
                 f"yfinance request failed for {provider_symbol!r}: {exc}"
             ) from exc
 
+        # An incremental start can be older than the provider's native
+        # intraday history limit (for example after a long cache gap).  Fall
+        # back to the provider's own period-based limit instead of failing or
+        # inventing a fixed history window.
+        if (frame is None or frame.empty) and start is not None:
+            fallback_request: dict[str, Any] = {
+                "interval": interval,
+                "auto_adjust": False,
+                "actions": False,
+                "period": period,
+            }
+            try:
+                frame = ticker.history(**fallback_request)
+            except Exception as exc:
+                raise ProviderUnavailableError(
+                    f"yfinance request failed for {provider_symbol!r}: {exc}"
+                ) from exc
+
         if frame is None or frame.empty:
             raise EmptyProviderDataError(
                 f"yfinance returned no {interval} data for {provider_symbol!r}"
@@ -111,24 +138,35 @@ class YahooFinanceProvider:
             )
 
         has_adj_close = "Adj Close" in frame.columns
-        by_date: dict[date, ProviderBar] = {}
+        # Key by storage identity: date for calendar bars, full timezone-aware
+        # timestamp for intraday bars so same-day bars never overwrite each other.
+        by_key: dict[str, tuple[float | int, ProviderBar]] = {}
         for timestamp, row in frame.iterrows():
             if pd.isna(timestamp):
                 raise InvalidProviderDataError(
                     f"yfinance returned an invalid bar date for {provider_symbol!r}"
                 )
-            bar_date = timestamp.date()
+            timestamp_value = (
+                timestamp if isinstance(timestamp, pd.Timestamp) else pd.Timestamp(timestamp)
+            )
+            if pd.isna(timestamp_value):
+                raise InvalidProviderDataError(
+                    f"yfinance returned an invalid bar date for {provider_symbol!r}"
+                )
+            dt = timestamp_value.to_pydatetime()
+            bar_date = dt.date()
+            bar_timestamp: datetime | None = dt if is_intraday else None
+            label = _bar_label(bar_date, bar_timestamp)
             values = {column: row[column] for column in self._REQUIRED_COLUMNS}
             if any(pd.isna(value) for value in values.values()):
                 raise InvalidProviderDataError(
-                    f"yfinance returned missing OHLCV values for {provider_symbol!r} "
-                    f"on {bar_date.isoformat()}"
+                    f"yfinance returned missing OHLCV values for {provider_symbol!r} on {label}"
                 )
             try:
                 adj_close: float | None = None
                 if has_adj_close and not pd.isna(row["Adj Close"]):
                     adj_close = float(row["Adj Close"])
-                by_date[bar_date] = ProviderBar(
+                bar = ProviderBar(
                     bar_date=bar_date,
                     open=float(values["Open"]),
                     high=float(values["High"]),
@@ -136,14 +174,16 @@ class YahooFinanceProvider:
                     close=float(values["Close"]),
                     adj_close=adj_close,
                     volume=int(values["Volume"]),
+                    bar_timestamp=bar_timestamp,
                 )
             except (TypeError, ValueError) as exc:
                 raise InvalidProviderDataError(
-                    f"yfinance returned non-numeric OHLCV values for {provider_symbol!r} "
-                    f"on {bar_date.isoformat()}"
+                    f"yfinance returned non-numeric OHLCV values for {provider_symbol!r} on {label}"
                 ) from exc
+            key = bar_storage_key(bar_date, bar_timestamp)
+            by_key[key] = (_sort_key(bar), bar)
 
-        return [by_date[bar_date] for bar_date in sorted(by_date)]
+        return [by_key[key][1] for key in sorted(by_key, key=lambda item: by_key[item][0])]
 
     def fetch_metadata(self, provider_symbol: str) -> SymbolMetadata:
         """Return currency, exchange, timezone and name reported by Yahoo."""
@@ -187,6 +227,21 @@ def _week_start(day: date) -> date:
     return day - timedelta(days=day.weekday())
 
 
+def _bar_label(bar_date: date, bar_timestamp: datetime | None) -> str:
+    if bar_timestamp is not None:
+        return bar_timestamp.isoformat()
+    return bar_date.isoformat()
+
+
+def _sort_key(bar: ProviderBar) -> float | int:
+    if bar.bar_timestamp is not None:
+        timestamp = bar.bar_timestamp
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=UTC)
+        return timestamp.astimezone(UTC).timestamp()
+    return bar.bar_date.toordinal()
+
+
 def _retime_weekly_bars(
     weekly_bars: list[ProviderBar],
     daily_bars: list[ProviderBar],
@@ -207,7 +262,7 @@ def _retime_weekly_bars(
             raise InvalidProviderDataError(
                 f"yfinance daily data does not cover weekly bar on {bar.bar_date.isoformat()}"
             )
-        retimed.append(replace(bar, bar_date=last_daily))
+        retimed.append(replace(bar, bar_date=last_daily, bar_timestamp=None))
 
     return sorted(retimed, key=lambda item: item.bar_date)
 

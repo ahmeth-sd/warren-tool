@@ -148,6 +148,10 @@ class TechnicalAnalysisSnapshot(BaseModel):
     first_bar_date: date | None
     data_sufficiency: DataSufficiency
     warnings: list[str] = Field(default_factory=list)
+    # Additive M6 metadata: which stored bars entered the calculations.
+    bar_scope: Literal["complete_bars_only"] = "complete_bars_only"
+    excluded_incomplete_bars: int = 0
+    last_bar_complete: bool | None = None
     indicators: IndicatorsSnapshot
     support_resistance: SupportResistanceSnapshot
     methods: MethodsSnapshot
@@ -200,6 +204,9 @@ def build_snapshot(
     generated_at: datetime,
     detector: SupportResistanceDetector | None = None,
     support_resistance_config: SupportResistanceConfig | None = None,
+    bar_scope: Literal["complete_bars_only"] = "complete_bars_only",
+    excluded_incomplete_bars: int = 0,
+    last_bar_complete: bool | None = None,
 ) -> TechnicalAnalysisSnapshot:
     """Build a snapshot from bars sorted ascending by ``bar_date``.
 
@@ -290,6 +297,8 @@ def build_snapshot(
         resistances_snapshot = []
     if bar_count > 0 and not supports_snapshot and not resistances_snapshot:
         warnings.append("no_support_resistance_levels")
+    if excluded_incomplete_bars > 0:
+        warnings.append("incomplete_last_bar_excluded")
 
     return TechnicalAnalysisSnapshot(
         instrument_id=identity.instrument_id,
@@ -304,6 +313,9 @@ def build_snapshot(
         first_bar_date=ordered[0].bar_date if ordered else None,
         data_sufficiency=sufficiency,
         warnings=warnings,
+        bar_scope=bar_scope,
+        excluded_incomplete_bars=excluded_incomplete_bars,
+        last_bar_complete=last_bar_complete,
         indicators=IndicatorsSnapshot(
             sma_20=_round6(latest["sma_20"]),
             sma_50=_round6(latest["sma_50"]),

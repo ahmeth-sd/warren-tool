@@ -61,6 +61,7 @@ def insert_bars(
                     instrument_id=instrument_id,
                     timeframe=timeframe,
                     bar_date=START + timedelta(days=i),
+                    bar_timestamp=(START + timedelta(days=i)).isoformat(),
                     open=close,
                     high=close + 1.0,
                     low=close - 1.0,

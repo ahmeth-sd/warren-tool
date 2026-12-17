@@ -13,6 +13,7 @@ from app.providers.base import (
 )
 from app.providers.yahoo_finance import YahooFinanceProvider
 from app.services.normalization import normalize_bars
+from app.timeframes import SUPPORTED_TIMEFRAMES, TIMEFRAME_SPECS
 
 
 class StubTicker:
@@ -340,3 +341,87 @@ def test_unknown_symbol_with_broken_metadata_raises_symbol_not_found(
 
     with pytest.raises(SymbolNotFoundError):
         YahooFinanceProvider().fetch_metadata("NOPE")
+
+
+@pytest.mark.parametrize("timeframe", SUPPORTED_TIMEFRAMES)
+def test_supported_timeframes_request_the_same_provider_interval_without_resampling(
+    monkeypatch: pytest.MonkeyPatch,
+    timeframe: str,
+) -> None:
+    frame = _frame(["2024-01-02"])
+    stub = StubTicker(frame, frames_by_interval={timeframe: frame, "1d": frame, "1wk": frame})
+    _patch_ticker(monkeypatch, stub)
+
+    YahooFinanceProvider().fetch_bars("AAPL", timeframe)  # type: ignore[arg-type]
+
+    requested_intervals = [request["interval"] for request in stub.history_requests]
+    if timeframe == "1wk":
+        assert requested_intervals == ["1wk", "1d"]
+    else:
+        assert requested_intervals == [timeframe]
+    spec = next(item for item in TIMEFRAME_SPECS if item.code == timeframe)
+    assert all(request["period"] == spec.default_period for request in stub.history_requests)
+    assert all("start" not in request for request in stub.history_requests)
+
+
+def test_unsupported_4h_timeframe_is_rejected_before_calling_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub = StubTicker(_frame(["2024-01-02"]))
+    _patch_ticker(monkeypatch, stub)
+
+    with pytest.raises(ValueError, match="Unsupported timeframe"):
+        YahooFinanceProvider().fetch_bars("AAPL", "4h")  # type: ignore[arg-type]
+
+    assert stub.history_requests == []
+
+
+def test_intraday_fetch_preserves_provider_local_timestamps_and_same_day_bars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frame = _frame(["2024-01-02 09:30", "2024-01-02 10:30", "2024-01-02 10:30"])
+    frame.index = frame.index.tz_localize("America/New_York")
+    frame.loc[pd.Timestamp("2024-01-02 10:30", tz="America/New_York"), "Close"] = 106.0
+    stub = StubTicker(frame, frames_by_interval={"1h": frame})
+    _patch_ticker(monkeypatch, stub)
+
+    bars = YahooFinanceProvider().fetch_bars("AAPL", "1h")
+
+    # Duplicate provider timestamp keeps the last row, and both same-day bars
+    # remain distinct (no aggregation into a daily bar).
+    assert len(bars) == 2
+    assert bars[0].bar_date == date(2024, 1, 2)
+    assert bars[1].bar_date == date(2024, 1, 2)
+    assert bars[0].bar_timestamp is not None
+    assert bars[0].bar_timestamp.isoformat() == "2024-01-02T09:30:00-05:00"
+    assert bars[1].bar_timestamp is not None
+    assert bars[1].bar_timestamp.isoformat() == "2024-01-02T10:30:00-05:00"
+    assert bars[1].close == 106.0
+    request = stub.history_requests[0]
+    assert request["interval"] == "1h"
+    assert request["period"] == "max"
+
+
+def test_empty_incremental_intraday_start_falls_back_to_provider_period(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frame = _frame(["2024-01-02 09:30"])
+    frame.index = frame.index.tz_localize("America/New_York")
+
+    class FallbackTicker(StubTicker):
+        def history(self, **kwargs: object) -> pd.DataFrame:
+            self.history_requests.append(kwargs)
+            if "start" in kwargs:
+                return pd.DataFrame()
+            return frame
+
+    stub = FallbackTicker(frame)
+    _patch_ticker(monkeypatch, stub)
+
+    bars = YahooFinanceProvider().fetch_bars("AAPL", "1h", start=date(2024, 1, 1))
+
+    assert len(bars) == 1
+    assert [request.get("interval") for request in stub.history_requests] == ["1h", "1h"]
+    assert stub.history_requests[0]["start"] == "2024-01-01"
+    assert "start" not in stub.history_requests[1]
+    assert stub.history_requests[1]["period"] == "max"

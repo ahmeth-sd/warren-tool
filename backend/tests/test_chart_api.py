@@ -62,6 +62,7 @@ def insert_wave_bars(
                     instrument_id=instrument_id,
                     timeframe=timeframe,
                     bar_date=START + timedelta(days=i * step_days),
+                    bar_timestamp=(START + timedelta(days=i * step_days)).isoformat(),
                     open=close,
                     high=close + 1.0,
                     low=close - 1.0,
@@ -233,7 +234,7 @@ def test_partial_history_reports_warmup_warnings(
         "limit=0",
         "limit=5001",
         "limit=abc",
-        "timeframe=1h",
+        "timeframe=4h",
     ],
 )
 def test_invalid_parameters_return_422(

@@ -10,14 +10,21 @@ from app.api.deps import get_db
 from app.api.schemas.instruments import (
     BarsResponse,
     InstrumentRead,
+    InstrumentTimeframeRead,
     MappingVerificationRead,
     OHLCVBarRead,
     ProviderMappingRead,
     SyncResultRead,
     SyncStateRead,
 )
+from app.core.time import utc_now_naive
 from app.db.models import Instrument, InstrumentProviderMapping, OHLCVBar, SyncState
 from app.providers.base import Timeframe
+from app.services.analysis import (
+    AnalysisInstrumentNotFoundError,
+    AnalysisValidationError,
+    TechnicalAnalysisService,
+)
 from app.services.instruments import MappingNotFoundError, verify_mapping
 from app.services.sync import (
     SyncError,
@@ -28,6 +35,7 @@ from app.services.sync import (
     SyncProviderError,
     SyncValidationError,
 )
+from app.timeframes import bar_is_complete
 
 router = APIRouter(prefix="/instruments", tags=["instruments"])
 
@@ -58,7 +66,7 @@ def get_bars(
             OHLCVBar.instrument_id == instrument_id,
             OHLCVBar.timeframe == timeframe,
         )
-        .order_by(OHLCVBar.bar_date.desc())
+        .order_by(OHLCVBar.bar_timestamp.desc())
         .limit(limit)
     ).all()
     bars = [OHLCVBarRead.model_validate(row) for row in reversed(rows)]
@@ -99,6 +107,8 @@ def sync_instrument(
         inserted=result.inserted,
         updated=result.updated,
         last_bar_date=result.last_bar_date,
+        last_bar_timestamp=result.last_bar_timestamp,
+        last_bar_complete=result.last_bar_complete,
         fetched_at=result.fetched_at,
         data_delay_note=result.data_delay_note,
     )
@@ -112,18 +122,67 @@ def get_sync_state(
     timeframe: Timeframe = "1d",
 ) -> SyncStateRead:
     """Return the latest sync outcome and cache validity for an instrument."""
-    _require_instrument(db, instrument_id)
+    instrument = _require_instrument(db, instrument_id)
     state = db.get(SyncState, (instrument_id, timeframe))
+    last_bar_complete: bool | None = None
+    if state is not None and state.last_bar_date is not None:
+        last_bar_complete = bar_is_complete(
+            timeframe,
+            state.last_bar_date,
+            state.last_bar_timestamp,
+            timezone_name=instrument.timezone,
+            now=utc_now_naive(),
+        )
     return SyncStateRead(
         instrument_id=instrument_id,
         timeframe=timeframe,
         last_status=state.last_status if state else None,
         last_fetched_at=state.last_fetched_at if state else None,
         last_bar_date=state.last_bar_date if state else None,
+        last_bar_timestamp=state.last_bar_timestamp if state else None,
+        last_bar_complete=last_bar_complete,
         last_error=state.last_error if state else None,
         data_delay_note=state.data_delay_note if state else None,
         cache_valid=request.app.state.sync_service.cache_valid(db, instrument_id, timeframe),
     )
+
+
+@router.get("/{instrument_id}/timeframes", response_model=list[InstrumentTimeframeRead])
+def list_instrument_timeframes(
+    instrument_id: int,
+    db: Annotated[Session, Depends(get_db)],
+) -> list[InstrumentTimeframeRead]:
+    """Return metadata for the timeframes that have stored bars."""
+    service = TechnicalAnalysisService()
+    try:
+        available = service.available_timeframes_for_instrument(db, instrument_id)
+    except AnalysisInstrumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except AnalysisValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        ) from exc
+    return [
+        InstrumentTimeframeRead(
+            timeframe=item.timeframe,
+            label=item.label,
+            is_intraday=item.is_intraday,
+            bar_count=item.bar_count,
+            first_bar_date=item.first_bar_date,
+            first_bar_timestamp=item.first_bar_timestamp,
+            as_of_bar_date=item.as_of_bar_date,
+            as_of_bar_timestamp=item.as_of_bar_timestamp,
+            last_bar_complete=item.last_bar_complete,
+            incomplete_bar_count=item.incomplete_bar_count,
+            timezone=item.timezone,
+            data_delay_note=item.data_delay_note,
+        )
+        for item in available
+    ]
 
 
 @router.get(

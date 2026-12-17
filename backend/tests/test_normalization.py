@@ -1,6 +1,6 @@
 """Tests for OHLCV normalization and validation."""
 
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -40,3 +40,53 @@ def test_normalize_rejects_empty_input() -> None:
 def test_normalize_rejects_invalid_bars(bar: object) -> None:
     with pytest.raises(BarNormalizationError):
         normalize_bars([bar])  # type: ignore[list-item]
+
+
+def test_normalize_orders_and_deduplicates_intraday_bars_by_provider_timestamp() -> None:
+    new_york = timezone(timedelta(hours=-5))
+    later = make_bar(
+        date(2024, 1, 2),
+        close=101.0,
+        bar_timestamp=datetime(2024, 1, 2, 10, 30, tzinfo=new_york),
+    )
+    earlier = make_bar(
+        date(2024, 1, 2),
+        close=100.0,
+        bar_timestamp=datetime(2024, 1, 2, 9, 30, tzinfo=new_york),
+    )
+    duplicate_later = make_bar(
+        date(2024, 1, 2),
+        close=105.0,
+        high=106.0,
+        bar_timestamp=datetime(2024, 1, 2, 10, 30, tzinfo=new_york),
+    )
+
+    bars = normalize_bars([later, earlier, duplicate_later])
+
+    assert len(bars) == 2
+    assert [bar.bar_timestamp for bar in bars] == [
+        earlier.bar_timestamp,
+        later.bar_timestamp,
+    ]
+    assert bars[1].close == 105.0
+
+
+def test_normalize_rejects_naive_intraday_timestamp() -> None:
+    naive = make_bar(
+        date(2024, 1, 2),
+        bar_timestamp=datetime(2024, 1, 2, 9, 30),
+    )
+
+    with pytest.raises(BarNormalizationError, match="timezone-aware"):
+        normalize_bars([naive])
+
+
+def test_normalize_rejects_intraday_timestamp_whose_date_does_not_match_bar_date() -> None:
+    new_york = timezone(timedelta(hours=-5))
+    bad = make_bar(
+        date(2024, 1, 3),
+        bar_timestamp=datetime(2024, 1, 2, 23, 30, tzinfo=new_york),
+    )
+
+    with pytest.raises(BarNormalizationError, match="date must match"):
+        normalize_bars([bad])
