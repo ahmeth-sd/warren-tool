@@ -1,8 +1,15 @@
-"""AI report orchestration: snapshot -> prompt -> LLM -> validate -> persist.
+"""AI report orchestration: snapshots -> prompt -> LLM -> validate -> persist.
 
 The service is the only writer of ``ai_reports``.  It never calls the market
 data provider or the sync service, and it commits only after the model output
 has passed schema and semantic validation.
+
+M4.1 reports are daily-anchored (``timeframe='1d'``) but always evaluate both
+the complete-bar daily (``1d``, short-term) and weekly (``1wk``, medium/long
+term) snapshots separately.  When no complete weekly bars exist the weekly
+snapshot is ``None`` and the long-term section must explicitly state that
+insufficient historical data exists; weekly values are never estimated from
+daily bars.
 """
 
 from __future__ import annotations
@@ -16,13 +23,18 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.ai.context import (
+    ReportInputContext,
+    build_report_context,
+    enrich_report_content,
+)
 from app.ai.errors import LLMConfigurationError, LLMInvalidOutputError
 from app.ai.markdown import render_report_markdown
 from app.ai.prompt import (
     INPUT_PACK_VERSION,
     PROMPT_VERSION,
     SYSTEM_INSTRUCTION,
-    build_prompt_payload,
+    USER_INSTRUCTION,
     compute_payload_hash,
 )
 from app.ai.providers.base import LLMProvider, LLMRequest
@@ -34,11 +46,6 @@ from app.services.analysis import (
     AnalysisInstrumentNotFoundError,
     AnalysisValidationError,
     TechnicalAnalysisService,
-)
-
-USER_INSTRUCTION = (
-    "Aşağıdaki doğrulanmış teknik analiz JSON verisini sistem talimatındaki kurallara "
-    "göre yorumla ve şemaya uygun Türkçe raporu üret."
 )
 
 
@@ -59,7 +66,7 @@ class AIReportInsufficientDataError(AIReportServiceError):
 
 
 class AIReportUnsupportedTimeframeError(AIReportServiceError):
-    """Raised for timeframes not supported by the v1 report pipeline."""
+    """Raised for report requests that are not daily-anchored (``1d``)."""
 
 
 class AIReportInProgressError(AIReportServiceError):
@@ -100,13 +107,23 @@ class AIReportService:
         """Return ``(report, reused)``; store a new report only after validation."""
         if timeframe != "1d":
             raise AIReportUnsupportedTimeframeError(
-                "Şu anda yalnızca günlük (1d) AI raporu destekleniyor."
+                "AI raporları günlük (1d) çapasında günlük ve haftalık verilerle üretilir; "
+                "rapor isteği için timeframe '1d' olmalıdır."
             )
         if self._provider is None:
             raise LLMConfigurationError("AI sağlayıcısı yapılandırılmamış.")
 
-        snapshot = self._load_snapshot(session, instrument_id)
-        payload = build_prompt_payload(snapshot)
+        daily_snapshot, weekly_snapshot = self._load_snapshots(session, instrument_id)
+        context = build_report_context(
+            daily_snapshot,
+            weekly_snapshot,
+            model_name=self._provider.model_name,
+            provider_name=self._provider.name,
+            prompt_version=self._prompt_version,
+            report_schema_version=self._report_schema_version,
+            input_pack_version=INPUT_PACK_VERSION,
+        )
+        payload = context.payload
         snapshot_hash = compute_payload_hash(payload)
 
         if not force:
@@ -114,7 +131,7 @@ class AIReportService:
                 session,
                 instrument_id=instrument_id,
                 timeframe=timeframe,
-                as_of_bar_date=snapshot.as_of_bar_date,
+                as_of_bar_date=daily_snapshot.as_of_bar_date,
                 snapshot_hash=snapshot_hash,
                 model_name=self._provider.model_name,
                 provider_name=self._provider.name,
@@ -137,10 +154,10 @@ class AIReportService:
                     response_schema=AIReportDraft,
                 )
             )
-            content = self._validate_output(result.content, snapshot)
+            content = self._validate_output(result.content, context)
             markdown = render_report_markdown(
                 content,
-                snapshot,
+                daily_snapshot,
                 model_name=self._provider.model_name,
                 provider_name=self._provider.name,
                 prompt_version=self._prompt_version,
@@ -148,16 +165,25 @@ class AIReportService:
             report = AIReport(
                 instrument_id=instrument_id,
                 timeframe=timeframe,
-                as_of_bar_date=snapshot.as_of_bar_date,
-                currency=snapshot.currency,
-                data_source=snapshot.source_provider or "unknown",
-                data_delay_note=snapshot.data_delay_note,
+                as_of_bar_date=daily_snapshot.as_of_bar_date,
+                currency=daily_snapshot.currency,
+                data_source=context.data_quality.data_source or "unknown",
+                data_delay_note=daily_snapshot.data_delay_note,
                 provider_name=self._provider.name,
                 model_name=self._provider.model_name,
                 prompt_version=self._prompt_version,
                 input_snapshot_json={
-                    "snapshot": snapshot.model_dump(mode="json"),
+                    "snapshot": daily_snapshot.model_dump(mode="json"),
+                    "weekly_snapshot": (
+                        weekly_snapshot.model_dump(mode="json")
+                        if weekly_snapshot is not None
+                        else None
+                    ),
+                    "data_quality": content.data_quality.model_dump(mode="json"),
                     "pack_version": INPUT_PACK_VERSION,
+                    "prompt_version": self._prompt_version,
+                    "report_schema_version": self._report_schema_version,
+                    "generation_config": context.generation_config,
                     "snapshot_hash": snapshot_hash,
                     "token_usage": {
                         "input_tokens": result.input_tokens,
@@ -207,40 +233,47 @@ class AIReportService:
         """Return one archived report by id."""
         return session.get(AIReport, report_id)
 
-    def _load_snapshot(
+    def _load_snapshots(
         self,
         session: Session,
         instrument_id: int,
-    ) -> TechnicalAnalysisSnapshot:
+    ) -> tuple[TechnicalAnalysisSnapshot, TechnicalAnalysisSnapshot | None]:
         try:
-            snapshot = self._analysis.snapshot_for_instrument(session, instrument_id)
+            daily = self._analysis.snapshot_for_instrument(session, instrument_id, timeframe="1d")
         except AnalysisInstrumentNotFoundError as exc:
             raise AIReportInstrumentNotFoundError(f"Instrument {instrument_id} not found") from exc
         except AnalysisValidationError as exc:
             raise AIReportStoredDataError(str(exc)) from exc
 
         if (
-            snapshot.bar_count == 0
-            or snapshot.as_of_bar_date is None
-            or snapshot.data_sufficiency == "insufficient"
+            daily.bar_count == 0
+            or daily.as_of_bar_date is None
+            or daily.data_sufficiency == "insufficient"
         ):
             raise AIReportInsufficientDataError("Rapor üretmek için yeterli saklı günlük veri yok.")
-        return snapshot
+
+        try:
+            weekly = self._analysis.snapshot_for_instrument(session, instrument_id, timeframe="1wk")
+        except AnalysisValidationError as exc:
+            raise AIReportStoredDataError(str(exc)) from exc
+        if weekly.bar_count == 0 or weekly.as_of_bar_date is None:
+            weekly = None
+        return daily, weekly
 
     def _validate_output(
         self,
         raw: dict[str, Any],
-        snapshot: TechnicalAnalysisSnapshot,
+        context: ReportInputContext,
     ) -> AIReportContent:
         try:
             draft = AIReportDraft.model_validate(raw)
         except ValidationError as exc:
             raise LLMInvalidOutputError("AI yanıtı rapor şemasına uymuyor.") from exc
         try:
-            content = AIReportContent.model_validate(draft.model_dump())
+            content = enrich_report_content(draft, context)
         except ValidationError as exc:
             raise LLMInvalidOutputError("AI yanıtı alan sınırlarına uymuyor.") from exc
-        validate_report_content(content, snapshot)
+        validate_report_content(content, context.daily, context.weekly)
         return content
 
     def _find_reusable(

@@ -1,8 +1,10 @@
 """API tests for M4 AI report generation, reuse, archive, and errors."""
 
 import asyncio
+import json
 from collections.abc import Generator
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,6 +17,7 @@ from app.ai.errors import (
     LLMTimeoutError,
 )
 from app.ai.prompt import build_prompt_payload
+from app.ai.providers.base import LLMRequest, LLMResult
 from app.ai.providers.gemini import GeminiProvider
 from app.ai.providers.mock import MockLLMProvider, build_mock_report
 from app.core.config import Settings
@@ -22,6 +25,7 @@ from app.core.time import utc_now_naive
 from app.db.models import AIReport, Instrument, OHLCVBar
 from app.main import create_app
 from app.services.ai_reports import AIReportInProgressError, AIReportService
+from app.services.analysis import TechnicalAnalysisService
 from app.services.instruments import seed_initial_instruments
 from tests.support import FakeProvider
 
@@ -88,12 +92,46 @@ def insert_bars(
         session.commit()
 
 
+def insert_weekly_bars(
+    factory: sessionmaker[Session],
+    instrument_id: int,
+    count: int = 260,
+    *,
+    close: float = 100.0,
+) -> None:
+    first_monday = date(2018, 1, 1)
+    with factory() as session:
+        for index in range(count):
+            bar_date = first_monday + timedelta(weeks=index)
+            session.add(
+                OHLCVBar(
+                    instrument_id=instrument_id,
+                    timeframe="1wk",
+                    bar_date=bar_date,
+                    bar_timestamp=bar_date.isoformat(),
+                    open=close,
+                    high=close + 1.0,
+                    low=close - 1.0,
+                    close=close,
+                    adj_close=close,
+                    volume=5_000_000,
+                    source_provider="yfinance",
+                    fetched_at=utc_now_naive(),
+                )
+            )
+        session.commit()
+
+
 def context_with_bars(
     api_context: tuple[TestClient, MockLLMProvider, sessionmaker[Session], dict[str, int]],
     count: int = 220,
+    *,
+    weekly: bool = False,
 ) -> tuple[TestClient, MockLLMProvider, sessionmaker[Session], int]:
     client, mock, factory, ids = api_context
     insert_bars(factory, ids["AAPL"], count)
+    if weekly:
+        insert_weekly_bars(factory, ids["AAPL"])
     return client, mock, factory, ids["AAPL"]
 
 
@@ -134,11 +172,18 @@ def test_create_report_returns_201_with_location_and_full_body(
     assert response.headers["location"] == f"/api/ai-reports/{body['report']['id']}"
     report = body["report"]
     assert report["headline"]
-    assert report["report_json"]["schema_version"] == "1.0.0"
+    assert report["report_json"]["schema_version"] == "2.0.0"
     assert report["report_json"]["language"] == "tr"
-    assert "Genel Değerlendirme" in report["report_markdown"]
+    assert report["report_json"]["data_quality"]["timeframes_used"] == ["1d"]
+    assert report["report_json"]["data_quality"]["stale"] is True
+    assert "Yönetici Özeti" in report["report_markdown"]
+    assert "Vade Bazlı Görünüm" in report["report_markdown"]
+    assert "Günlük veri gecikmiş" in report["report_markdown"]
     assert "Yatırım riski uyarısı" in report["report_markdown"]
     assert report["input_snapshot_json"]["snapshot_hash"]
+    assert report["input_snapshot_json"]["snapshot"]["timeframe"] == "1d"
+    assert report["input_snapshot_json"]["weekly_snapshot"] is None
+    assert report["input_snapshot_json"]["data_quality"]["stale"] is True
     assert report["input_snapshot_json"]["token_usage"]["input_tokens"] is not None
     assert report["input_snapshot_json"]["token_usage"]["output_tokens"] is not None
     assert report["as_of_bar_date"]
@@ -184,6 +229,66 @@ def test_force_true_regenerates_report(
     assert forced.json()["reused"] is False
     assert forced.json()["report"]["id"] != first.json()["report"]["id"]
     assert mock.calls == 2
+
+
+def test_daily_and_weekly_combined_report_uses_both_snapshots(
+    api_context: tuple[TestClient, MockLLMProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    _client, mock, factory, instrument_id = context_with_bars(api_context, weekly=True)
+    payloads: list[dict[str, Any]] = []
+
+    class CapturingMock(MockLLMProvider):
+        async def generate(self, request: LLMRequest) -> LLMResult:
+            payloads.append(request.payload)
+            return await super().generate(request)
+
+    capturing = CapturingMock()
+    client2, _factory, _ids = swap_provider(api_context, capturing)
+    with client2:
+        response = client2.post(
+            f"/api/instruments/{instrument_id}/ai-reports", json={"timeframe": "1d"}
+        )
+
+        assert response.status_code == 201, response.text
+        assert capturing.calls == 1
+        assert mock.calls == 0
+        report = response.json()["report"]
+        data_quality = report["report_json"]["data_quality"]
+        assert data_quality["timeframes_used"] == ["1d", "1wk"]
+        assert data_quality["stale"] is True
+        assert data_quality["weekly_bar_count"] == 260
+        assert report["input_snapshot_json"]["snapshot"]["timeframe"] == "1d"
+        assert report["input_snapshot_json"]["weekly_snapshot"]["timeframe"] == "1wk"
+        payload = payloads[0]
+        assert payload["weekly_analysis"]["timeframe"] == "1wk"
+        assert payload["analysis_context"]["horizon_readiness"]["long_term"]["sufficient"] is True
+        assert "Orta Vade (1wk)" in report["report_markdown"]
+        assert "Uzun Vade (1wk)" in report["report_markdown"]
+
+        # A changed weekly snapshot must produce a different hash and a new report.
+        with factory() as session:
+            weekly_row = session.scalars(
+                select(OHLCVBar)
+                .where(
+                    OHLCVBar.instrument_id == instrument_id,
+                    OHLCVBar.timeframe == "1wk",
+                )
+                .order_by(OHLCVBar.bar_date.desc())
+            ).first()
+            assert weekly_row is not None
+            weekly_row.close = 101.0
+            session.commit()
+
+        second = client2.post(
+            f"/api/instruments/{instrument_id}/ai-reports", json={"timeframe": "1d"}
+        )
+        assert second.status_code == 201
+        assert capturing.calls == 2
+        assert second.json()["report"]["id"] != report["id"]
+        assert (
+            second.json()["report"]["input_snapshot_json"]["snapshot_hash"]
+            != report["input_snapshot_json"]["snapshot_hash"]
+        )
 
 
 def test_new_bar_invalidates_reuse(
@@ -277,6 +382,99 @@ def test_list_and_detail_endpoints(
     assert detail.json()["report_markdown"]
 
 
+def test_archived_v1_report_remains_readable_after_v2_upgrade(
+    api_context: tuple[TestClient, MockLLMProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    from app.ai.schema import LegacyAIReportContent
+
+    client, _mock, factory, instrument_id = context_with_bars(api_context)
+    legacy = LegacyAIReportContent.model_validate(
+        {
+            "schema_version": "1.0.0",
+            "language": "tr",
+            "as_of_bar_date": "2024-06-03",
+            "headline": "AAPL için eski sürüm teknik görünüm",
+            "overall_view": "Genel değerlendirme yalnızca doğrulanmış verilere dayanır.",
+            "trend": {
+                "direction": "sideways",
+                "summary": "Trend yatay seyrediyor ve yön teyidi henüz oluşmadı.",
+                "evidence": [
+                    {
+                        "title": "Ortalama yapısı",
+                        "detail": "Fiyat ortalamalar etrafında hareket ediyor.",
+                    }
+                ],
+            },
+            "momentum": {
+                "direction": "mixed",
+                "summary": "Momentum göstergeleri karışık sinyal veriyor.",
+                "evidence": [],
+            },
+            "volatility": {
+                "regime": "normal",
+                "summary": "Volatilite normal aralıkta seyrediyor.",
+                "evidence": [],
+            },
+            "support_resistance": {
+                "summary": "Destek ve direnç bölgeleri doğrulanmış verilerden seçildi.",
+                "key_supports": [{"level": 97.0, "kind": "support", "label": "Yakın destek"}],
+                "key_resistances": [],
+            },
+            "positive_signals": [],
+            "risks": [],
+            "conflicting_signals": [],
+            "scenarios": [
+                {
+                    "name": "Direnç üzerinde kalıcılık",
+                    "condition": "Fiyat direnç bölgesi üzerinde kapanırsa",
+                    "expected_behavior": "Yukarı eğilim güç kazanabilir.",
+                    "invalidation": None,
+                },
+                {
+                    "name": "Destek altına sarkma",
+                    "condition": "Fiyat destek bölgesi altında kapanırsa",
+                    "expected_behavior": "Aşağı yönlü baskı artabilir.",
+                    "invalidation": None,
+                },
+            ],
+            "conclusion": "Sonuç olarak görünüm veriyle sınırlı biçimde yataydır.",
+            "data_limitations": "Veriler gün sonu kapanışlarına dayanır.",
+        }
+    )
+    with factory() as session:
+        report = AIReport(
+            instrument_id=instrument_id,
+            timeframe="1d",
+            as_of_bar_date=date(2024, 6, 3),
+            currency="USD",
+            data_source="yfinance",
+            data_delay_note="Veriler gün sonu olabilir.",
+            provider_name="gemini",
+            model_name="legacy-model",
+            prompt_version="m4-report-v1",
+            input_snapshot_json={"pack_version": "1.0.0", "snapshot_hash": "legacy"},
+            report_json=legacy.model_dump(mode="json"),
+            report_markdown="# Eski rapor markdown",
+        )
+        session.add(report)
+        session.commit()
+        report_id = report.id
+
+    listing = client.get(f"/api/instruments/{instrument_id}/ai-reports")
+    assert listing.status_code == 200
+    item = listing.json()["items"][0]
+    assert item["schema_version"] == "1.0.0"
+    assert item["prompt_version"] == "m4-report-v1"
+
+    detail = client.get(f"/api/ai-reports/{report_id}")
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["report_json"]["schema_version"] == "1.0.0"
+    assert body["report_json"]["trend"]["direction"] == "sideways"
+    assert body["report_markdown"] == "# Eski rapor markdown"
+    assert body["input_snapshot_json"]["snapshot_hash"] == "legacy"
+
+
 def test_list_unknown_instrument_returns_404(
     api_context: tuple[TestClient, MockLLMProvider, sessionmaker[Session], dict[str, int]],
 ) -> None:
@@ -332,7 +530,7 @@ def test_semantically_invalid_output_returns_502_and_persists_nothing(
     insert_bars(factory, ids["AAPL"], 220)
     payload = build_prompt_payload(_snapshot_for(factory, ids["AAPL"]))
     tampered = build_mock_report(payload)
-    tampered["overall_view"] = tampered["overall_view"] + " Fiyat 999,99 olabilir mi?"
+    tampered["executive_summary"] = tampered["executive_summary"] + " Fiyat 999,99 olabilir mi?"
     bad = MockLLMProvider(content_override=tampered)
     client, _f, _i = swap_provider(api_context, bad)
 
@@ -435,8 +633,10 @@ def test_partial_data_report_includes_limitations(
     response = client.post(f"/api/instruments/{ids['AAPL']}/ai-reports", json={"timeframe": "1d"})
 
     assert response.status_code == 201
-    assert response.json()["report"]["report_json"]["data_limitations"]
-    assert "Veri Sınırlamaları" in response.json()["report"]["report_markdown"]
+    report_json = response.json()["report"]["report_json"]
+    assert report_json["limitations"]
+    assert "Veri Kalitesi ve Sınırlamalar" in response.json()["report"]["report_markdown"]
+    assert "Veri sınırlamaları" in response.json()["report"]["report_markdown"]
 
 
 # --- service-level concurrency -------------------------------------------
@@ -499,3 +699,92 @@ def test_service_rejects_weekly_timeframe(
     service = AIReportService(MockLLMProvider())
     with factory() as session, pytest.raises(AIReportUnsupportedTimeframeError):
         asyncio.run(service.generate(session, instrument_id, timeframe="1wk"))
+
+
+class _CapturingMockProvider(MockLLMProvider):
+    """Mock provider that captures the exact prompt payload sent to the LLM."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: list[dict[str, Any]] = []
+
+    async def generate(self, request: LLMRequest) -> LLMResult:
+        self.payloads.append(request.payload)
+        return await super().generate(request)
+
+
+def test_gemini_payload_excludes_incomplete_daily_bar(
+    migrated_database: tuple[sessionmaker[Session], str],
+) -> None:
+    factory, _url = migrated_database
+    with factory() as session:
+        seed_initial_instruments(session)
+        instrument = session.scalar(select(Instrument).where(Instrument.symbol == "AAPL"))
+        assert instrument is not None
+        instrument_id = instrument.id
+
+    with factory() as session:
+        for i in range(216):
+            day = date(2023, 6, 1) + timedelta(days=i)
+            session.add(
+                OHLCVBar(
+                    instrument_id=instrument_id,
+                    timeframe="1d",
+                    bar_date=day,
+                    bar_timestamp=day.isoformat(),
+                    open=100.0,
+                    high=101.0,
+                    low=99.0,
+                    close=100.0,
+                    adj_close=100.0,
+                    volume=1_000_000,
+                    source_provider="yfinance",
+                    fetched_at=utc_now_naive(),
+                )
+            )
+        # In-progress trading day (2024-01-03 10:00 New York, before the
+        # 16:00 close + grace): its sentinel close must never reach the LLM.
+        session.add(
+            OHLCVBar(
+                instrument_id=instrument_id,
+                timeframe="1d",
+                bar_date=date(2024, 1, 3),
+                bar_timestamp="2024-01-03",
+                open=999.0,
+                high=1000.0,
+                low=998.0,
+                close=999.0,
+                adj_close=999.0,
+                volume=1_000_000,
+                source_provider="yfinance",
+                fetched_at=utc_now_naive(),
+            )
+        )
+        session.commit()
+
+    provider = _CapturingMockProvider()
+    analysis = TechnicalAnalysisService(now=lambda: datetime(2024, 1, 3, 15, 0))
+    service = AIReportService(provider, analysis_service=analysis)
+
+    with factory() as session:
+        report, reused = asyncio.run(service.generate(session, instrument_id, timeframe="1d"))
+
+    assert reused is False
+    assert report.as_of_bar_date == date(2024, 1, 2)
+    assert len(provider.payloads) == 1
+    payload = provider.payloads[0]
+    assert payload["as_of_bar_date"] == "2024-01-02"
+    daily_payload = payload["daily_analysis"]
+    assert daily_payload["last_close"] == 100.0
+    assert daily_payload["bar_scope"] == "complete_bars_only"
+    assert daily_payload["excluded_incomplete_bars"] == 1
+    assert daily_payload["last_bar_complete"] is False
+    assert daily_payload["bar_count"] == 216
+    assert payload["weekly_analysis"] is None
+    freshness = payload["data_freshness"]
+    assert freshness["excluded_daily_incomplete_bars"] == 1
+    assert freshness["incomplete_bars_excluded"] == 1
+    assert "999.0" not in json.dumps(payload)
+    stored = report.input_snapshot_json["snapshot"]
+    assert stored["excluded_incomplete_bars"] == 1
+    assert stored["last_close"] == 100.0

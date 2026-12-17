@@ -140,12 +140,46 @@ Onaylanmış kararlar burada kayıtlıdır. Gerçek bir teknik çelişki veya ye
 ---
 
 ## D-016: Bar Tamamlanma Kurallarının Seans Kapanışına Göre İnceltilmesi
-- **Durum:** Onaylandı (M6 final denetimi sonrası, 2026-12-17; D-015 takvim kuralını inceltir).
+- **Durum:** Onaylandı (M6 final denetimi sonrası, 2026-12-17; D-018 ile seans takvimi/grace period ve tatil kuralları yönünde inceltildi).
 - **Karar:**
   - Bilinen exchange timezone'ları için düzenli seans kapanışına göre tamamlama: `America/New_York` 16:00, `Europe/London` 16:30, `Europe/Berlin` 17:30 (`app/timeframes.py` `_MARKET_CLOSE_BY_ZONE`). Bilinmeyen zone'larda D-015'teki muhafazakâr takvim rollover kuralı korunur.
   - `1d`: bugünün barı seans kapanışında tamamlanmış sayılır (ertesi güne beklemez). `1wk`: ISO haftanın Cuma günü kapanışında (veya hafta sonunda) tamamlanır. `1mo`/`3mo`: dönemin son takvim gününün kapanışında tamamlanır. `5d` mevcut kuralıyla kalır (Yahoo 5d gruplama semantiği ayrıca doğrulanmadı).
   - Intraday: bar süresi hesabı seans kapanışıyla sınırlanır; örn. Yahoo'nun 15:30 etiketli son `1h` barı (15:30-16:00'ı kapsar) 16:00 kapanışında tamamlanır, bir saat sonraya sarkmaz. Erken kapanış günleri (örn. 13:00) için varsayım düzenli kapanıştır; sapma ≤30 dk muhafazakâr yönde kalır.
   - `bar_is_complete` sözleşmesi: naive `now` UTC sayılır (üretim saati `utc_now_naive`); normalization artık naive intraday `bar_timestamp`'i reddeder (tz-aware zorunlu).
+
+---
+
+## D-017: M6.1 Avrupa ETF Yahoo Mapping Doğrulaması ve İlk Senkronizasyon
+- **Durum:** Onaylandı (2026-12-17; kullanıcı onayıyla M6.1 kapsamı).
+- **Karar:**
+  - Kanonik enstrüman sembolleri değişmez (`VWRA`, `VUAA`, `CSPX`, `VWCE`); Yahoo eşlemeleri sağlayıcı mapping'inde ayrı tutulur: `VWRA.L`, `VUAA.L`, `CSPX.L`, `VWCE.DE`. Seed tanımları explicit `provider_symbol` taşır; idempotent seed doğrulanmış mapping'in sembolünü ezmez, yalnız doğrulanmamış eski adayı düzeltir.
+  - `verify_mapping` metadata'yı isim, exchange, currency ve timezone ile kontrol eder; isimde beklenen ürün/share-class token'larının tamamı aranır (`Acc` ↔ `Accumulation`; çelişen share class reddedilir). Metadata eksik/uyumsuzsa veya tarihsel OHLCV örneği boş/geçersizse mapping doğrulanmış sayılmaz; doğrulanmamış mapping sync'e açılmaz.
+  - Gerçek Yahoo kanıtı (2026-12-17): `VWRA.L` USD/LSE/Europe/London, 1d 1261/1h 4532/1wk 387 provider barı; `VUAA.L` USD/LSE, 1d 1261/1h 4532/1wk 397; `CSPX.L` USD/LSE, 1d 1260/1h 4532/1wk 522; `VWCE.DE` EUR/XETRA/Europe/Berlin, 1d 1273/1h 4544/1wk 386. İsim/exchange/currency/timezone eşleşmeleri metadata ile doğrulandı.
+  - **ISIN sınırı:** Yahoo metadata'sında ISIN alanı yoktur; bu nedenle ISIN seviyesinde doğrulama iddia edilmez. Doğrulama isim + borsa + para birimi + timezone + tarihsel OHLCV kanıtına dayanır.
+  - İlk senkronizasyon yalnız doğrulanmış dört ETF için `1h`, `1d`, `1wk` timeframe'lerinde yapıldı; incremental sync davranışı korunur. Provider'ın tekil hatalı OHLCV satırları (D-018 veri kalitesi politikası) raporlanarak atlandı.
+  - Başarısız doğrulama mapping'i `is_verified=false` bırakır ve senkronizasyon engellenir; kullanıcı DB'si değiştirilmeden önce `app.db.backup` ile yedek alınır ve `integrity_check` doğrulanır.
+
+---
+
+## D-018: Seans Takvimi Tabanlı Günlük Tamamlanma, Grace Period ve Veri Kalitesi
+- **Durum:** Onaylandı (2026-12-17; D-016'nın timezone-only kapanış yaklaşımını değiştirir).
+- **Karar:**
+  - Günlük bar tamamlanması exchange'e göre `ExchangeSession` kaydına dayanır (timezone'dan kapanış tahmini yapılmaz): ABD (NASDAQ/NYSE/NYSE Arca vb.) `America/New_York` 16:00, LSE `Europe/London` 16:30, XETRA `Europe/Berlin` 17:30. Seans kapanışına `DAILY_CLOSE_GRACE = 30 dakika` eklenir; günlük bar ancak kapanış + grace sonrasında tamamlanmış olur. Erken kapanış/özel tatiller bu statik takvimde kapsanmaz; muhafazakâr yönde sapma kabul edilir.
+  - Hafta sonu ve resmî tatillerde önceki işlem gününün barı tamamlanmış kalır; tatil günleri için yeni bar beklenmez. Tatil kuralları sabit listelerle (ABD federal/Good Friday/Juneteenth ≥2022; İngiltere bank holidays; Almanya Jan 1, Good Friday, Easter Monday, May 1, Dec 24/25/26/31) ele alınır. 2022 İngiltere Jubilee/funeral ve 2023 coronation gibi tek seferlik kapanışlar ile yarım günler kapsanmaz.
+  - Bilinmeyen/eksik exchange için güvenli muhafazakâr fallback: exchange-local takvim gününe geçilmeden günlük bar tamamlanmış sayılmaz; timezone-only seans kapanışı kullanılmaz. Intraday barlarda bilinen seans için yalnız son seans barının süresi seans kapanışında kesilir; grace uygulanmaz. `1wk` Cuma/seans sonu, `1mo`/`3mo` dönem sonu davranışı korunur.
+  - Frontend ve API aynı backend `bar_is_complete` sonucunu taşır: grafik tüm saklı barları gösterir, tamamlanmamış bar uyarısı ve analiz/AI'nın yalnız tamamlanmış barları kullandığı bilgisi korunur.
+  - **Sağlayıcı veri kalitesi:** `normalize_bars` varsayılan olarak tek bir hatalı barı bile reddeder (mapping doğrulaması ve doğrulama testleri dahil). Sync, sağlayıcının tekil geçmiş hatalarını (Yahoo'da görülen `High < Open/Close` veya `Low > Open/Close` satırları) sessizce kabul etmez: en fazla 25 malformed barı kimliğiyle loglayarak atlar, `SyncState.data_delay_note` alanına atlanan bar sayısını yazar ve hiç geçerli bar kalmazsa veya sınır aşılırsa sync'i hata olarak kaydeder. Doğrulanan gerçek Yahoo sync'lerinde VWRA 1d/1wk (4/6), VUAA 1d/1wk (3/10), CSPX 1d/1wk (2/2) satır atlandı; VWCE ve tüm 1h serileri temizdi.
+
+---
+
+## D-019: M4.1 Çok Vadeli, Yatırımcı Odaklı AI Rapor Mimarisi
+- **Durum:** Onaylandı (M4.1; M4/M5 mimari sınırları ve eski rapor okunabilirliği korunur).
+- **Karar:**
+  - **Kapsam ve vadeler:** Rapor yalnızca teknik analiz yorumudur; temel analiz, değerleme, ETF bileşenleri, makro ve haber kapsam dışıdır. Kısa vade günlük `1d`, orta ve uzun vade ise yeterli geçmişi olan haftalık `1wk` snapshot'ından değerlendirilir. İki timeframe ayrı analiz edilir, göstergeler birbirine karıştırılmaz; `4h` veya yeni bir resampling/aggregation yoktur. Haftalık veri yoksa/yetersizse günlükten haftalık değer türetilmez, ilgili vade `insufficient_data` olur ve uzun vadede "yeterli tarihsel veri bulunmuyor" ifadesi doğrulanır. API isteğindeki `timeframe` alanı `"1d"` kalır; `1wk` isteği 422 döner.
+  - **Girdi payload'ı:** `daily_analysis`, `weekly_analysis` (varsa), `instrument_metadata`, `data_freshness`, `analysis_context` alanları eklenir; `generated_at` yerine yalnızca rapor tarihi (gün) payload'a girer. Backend deterministik olarak son tamamlanmış kapanış/tarih, veri yaşı, timeframe yeterlilik durumları, destek/direnç `distance_pct`, fiyatın SMA20/50/200 ve EMA12/26/50'ye yüzde uzaklığı, MACD histogram yönü/değişimi, RSI bölgesi, trend sınıflandırma boolean girdileri, veri boşluğu/stale/eksik bar uyarılarını hesaplar. Tamamlanmamış barlar M6 kurallarına göre dışlanır.
+  - **Rapor şeması (`2.0.0`) ve doğrulama:** Gemini yapılandırılmış çıktısı `executive_summary`, `overall_technical_outlook`, `time_horizon_analysis` (`short_term`, `medium_term`, `long_term`; her biri outlook/ne görüyoruz/yatırımcı anlamı/neyi değiştirir), `indicator_interpretation`, `support_resistance_analysis`, `scenarios` (`bullish`/`base`/`bearish`), `watchlist` (en fazla 5) ve `data_quality`/`limitations` alanlarından oluşur. Outlook değerleri `positive|neutral|negative|insufficient_data`'dır. Orta vadede kısa vadeli zayıflığın normal düzeltme mi trend bozulması mı olduğu açıkça değerlendirilir; base senaryosu veriyle tutarlı olmalıdır ve varsayılan nötr seçilemez. Backend Pydantic şeması + anlamsal doğrulama fiyat/tarih/yüzde/gösterge/S-R/seviye tutarlılığını, vade yeterliliği ifadelerini, senaryo seviye uyumunu ve tavsiye/garanti/olasılık/hacim teyidi gibi yasaklı ifadeleri denetler; Gemini Markdown üretmez, Markdown backend'de deterministik render edilir.
+  - **Sürümleme, cache ve eski raporlar:** `REPORT_SCHEMA_VERSION=2.0.0`, `INPUT_PACK_VERSION=2.0.0`, `PROMPT_VERSION="m4.1-report-v4"` tanımlıdır; hash günlük snapshot, haftalık snapshot, prompt/şema/pack sürümü, provider/model ve ilgili analiz yapılandırması değişince değişir, aynı girdide reuse korunur. Eski v1 (`1.0.0`) raporlar `LegacyAIReport*` şemaları, legacy Markdown renderer'ı ve frontend'deki "Eski rapor biçimi (v1.0.0)" yoluyla okunabilir kalır; hiçbir eski rapor silinmez.
+  - **Frontend:** Yeni yapı için yönetici özeti önce görünen, kısa/orta/uzun vade kartları görsel olarak ayrılmış, senaryoların farklı kartlarda gösterildiği, destek/direnç seviyeleri ve işaretli yüzde uzaklıkların, veri tarihi/rapor üretim tarihi ve stale/eksik veri uyarılarının görünür olduğu, göstergelerin katlanabilir listelendiği v2 panel uygulanır; mevcut tasarım sistemi dışında yeni UI kütüphanesi eklenmez.
 
 ---
 

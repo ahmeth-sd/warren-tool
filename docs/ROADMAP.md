@@ -99,3 +99,26 @@ Her milestone kendi içinde test edilebilir ve bağımsızdır. Kullanıcı onay
   - Yedeklenen SQLite dosyası `PRAGMA integrity_check` = `ok` verir.
   - Uygulama tek kullanıcı yerel ortamda sıfırdan dokümandaki adımlarla ayağa kalkar.
 - **Test Gereksinimleri:** Tam regresyon paketi, yedekleme/geri yükleme doğrulama testi, API key maskeleme testi.
+
+---
+
+## M6 – Çoklu Enstrüman, Provider-Native Timeframes ve Avrupa ETF Eşlemeleri ✅ Tamamlandı (M6.1/M6.2 dahil)
+- **Amaç:** Çoklu enstrüman/timeframe desteği, provider-native barlar, doğrulanmış Avrupa ETF Yahoo eşlemeleri ve seans takvimine dayalı bar tamamlanması.
+- **Kapsam ve Görevler:**
+  - M6: 12 provider-native timeframe, `bar_timestamp` PK'sı, timeframe başına sync state, grafik/snapshot ayrımı — [D-015](DECISIONS.md#d-015-m6-çoklu-enstrüman-ve-provider-native-timeframe-desteği).
+  - M6.1: `VWRA.L/VUAA.L/CSPX.L/VWCE.DE` metadata doğrulaması, explicit provider mapping seed'i, doğrulanmış mapping koruması, yalnız doğrulanmış ETF'ler için `1h/1d/1wk` ilk sync — [D-017](DECISIONS.md#d-017-m61-avrupa-etf-yahoo-mapping-doğrulaması-ve-ilk-senkronizasyon).
+  - M6.2: Exchange seans takvimi, tatil/hafta sonu/DST kuralları, 30 dk grace period, bilinmeyen exchange fallback'i ve sınırlı malformed OHLCV atlama politikası — [D-018](DECISIONS.md#d-018-seans-takvimi-tabanlı-günlük-tamamlanma-grace-period-ve-veri-kalitesi).
+- **Kabul Kriterleri:** Doğrulanmamış mapping sync'e açılmaz; günlük bar kapanış + grace sonrası tamamlanır; grafik/analiz/AI tamamlanmamış bar davranışı backend ile tutarlıdır; test/lint/build temizdir.
+- **Test Gereksinimleri:** Mapping/seed/sync, seans/tatil/DST/grace, `1h`/`90m` son bar, bilinmeyen exchange fallback, snapshot/Gemini tamamlanmış bar kapsamı ve korunan `1wk/1mo/3mo` davranışı.
+
+---
+
+## M4.1 – Çok Vadeli, Yatırımcı Odaklı AI Teknik Raporlar ✅ Tamamlandı
+- **Amaç:** M4 raporlarını yalnızca gösterge listeleyen v1 yapısından, günlük (`1d`) ve haftalık (`1wk`) doğrulanmış snapshot'ları ayrı ayrı kullanan, karar destekleyici Türkçe teknik analiz raporuna dönüştürmek; eski raporları ve reuse/arşiv davranışını korumak.
+- **Kapsam ve Görevler:**
+  - Günlük + haftalık çift snapshot'lı `2.0.0` girdi payload'ı (`daily_analysis`, `weekly_analysis`, `instrument_metadata`, `data_freshness`, `analysis_context`), backend hesaplı destek/direnç uzaklıkları, SMA/EMA uzaklıkları, MACD histogram yönü, RSI bölgesi, trend sınıflandırma girdileri ve veri boşluğu/stale uyarıları — [D-019](DECISIONS.md#d-019-m41-çok-vadeli-yatırımcı-odaklı-ai-rapor-mimarisi).
+  - Yönetici özeti, kısa/orta/uzun vade görünümü, gösterge yorumları, destek/direnç, üç senaryo, izleme listesi (en fazla 5) ve veri kalitesi/sınırlamalar bölümlerinden oluşan yapılandırılmış şema ve anlamsal doğrulama.
+  - Prompt/şema/pack sürümleme, hash/reuse uyumu, eski `1.0.0` raporların okunabilirliği ve frontend v2 rapor paneli (vade/senaryo kartları, yüzde uzaklıklar, tarih ve veri kalitesi uyarıları, eski rapor görünümü).
+  - Gerçek AAPL kabul testi: günlük ve haftalık verinin birlikte kullanıldığı, kısa vadeli zayıflığın haftalık trendden ayrıldığı, senaryoların gerçek seviyelerle anlamlı farklılaştığı ve uydurma hacim/hedef içermediği doğrulanır.
+- **Kabul Kriterleri:** Backend unit/API testleri ve frontend testleri yeşil; eski v1 raporlar açılabilir; aynı girdide reuse, değişen snapshot/sürüm/modelde yeni hash; gerçek rapor çıktısı tüm doğrulamalardan geçer; lint/typecheck/build temiz.
+- **Test Gereksinimleri:** Günlük+haftalık birleşik payload/rapor, yetersiz haftalık veri, stale/eksik bar dışlama, destek/direnç ve SMA uzaklıkları, senaryo seviye tutarlılığı, uydurma değer reddi, şema doğrulaması, cache hash değişimi, eski rapor okunabilirliği ve reuse testleri (mock/fake provider ile).

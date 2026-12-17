@@ -59,18 +59,20 @@ warren-tool/
 3. **`watchlist_items`**
    - Takip listesi: `id`, `instrument_id` (FK, UNIQUE), `sort_order`, `created_at`.
 4. **`ohlcv_bars`**
-   - Normalize fiyat barları: `instrument_id` (FK), `timeframe` (`1d` | `1wk`), `bar_date` (`YYYY-MM-DD`), `bar_timestamp_utc`, `open`, `high`, `low`, `close`, `adj_close`, `volume`, `source_provider`, `fetched_at`.
-   - PK: `(instrument_id, timeframe, bar_date)`.
+   - Normalize fiyat barları: `instrument_id` (FK), `timeframe` (`1m..3mo`, provider-native), `bar_date` (`YYYY-MM-DD`), `bar_timestamp` (tarih veya provider-local tz-aware timestamp), `open`, `high`, `low`, `close`, `adj_close`, `volume`, `source_provider`, `fetched_at`.
+   - PK: `(instrument_id, timeframe, bar_timestamp)`.
    - *Not ([D-001](DECISIONS.md#d-001-fiyat-düzeltme-politikası-auto_adjustfalse)):* `open/high/low/close` teknik analiz için kullanılır; `adj_close` ayrı sütun olarak saklanır.
 5. **`sync_states`**
-   - Cache ve hata izleme: `instrument_id` (FK), `timeframe`, `last_fetched_at`, `last_bar_date`, `data_delay_note`, `last_status`, `last_error`.
+   - Cache ve hata izleme: `instrument_id` (FK), `timeframe`, `last_fetched_at`, `last_bar_date`, `last_bar_timestamp`, `data_delay_note`, `last_status`, `last_error`.
    - PK: `(instrument_id, timeframe)`.
 6. **`ai_reports`**
    - Rapor arşivi: `id`, `instrument_id` (FK), `timeframe`, `as_of_bar_date`, `currency`, `data_source`, `data_delay_note`, `provider_name`, `model_name`, `prompt_version`, `input_snapshot_json`, `report_json`, `report_markdown`, `created_at`.
 
 ## 5. Veri Akışı, Doğrulama ve Önbellekleme
 - **Sağlayıcı İzolasyonu:** `MarketDataProvider` arayüzü sayesinde MVP'deki `yfinance` adaptörü ileride Twelve Data veya Interactive Brokers ile değiştirilebilir.
-- **OHLCV Doğrulaması:** Kayıt öncesi `high >= max(open, close)`, `low <= min(open, close)`, `close > 0`, `volume >= 0` ve `NaN` kontrolü yapılır. Geçersiz barlar sessizce kabul edilmez.
+- **OHLCV Doğrulaması:** Kayıt öncesi `high >= max(open, close)`, `low <= min(open, close)`, `close > 0`, `volume >= 0`, `NaN` ve timezone kuralları kontrol edilir. Geçersiz barlar sessizce kabul edilmez; doğrulama ve mapping testleri tek hatalı barı reddeder. Sync, Yahoo'nun tekil geçmiş OHLCV hatalarını (en fazla 25 satır) kimliğiyle loglayıp `data_delay_note` alanında sayarak atlar; sınır aşılırsa veya geçerli bar kalmazsa hata verir ([D-018](DECISIONS.md#d-018-seans-takvimi-tabanlı-günlük-tamamlanma-grace-period-ve-veri-kalitesi)).
+- **Enstrüman Eşleme:** Kanonik `(symbol, exchange, currency)` kimliği korunur; sağlayıcı sembolü ayrı mapping'de tutulur. `verify_mapping` metadata (isim/exchange/currency/timezone) ve tarihsel OHLCV örneğiyle doğrulanmış mapping'ler sync'e açılır; doğrulanmamış mapping sync'e girmez. Yahoo metadata'sında ISIN yoktur; ISIN seviyesinde doğrulama yapılmaz ([D-017](DECISIONS.md#d-017-m61-avrupa-etf-yahoo-mapping-doğrulaması-ve-ilk-senkronizasyon)).
+- **Bar Tamamlanması:** Tamamlanmamış barlar tüm API yanıtlarında `is_complete`/`incomplete` metadata'sıyla işaretlenir; grafik tüm saklı barları gösterirken teknik analiz snapshot'ı ve Gemini girdisi yalnız tamamlanmış barları kullanır. Günlük tamamlanma exchange seans kapanışı + 30 dk grace period sonrasıdır; hafta sonu/tatil, farklı borsa seansları ve DST dikkate alınır, bilinmeyen exchange için exchange-local takvim gününe geçiş muhafazakâr fallback'tir. Intraday son seans barı seans kapanışında biter; `1wk`/`1mo`/`3mo` periyot sonu kuralları korunur ([D-018](DECISIONS.md#d-018-seans-takvimi-tabanlı-günlük-tamamlanma-grace-period-ve-veri-kalitesi)).
 - **Cache ([D-004](DECISIONS.md#d-004-piyasa-verisi-önbellek-cache-politikası)):** `1d`/`1wk` için varsayılan TTL 6 saattir. TTL süresi dolmamışsa SQLite'tan servis edilir; kullanıcı istediğinde manuel yenileme tetikleyebilir.
 - **Sağlayıcı Hata Toleransı:** `yfinance` rate-limit veya ağ hatası verdiğinde yerel DB'de mevcut veri varsa bayat/önbellek uyarısıyla sunulmaya devam edilir.
 
@@ -78,6 +80,7 @@ warren-tool/
 - **İndikatörler (`analysis/indicators.py`):** Yeterli bar yoksa hata vermek yerine ilgili seriyi `null` ve bilgi notuyla döner.
 - **Destek / Direnç (`analysis/support_resistance.py`):** Modüler `SupportResistanceDetector` arayüzü arkasında yerel pivot tespiti + ATR/yüzde bazlı kümeleme ile tek çizgi yerine fiyat bölgeleri (`zone_low`, `zone_high`, `touches`, `strength`) üretir *(varsayım — kesin parametreler M2'de `O-003` ile netleşecek)*.
 - **AI Snapshot & Doğrulama:** `LLMProvider` yalnızca kompakt analiz JSON'u alır. Gemini yanıtı Pydantic şeması ve kaynak-sayı tutarlılık kontrolünden geçtikten sonra `ai_reports` tablosuna yazılır.
+- **AI Rapor Mimarisi (M4.1 — [D-019](DECISIONS.md#d-019-m41-çok-vadeli-yatırımcı-odaklı-ai-rapor-mimarisi)):** Rapor, günlük `1d` (kısa vade) ve doğrulanmış `1wk` (orta/uzun vade) snapshot'ları ayrı ayrı değerlendirilerek üretilir; timeframe göstergeleri birbirine karıştırılmaz, haftalık veri yoksa/yetersizse günlükten türetilmez ve açıkça belirtilir. Gemini girdisi `daily_analysis`, `weekly_analysis`, `instrument_metadata`, `data_freshness` ve `analysis_context` alanlarını içerir; destek/direnç `distance_pct`, SMA/EMA uzaklıkları, RSI bölgesi, MACD histogram yönü/değişimi, trend sınıflandırma girdileri ve veri tazeliği/yeterliliği backend'de deterministik hesaplanır. Gemini yalnızca `AIReportDraft` yapılandırılmış JSON'unu üretir; backend Pydantic + anlamsal doğrulama (fiyat/tarih/yüzde/gösterge/seviye tutarlılığı, vade yeterliliği, yasaklı tavsiye/olasılık/hacim ifadeleri) ve `data_quality` zenginleştirmesini yapar, Markdown'u deterministik renderer ile üretir. Şema `2.0.0`, input pack `2.0.0` ve prompt sürümü (`m4.1-report-v4`) hash'e dahildir; eski `1.0.0` raporlar `LegacyAIReportContent` ve legacy renderer/UI yolu ile okunabilir kalır.
 
 ## 7. Güvenlik ve Bütünlük Kuralları
 - `.env` Git'e girmez; `.env.example` şablon olarak tutulur.

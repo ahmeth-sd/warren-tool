@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, apiGetRaw, apiPostRaw } from "./client";
 
-/** Structured report content exactly as stored in backend `report_json`. */
+// --- legacy v1 report content (archive compatibility only) ----------------
+
 export interface EvidenceItem {
   title: string;
   detail: string;
@@ -27,8 +28,8 @@ export interface Scenario {
   invalidation: string | null;
 }
 
-export interface AIReportContent {
-  schema_version: string;
+export interface LegacyAIReportContent {
+  schema_version: "1.0.0";
   language: string;
   as_of_bar_date: string;
   headline: string;
@@ -47,6 +48,128 @@ export interface AIReportContent {
   scenarios: Scenario[];
   conclusion: string;
   data_limitations: string | null;
+}
+
+// --- M4.1 multi-timeframe report content (schema 2.0.0) -------------------
+
+export type ReportOutlook = "positive" | "neutral" | "negative" | "insufficient_data";
+export type ReportTimeframe = "1d" | "1wk";
+export type ScenarioReliability = "low" | "medium" | "high";
+export type PriceReferenceKind = "support" | "resistance" | "last_close" | "indicator";
+
+export interface HorizonAssessment {
+  outlook: ReportOutlook;
+  what_we_see: string;
+  investor_meaning: string;
+  what_could_change: string;
+}
+
+export interface TimeHorizonAnalysis {
+  short_term: HorizonAssessment;
+  medium_term: HorizonAssessment;
+  long_term: HorizonAssessment;
+}
+
+export interface IndicatorInterpretation {
+  timeframe: ReportTimeframe;
+  indicator: string;
+  value: number;
+  state: string;
+  meaning: string;
+  consistency: string;
+}
+
+export interface PriceReferenceV2 {
+  level: number;
+  kind: PriceReferenceKind;
+  timeframe: ReportTimeframe;
+  label: string;
+}
+
+export interface SupportResistanceLevel {
+  timeframe: ReportTimeframe;
+  level: number;
+  kind: "support" | "resistance";
+  label: string;
+  significance: string;
+  breakout_implication: string;
+  distance_pct: number;
+}
+
+export interface SupportResistanceAnalysisV2 {
+  summary: string;
+  supports: SupportResistanceLevel[];
+  resistances: SupportResistanceLevel[];
+}
+
+export interface ScenarioV2 {
+  name: string;
+  trigger_condition: string;
+  key_level: PriceReferenceV2;
+  expected_technical_behavior: string;
+  supporting_factors: string[];
+  invalidation_condition: string;
+  reliability: ScenarioReliability;
+}
+
+export interface ScenariosV2 {
+  bullish: ScenarioV2;
+  base: ScenarioV2;
+  bearish: ScenarioV2;
+}
+
+export interface WatchlistItem {
+  title: string;
+  detail: string;
+  reference: PriceReferenceV2 | null;
+}
+
+export interface DataQualityReport {
+  last_completed_bar_date: string;
+  report_generated_date: string;
+  daily_last_bar_date: string | null;
+  weekly_last_bar_date: string | null;
+  timeframes_used: ReportTimeframe[];
+  data_source: string | null;
+  daily_data_age_days: number | null;
+  weekly_data_age_days: number | null;
+  daily_data_sufficiency: string | null;
+  weekly_data_sufficiency: string | null;
+  stale: boolean;
+  daily_stale: boolean;
+  weekly_stale: boolean;
+  incomplete_bars_excluded: number;
+  excluded_daily_incomplete_bars: number;
+  excluded_weekly_incomplete_bars: number;
+  weekly_history_sufficient_for_long_term: boolean;
+  weekly_bar_count: number | null;
+  daily_bar_count: number;
+  data_gap_note: string | null;
+  warnings: string[];
+  notes: string[];
+  model_note: string | null;
+}
+
+export interface AIReportContentV2 {
+  schema_version: "2.0.0";
+  language: string;
+  as_of_bar_date: string;
+  headline: string;
+  executive_summary: string;
+  overall_technical_outlook: ReportOutlook;
+  time_horizon_analysis: TimeHorizonAnalysis;
+  indicator_interpretation: IndicatorInterpretation[];
+  support_resistance_analysis: SupportResistanceAnalysisV2;
+  scenarios: ScenariosV2;
+  watchlist: WatchlistItem[];
+  data_quality: DataQualityReport;
+  limitations: string | null;
+}
+
+export type AIReportContent = LegacyAIReportContent | AIReportContentV2;
+
+export function isAIReportContentV2(content: AIReportContent): content is AIReportContentV2 {
+  return "time_horizon_analysis" in content && "data_quality" in content;
 }
 
 export interface AIReportSummary {

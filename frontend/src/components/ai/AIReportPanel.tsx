@@ -2,11 +2,21 @@ import { useState } from "react";
 import type { ChartTimeframe } from "../../api/chart";
 import {
   aiReportErrorMessage,
+  isAIReportContentV2,
   useAIReportDetail,
   useAIReportList,
   useCreateAIReport,
+  type AIReportContentV2,
   type AIReportDetail,
   type EvidenceItem,
+  type HorizonAssessment,
+  type LegacyAIReportContent,
+  type PriceReferenceV2,
+  type ReportOutlook,
+  type ReportTimeframe,
+  type ScenarioReliability,
+  type ScenarioV2,
+  type SupportResistanceLevel,
 } from "../../api/aiReports";
 import { ChartStatus } from "../chart/ChartStatus";
 
@@ -28,6 +38,74 @@ const TREND_LABELS: Record<string, string> = {
   normal: "Normal",
   elevated: "Yüksek",
 };
+
+const OUTLOOK_LABELS: Record<ReportOutlook, string> = {
+  positive: "Pozitif",
+  neutral: "Nötr",
+  negative: "Negatif",
+  insufficient_data: "Veri yetersiz",
+};
+
+const OUTLOOK_STYLES: Record<ReportOutlook, string> = {
+  positive: "border-emerald-200 bg-emerald-50 text-emerald-900",
+  neutral: "border-slate-200 bg-slate-100 text-slate-800",
+  negative: "border-rose-200 bg-rose-50 text-rose-900",
+  insufficient_data: "border-amber-300 bg-amber-50 text-amber-900",
+};
+
+const TIMEFRAME_LABELS: Record<ReportTimeframe, string> = {
+  "1d": "Günlük (1d)",
+  "1wk": "Haftalık (1wk)",
+};
+
+const RELIABILITY_LABELS: Record<ScenarioReliability, string> = {
+  low: "Düşük güvenilirlik",
+  medium: "Orta güvenilirlik",
+  high: "Yüksek güvenilirlik",
+};
+
+const INDICATOR_LABELS: Record<string, string> = {
+  sma_20: "SMA 20",
+  sma_50: "SMA 50",
+  sma_200: "SMA 200",
+  ema_12: "EMA 12",
+  ema_26: "EMA 26",
+  rsi_14: "RSI 14",
+  macd_line: "MACD çizgisi",
+  macd_signal: "MACD sinyal çizgisi",
+  macd_histogram: "MACD histogramı",
+  bollinger_basis: "Bollinger orta bandı",
+  bollinger_upper: "Bollinger üst bandı",
+  bollinger_lower: "Bollinger alt bandı",
+  atr_14: "ATR 14",
+};
+
+const KIND_LABELS: Record<string, string> = {
+  support: "Destek",
+  resistance: "Direnç",
+  last_close: "Son kapanış",
+  indicator: "Gösterge",
+};
+
+const WARNING_LABELS: Record<string, string> = {
+  stale_daily_data: "Günlük veri gecikmiş görünüyor.",
+  stale_weekly_data: "Haftalık veri gecikmiş görünüyor.",
+  incomplete_bars_excluded: "Tamamlanmamış barlar analizden dışlandı.",
+  weekly_data_unavailable: "Haftalık (1wk) veri mevcut değil.",
+  insufficient_weekly_history_for_long_term:
+    "Uzun vadeli değerlendirme için yeterli haftalık geçmiş bulunmuyor.",
+};
+
+function warningLabel(warning: string): string {
+  if (WARNING_LABELS[warning]) {
+    return WARNING_LABELS[warning];
+  }
+  const [prefix, code] = warning.split(":");
+  if (code && WARNING_LABELS[code]) {
+    return `${prefix}: ${WARNING_LABELS[code]}`;
+  }
+  return warning;
+}
 
 function formatIsoDate(iso: string | null | undefined): string {
   if (!iso) {
@@ -62,6 +140,26 @@ function formatLevel(value: number): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(value);
+}
+
+function formatSignedPct(value: number): string {
+  const formatted = new Intl.NumberFormat("tr-TR", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+  return `%${value > 0 ? "+" : ""}${formatted}`;
+}
+
+function sufficiencyLabel(value: string | null): string {
+  if (!value) {
+    return "—";
+  }
+  const labels: Record<string, string> = {
+    sufficient: "Yeterli",
+    partial: "Kısmi",
+    insufficient: "Yetersiz",
+  };
+  return labels[value] ?? value;
 }
 
 interface AIReportPanelProps {
@@ -109,8 +207,11 @@ export function AIReportPanel({ instrumentId, instrumentLabel, timeframe }: AIRe
       <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5" aria-label="AI analiz raporu">
         <h2 className="text-base font-semibold text-slate-900">AI Teknik Analiz Raporu</h2>
         <p className="mt-2 text-sm leading-relaxed text-slate-600">
-          AI raporları şu anda yalnızca <strong>günlük (1d)</strong> zaman diliminde destekleniyor.
-          {timeframe === "1wk" ? " Haftalık (1wk) raporlama desteklenmiyor;" : ` Seçili zaman dilimi (${timeframe}) için raporlama desteklenmiyor;`}{" "}
+          AI raporları <strong>günlük (1d)</strong> çapasında günlük ve haftalık veriler birlikte
+          değerlendirilerek üretilir.
+          {timeframe === "1wk"
+            ? " Haftalık (1wk) grafik görünümünde ayrı rapor üretilmez;"
+            : ` Seçili zaman dilimi (${timeframe}) için raporlama desteklenmiyor;`}{" "}
           günlük görünüme geçerek rapor üretebilirsiniz.
         </p>
       </section>
@@ -126,7 +227,7 @@ export function AIReportPanel({ instrumentId, instrumentLabel, timeframe }: AIRe
         <div>
           <h2 className="text-base font-semibold text-slate-900">AI Teknik Analiz Raporu</h2>
           <p className="mt-1 text-sm text-slate-600">
-            {instrumentLabel} · Günlük (1d) · Doğrulanmış verilerle manuel üretim
+            {instrumentLabel} · Günlük (1d) + Haftalık (1wk) · Doğrulanmış verilerle manuel üretim
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
@@ -156,7 +257,7 @@ export function AIReportPanel({ instrumentId, instrumentLabel, timeframe }: AIRe
           <ChartStatus
             variant="loading"
             title="AI raporu üretiliyor..."
-            message="Doğrulanmış snapshot yapay zekâ ile yorumlanıyor; bu işlem biraz zaman alabilir."
+            message="Doğrulanmış günlük ve haftalık snapshot'lar yapay zekâ ile yorumlanıyor; bu işlem biraz zaman alabilir."
           />
         </div>
       ) : null}
@@ -266,14 +367,523 @@ export function AIReportPanel({ instrumentId, instrumentLabel, timeframe }: AIRe
 
 function ReportBody({ report }: { report: AIReportDetail }) {
   const content = report.report_json;
+  if (isAIReportContentV2(content)) {
+    return <V2ReportBody report={report} content={content} />;
+  }
+  return <LegacyReportBody report={report} content={content} />;
+}
+
+// --- M4.1 multi-timeframe renderer ----------------------------------------
+
+function V2ReportBody({ report, content }: { report: AIReportDetail; content: AIReportContentV2 }) {
+  const dq = content.data_quality;
+  const timeframes = dq.timeframes_used.length > 0 ? dq.timeframes_used.join(", ") : "1d";
+  const hasWeeklyData = dq.timeframes_used.includes("1wk");
+
   return (
     <article className="mt-5 space-y-5">
       <header>
         <h3 className="text-lg font-semibold text-slate-900">{content.headline}</h3>
         <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-600">
           <span>
-            Veri tarihi: <strong>{formatIsoDate(report.as_of_bar_date)}</strong>
+            Son tamamlanmış veri tarihi: <strong>{formatIsoDate(content.as_of_bar_date)}</strong>
           </span>
+          <span>
+            Rapor üretim tarihi: <strong>{formatIsoDate(dq.report_generated_date)}</strong>
+          </span>
+          <span>Kullanılan zaman dilimleri: {timeframes}</span>
+          <span>Para birimi: {report.currency}</span>
+          <span>Veri kaynağı: {dq.data_source || report.data_source || "—"}</span>
+          <span>
+            Üretim: {formatDateTime(report.created_at)} · {report.provider_name} / {report.model_name}
+          </span>
+          {report.data_delay_note ? <span>Veri notu: {report.data_delay_note}</span> : null}
+        </dl>
+      </header>
+
+      <DataWarningBanners content={content} />
+
+      <section aria-label="Yönetici Özeti">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-sm font-semibold text-slate-900">Yönetici Özeti</h4>
+          <OutlookBadge outlook={content.overall_technical_outlook} />
+        </div>
+        <p className="mt-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-base leading-relaxed text-slate-800">
+          {content.executive_summary}
+        </p>
+      </section>
+
+      <section>
+        <h4 className="text-sm font-semibold text-slate-900">Vade Bazlı Görünüm</h4>
+        <div className="mt-2 grid gap-3 lg:grid-cols-3">
+          <HorizonCard
+            title="Kısa Vade"
+            timeframe="1d"
+            assessment={content.time_horizon_analysis.short_term}
+            tone="sky"
+          />
+          <HorizonCard
+            title="Orta Vade"
+            timeframe="1wk"
+            assessment={content.time_horizon_analysis.medium_term}
+            tone="indigo"
+          />
+          <HorizonCard
+            title="Uzun Vade"
+            timeframe="1wk"
+            assessment={content.time_horizon_analysis.long_term}
+            tone="violet"
+          />
+        </div>
+      </section>
+
+      <details className="rounded-lg border border-slate-200 bg-white p-3">
+        <summary className="cursor-pointer text-sm font-semibold text-slate-900">
+          Gösterge Yorumları ({content.indicator_interpretation.length})
+        </summary>
+        <div className="mt-3">
+          {content.indicator_interpretation.length === 0 ? (
+            <p className="text-sm text-slate-600">
+              Yeterli/geçerli gösterge değeri bulunmadığı için yorum eklenmedi.
+            </p>
+          ) : (
+            <ul className="space-y-3">
+              {content.indicator_interpretation.map((item, index) => (
+                <li
+                  key={`${item.timeframe}-${item.indicator}-${index}`}
+                  className="rounded-md border border-slate-200 p-2.5 text-sm text-slate-700"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-900">
+                      {TIMEFRAME_LABELS[item.timeframe]} ·{" "}
+                      {INDICATOR_LABELS[item.indicator] ?? item.indicator}
+                    </span>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-800">
+                      {formatLevel(item.value)}
+                    </span>
+                    <span className="rounded border border-slate-200 px-1.5 py-0.5 text-xs text-slate-700">
+                      {item.state}
+                    </span>
+                  </div>
+                  <p className="mt-1">{item.meaning}</p>
+                  <p className="mt-1 text-xs text-slate-600">
+                    <strong>Uyum/çelişki:</strong> {item.consistency}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </details>
+
+      <section>
+        <h4 className="text-sm font-semibold text-slate-900">Destek ve Direnç Analizi</h4>
+        <p className="mt-1 text-sm leading-relaxed text-slate-700">
+          {content.support_resistance_analysis.summary}
+        </p>
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <SupportResistanceColumn
+            title="Destek bölgeleri"
+            items={content.support_resistance_analysis.supports}
+            currency={report.currency}
+            tone="support"
+          />
+          <SupportResistanceColumn
+            title="Direnç bölgeleri"
+            items={content.support_resistance_analysis.resistances}
+            currency={report.currency}
+            tone="resistance"
+          />
+        </div>
+      </section>
+
+      <section>
+        <h4 className="text-sm font-semibold text-slate-900">Senaryolar</h4>
+        <div className="mt-2 grid gap-3 lg:grid-cols-3">
+          <ScenarioCard label="Olumlu Senaryo" scenario={content.scenarios.bullish} tone="bullish" currency={report.currency} />
+          <ScenarioCard label="Ana Senaryo" scenario={content.scenarios.base} tone="base" currency={report.currency} />
+          <ScenarioCard label="Olumsuz Senaryo" scenario={content.scenarios.bearish} tone="bearish" currency={report.currency} />
+        </div>
+      </section>
+
+      <section>
+        <h4 className="text-sm font-semibold text-slate-900">İzleme Listesi</h4>
+        <ul className="mt-1 list-disc space-y-1 pl-5 text-sm leading-relaxed text-slate-700">
+          {content.watchlist.map((item, index) => (
+            <li key={`${item.title}-${index}`}>
+              <strong>{item.title}:</strong> {item.detail}
+              {item.reference ? (
+                <span className="text-slate-600">
+                  {" "}
+                  Referans: {referenceLabel(item.reference)} ({formatLevel(item.reference.level)}{" "}
+                  {report.currency})
+                </span>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section>
+        <h4 className="text-sm font-semibold text-slate-900">Veri Kalitesi ve Sınırlamalar</h4>
+        <dl className="mt-2 grid gap-x-6 gap-y-2 text-sm text-slate-700 sm:grid-cols-2">
+          <DataQualityRow
+            label="Son tamamlanmış veri tarihi"
+            value={formatIsoDate(dq.last_completed_bar_date)}
+          />
+          <DataQualityRow label="Rapor üretim tarihi" value={formatIsoDate(dq.report_generated_date)} />
+          <DataQualityRow label="Kullanılan zaman dilimleri" value={timeframes} />
+          <DataQualityRow label="Veri kaynağı" value={dq.data_source || "—"} />
+          <DataQualityRow
+            label="Günlük (1d) son bar"
+            value={`${formatIsoDate(dq.daily_last_bar_date)} · yaş: ${dq.daily_data_age_days ?? "—"} gün · ${
+              sufficiencyLabel(dq.daily_data_sufficiency)
+            } · ${dq.daily_bar_count} bar`}
+          />
+          <DataQualityRow
+            label="Haftalık (1wk) son bar"
+            value={
+              hasWeeklyData && dq.weekly_last_bar_date
+                ? `${formatIsoDate(dq.weekly_last_bar_date)} · yaş: ${
+                    dq.weekly_data_age_days ?? "—"
+                  } gün · ${sufficiencyLabel(dq.weekly_data_sufficiency)} · ${
+                    dq.weekly_bar_count ?? "—"
+                  } bar`
+                : "Mevcut değil"
+            }
+          />
+          <DataQualityRow
+            label="Uzun vadeli haftalık geçmiş yeterli mi"
+            value={dq.weekly_history_sufficient_for_long_term ? "Evet" : "Hayır"}
+          />
+          <DataQualityRow
+            label="Tamamlanmamış bar dışlandı mı"
+            value={
+              dq.incomplete_bars_excluded > 0
+                ? `Evet — ${dq.incomplete_bars_excluded} (1d: ${dq.excluded_daily_incomplete_bars}, 1wk: ${dq.excluded_weekly_incomplete_bars})`
+                : "Hayır"
+            }
+          />
+          <DataQualityRow
+            label="Veri gecikmesi (stale)"
+            value={`${dq.stale ? "Evet" : "Hayır"} (1d: ${dq.daily_stale ? "Evet" : "Hayır"}, 1wk: ${
+              dq.weekly_stale ? "Evet" : "Hayır"
+            })`}
+          />
+        </dl>
+        {dq.data_gap_note ? (
+          <p className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+            <strong>Veri tarihi / rapor tarihi farkı:</strong> {dq.data_gap_note}
+          </p>
+        ) : null}
+        {dq.warnings.length > 0 ? (
+          <div className="mt-3">
+            <p className="text-sm font-medium text-slate-800">Veri uyarıları</p>
+            <ul className="mt-1 list-disc space-y-1 pl-5 text-sm text-slate-700">
+              {dq.warnings.map((warning) => (
+                <li key={warning}>{warningLabel(warning)}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        {dq.notes.length > 0 ? (
+          <div className="mt-3">
+            <p className="text-sm font-medium text-slate-800">Veri kalitesi notları</p>
+            <ul className="mt-1 list-disc space-y-1 pl-5 text-sm text-slate-700">
+              {dq.notes.map((note, index) => (
+                <li key={`${index}-${note}`}>{note}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        {dq.model_note ? (
+          <p className="mt-3 text-sm text-slate-700">
+            <strong>Değerlendirme notu:</strong> {dq.model_note}
+          </p>
+        ) : null}
+        {content.limitations ? (
+          <p className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-700">
+            <strong>Veri sınırlamaları:</strong> {content.limitations}
+          </p>
+        ) : null}
+      </section>
+    </article>
+  );
+}
+
+function DataWarningBanners({ content }: { content: AIReportContentV2 }) {
+  const dq = content.data_quality;
+  const warnings: React.ReactNode[] = [];
+  if (dq.stale) {
+    warnings.push(
+      <div
+        key="stale"
+        role="alert"
+        className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-sm text-rose-900"
+      >
+        <p className="font-semibold">
+          Veri güncel değil — son tamamlanmış veri{" "}
+          {formatIsoDate(dq.daily_last_bar_date ?? content.as_of_bar_date)} tarihine ait.
+        </p>
+        {dq.data_gap_note ? <p className="mt-1">{dq.data_gap_note}</p> : null}
+        {dq.warnings.includes("stale_daily_data") && dq.daily_data_age_days != null ? (
+          <p className="mt-1">Günlük veri yaşı: {dq.daily_data_age_days} gün.</p>
+        ) : null}
+        {dq.warnings.includes("stale_weekly_data") && dq.weekly_data_age_days != null ? (
+          <p className="mt-1">Haftalık veri yaşı: {dq.weekly_data_age_days} gün.</p>
+        ) : null}
+      </div>,
+    );
+  }
+  if (!dq.timeframes_used.includes("1wk")) {
+    warnings.push(
+      <div
+        key="weekly-missing"
+        role="status"
+        className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+      >
+        <p className="font-semibold">Haftalık (1wk) veri bulunmuyor.</p>
+        <p className="mt-1">
+          Orta ve uzun vadeli teknik görünüm değerlendirilemiyor; eksik veri günlük verilerden
+          türetilmez.
+        </p>
+      </div>,
+    );
+  } else if (!dq.weekly_history_sufficient_for_long_term) {
+    warnings.push(
+      <div
+        key="long-term-insufficient"
+        role="status"
+        className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+      >
+        <p className="font-semibold">
+          Uzun vadeli değerlendirme için yeterli haftalık geçmiş bulunmuyor.
+        </p>
+        <p className="mt-1">
+          Haftalık bar sayısı: {dq.weekly_bar_count ?? "—"}. Uzun vadeli görünüm veri yetersiz
+          olarak işaretlendi.
+        </p>
+      </div>,
+    );
+  }
+  if (dq.incomplete_bars_excluded > 0) {
+    warnings.push(
+      <div
+        key="incomplete"
+        role="status"
+        className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+      >
+        Analizden {dq.incomplete_bars_excluded} tamamlanmamış bar dışlandı (1d:{" "}
+        {dq.excluded_daily_incomplete_bars}, 1wk: {dq.excluded_weekly_incomplete_bars}).
+      </div>,
+    );
+  }
+  if (warnings.length === 0) {
+    return null;
+  }
+  return <div className="space-y-2">{warnings}</div>;
+}
+
+function OutlookBadge({ outlook }: { outlook: ReportOutlook }) {
+  return (
+    <span
+      className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${OUTLOOK_STYLES[outlook]}`}
+    >
+      {OUTLOOK_LABELS[outlook]}
+    </span>
+  );
+}
+
+const HORIZON_TONES = {
+  sky: "border-sky-200 bg-sky-50/70",
+  indigo: "border-indigo-200 bg-indigo-50/70",
+  violet: "border-violet-200 bg-violet-50/70",
+} as const;
+
+function HorizonCard({
+  title,
+  timeframe,
+  assessment,
+  tone,
+}: {
+  title: string;
+  timeframe: ReportTimeframe;
+  assessment: HorizonAssessment;
+  tone: keyof typeof HORIZON_TONES;
+}) {
+  return (
+    <section
+      aria-label={`${title} görünümü`}
+      className={`rounded-lg border p-3 text-sm text-slate-700 ${
+        assessment.outlook === "insufficient_data"
+          ? `border-dashed ${HORIZON_TONES[tone]}`
+          : HORIZON_TONES[tone]
+      }`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h5 className="font-semibold text-slate-900">
+          {title} <span className="text-xs font-normal text-slate-500">({timeframe})</span>
+        </h5>
+        <OutlookBadge outlook={assessment.outlook} />
+      </div>
+      <p className="mt-2">
+        <strong>Görünüm:</strong> {OUTLOOK_LABELS[assessment.outlook]}
+      </p>
+      <p className="mt-2">
+        <strong>Ne görüyoruz?</strong> {assessment.what_we_see}
+      </p>
+      <p className="mt-2">
+        <strong>Bunun yatırımcı açısından anlamı nedir?</strong> {assessment.investor_meaning}
+      </p>
+      <p className="mt-2">
+        <strong>Görünümü ne değiştirebilir?</strong> {assessment.what_could_change}
+      </p>
+    </section>
+  );
+}
+
+function SupportResistanceColumn({
+  title,
+  items,
+  currency,
+  tone,
+}: {
+  title: string;
+  items: SupportResistanceLevel[];
+  currency: string;
+  tone: "support" | "resistance";
+}) {
+  const border = tone === "support" ? "border-emerald-200 bg-emerald-50/50" : "border-rose-200 bg-rose-50/50";
+  return (
+    <div className="rounded-lg border border-slate-200 p-3">
+      <p className="font-medium text-slate-800">{title}</p>
+      {items.length === 0 ? (
+        <p className="mt-1 text-sm text-slate-600">Belirgin bir bölge belirtilmedi.</p>
+      ) : (
+        <ul className="mt-2 space-y-2">
+          {items.map((item, index) => (
+            <li
+              key={`${item.timeframe}-${item.level}-${index}`}
+              className={`rounded-md border p-2 text-sm text-slate-700 ${border}`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-slate-900">{item.label}</span>
+                <span className="rounded bg-white/70 px-1.5 py-0.5 text-xs text-slate-600">
+                  {TIMEFRAME_LABELS[item.timeframe]}
+                </span>
+              </div>
+              <p className="mt-1">
+                Seviye: <strong>{formatLevel(item.level)}</strong> {currency} · Son kapanışa uzaklık:{" "}
+                <strong>{formatSignedPct(item.distance_pct)}</strong>
+              </p>
+              <p className="mt-1">{item.significance}</p>
+              <p className="mt-1 text-xs text-slate-600">
+                <strong>Kırılım/tepki:</strong> {item.breakout_implication}
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+const SCENARIO_TONES = {
+  bullish: "border-emerald-300 bg-emerald-50/70",
+  base: "border-slate-300 bg-slate-50",
+  bearish: "border-rose-300 bg-rose-50/70",
+} as const;
+
+function ScenarioCard({
+  label,
+  scenario,
+  tone,
+  currency,
+}: {
+  label: string;
+  scenario: ScenarioV2;
+  tone: keyof typeof SCENARIO_TONES;
+  currency: string;
+}) {
+  return (
+    <section aria-label={`${label}: ${scenario.name}`} className={`rounded-lg border p-3 text-sm text-slate-700 ${SCENARIO_TONES[tone]}`}>
+      <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">{label}</p>
+      <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+        <h5 className="font-semibold text-slate-900">{scenario.name}</h5>
+        <span className="rounded-full border border-slate-200 bg-white/70 px-2 py-0.5 text-[11px] text-slate-600">
+          {RELIABILITY_LABELS[scenario.reliability]}
+        </span>
+      </div>
+      <dl className="mt-2 space-y-1.5">
+        <div>
+          <dt className="font-medium text-slate-800">Tetikleyici koşul</dt>
+          <dd>{scenario.trigger_condition}</dd>
+        </div>
+        <div>
+          <dt className="font-medium text-slate-800">İzlenecek seviye/bölge</dt>
+          <dd>
+            {referenceLabel(scenario.key_level)} ({formatLevel(scenario.key_level.level)} {currency})
+          </dd>
+        </div>
+        <div>
+          <dt className="font-medium text-slate-800">Beklenen teknik davranış</dt>
+          <dd>{scenario.expected_technical_behavior}</dd>
+        </div>
+        <div>
+          <dt className="font-medium text-slate-800">Destekleyen göstergeler</dt>
+          <dd>
+            <ul className="list-disc space-y-0.5 pl-5">
+              {scenario.supporting_factors.map((factor, index) => (
+                <li key={`${index}-${factor}`}>{factor}</li>
+              ))}
+            </ul>
+          </dd>
+        </div>
+        <div>
+          <dt className="font-medium text-slate-800">Geçersizlik koşulu</dt>
+          <dd>{scenario.invalidation_condition}</dd>
+        </div>
+      </dl>
+    </section>
+  );
+}
+
+function referenceLabel(reference: PriceReferenceV2): string {
+  return `${TIMEFRAME_LABELS[reference.timeframe]} · ${
+    KIND_LABELS[reference.kind] ?? reference.kind
+  } · ${reference.label}`;
+}
+
+function DataQualityRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div>
+      <dt className="text-xs text-slate-500">{label}</dt>
+      <dd className="font-medium text-slate-800">{value}</dd>
+    </div>
+  );
+}
+
+// --- legacy v1 renderer (archive compatibility) ----------------------------
+
+function LegacyReportBody({
+  report,
+  content,
+}: {
+  report: AIReportDetail;
+  content: LegacyAIReportContent;
+}) {
+  return (
+    <article className="mt-5 space-y-5">
+      <header>
+        <h3 className="text-lg font-semibold text-slate-900">{content.headline}</h3>
+        <p className="mt-1 text-xs font-medium uppercase tracking-wide text-slate-500">
+          Eski rapor biçimi (v{content.schema_version})
+        </p>
+        <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-600">
+          <span>
+            Veri tarihi: <strong>{formatIsoDate(content.as_of_bar_date)}</strong>
+          </span>
+          <span>Rapor üretim tarihi: {formatDateTime(report.created_at)}</span>
           <span>Zaman dilimi: {report.timeframe}</span>
           <span>Para birimi: {report.currency}</span>
           <span>Veri kaynağı: {report.data_source || "—"}</span>

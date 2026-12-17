@@ -1,17 +1,25 @@
-"""Semantic validation of the LLM report against the verified M2 snapshot.
+"""Semantic validation of the LLM report against verified snapshots.
 
 The model output is untrusted.  Besides the Pydantic schema, the backend
-enforces:
+enforces for M4.1 (v2):
 
-* instrument/date identity matches the snapshot,
-* every structured price reference maps to a real snapshot level,
-* free-text numbers are classified (price / percentage / period / count /
-  date) and prices or dates that cannot be traced back to the snapshot are
-  rejected,
-* no guaranteed-return or order-instruction phrasing is accepted,
-* partial data requires an explicit data-limitations section.
+* daily/weekly timeframe identity and report date match the daily snapshot,
+* every structured price reference maps to a real level/indicator of its own
+  timeframe, and support/resistance distances equal the backend calculation,
+* every interpreted indicator value equals the snapshot's own value,
+* free-text numbers are classified (price / derived percentage / period /
+  count / date); prices, dates, and percentages that cannot be traced back to
+  the verified snapshots/derived metrics are rejected,
+* horizon outlooks must be ``insufficient_data`` exactly when backend
+  readiness says the horizon lacks enough verified data,
+* required limitation statements exist whenever data is partial, stale,
+  incomplete-excluded, or lacks weekly history,
+* no guaranteed-return, order-instruction, target-price, probability, or
+  invented-volume-confirmation phrasing is accepted.
 
-Rejecting an unverifiable claim means the report is not persisted at all.
+Legacy v1 reports keep their original validation semantics so archived
+content remains consistent.  Rejecting an unverifiable claim means the report
+is not persisted at all.
 """
 
 from __future__ import annotations
@@ -21,13 +29,28 @@ import re
 from dataclasses import dataclass
 from datetime import date
 
-from app.ai.schema import AIReportContent, EvidenceItem, PriceReference
+from app.ai.context import (
+    ReportInputContext,
+    allowed_percentage_values,
+    build_report_context,
+    level_distance_pct,
+)
+from app.ai.schema import (
+    AIReportContent,
+    EvidenceItem,
+    LegacyAIReportContent,
+    PriceReference,
+    PriceReferenceV2,
+    StoredAIReportContent,
+)
 from app.analysis.snapshot import PriceLevelZoneSnapshot, TechnicalAnalysisSnapshot
 
 RELATIVE_TOLERANCE = 0.001
 ABSOLUTE_TOLERANCE = 0.001
 MAX_PERIOD_NUMBER = 250
 MAX_COUNT_NUMBER = 10
+PERCENT_TOLERANCE = 0.051
+DISTANCE_TOLERANCE = 0.001
 
 TURKISH_MONTHS = {
     "ocak": 1,
@@ -65,6 +88,19 @@ PROHIBITED_PHRASES = (
     "pozisyon açılmalı",
     "stop-loss",
     "stop loss",
+    "olasılık",
+    "olasılığı",
+    "olasılıkla",
+    "hacim teyit",
+    "hacim teyidi",
+    "hacim onay",
+    "hacim onayı",
+    "hacimle desteklen",
+    "hacimli",
+    "hacimsiz",
+    "hacim davran",
+    "hacim art",
+    "hacim azal",
 )
 
 DATE_ISO_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
@@ -79,9 +115,13 @@ DATE_TEXT_RE = re.compile(
 # "USD999,99" must still be validated, and dates are stripped before this runs.
 NUMBER_RE = re.compile(r"(?P<num>\d+(?:[.,]\d+)*)")
 PERIOD_KEYWORD_RE = re.compile(
-    r"\b(sma|ema|rsi|macd|atr|bollinger|bb|gün|gun|günlük|gunluk|periyot|bar|hafta|yıl|yil)\b",
+    r"\b(sma|ema|rsi|macd|atr|bollinger|bb|gün|gun|günlük|gunluk|hafta|haftalık|"
+    r"ay|aylık|periyot|bar|yıl|yil)\b",
     re.IGNORECASE,
 )
+
+OUTLOOK_VALUES = ("positive", "neutral", "negative", "insufficient_data")
+HORIZONS = ("short_term", "medium_term", "long_term")
 
 
 @dataclass(frozen=True)
@@ -93,7 +133,7 @@ class ValidationProblem:
 
 
 class ReportValidationError(Exception):
-    """Raised when a schema-valid report contradicts the snapshot."""
+    """Raised when a schema-valid report contradicts the verified data."""
 
     def __init__(self, problems: list[ValidationProblem]) -> None:
         self.problems = problems
@@ -114,10 +154,21 @@ class _ReferenceIndex:
 
 
 def validate_report_content(
-    content: AIReportContent,
+    content: StoredAIReportContent,
     snapshot: TechnicalAnalysisSnapshot,
+    weekly_snapshot: TechnicalAnalysisSnapshot | None = None,
 ) -> None:
-    """Validate ``content`` against ``snapshot``; raise on unverifiable claims."""
+    """Validate ``content`` against verified snapshot(s); raise on unverifiable claims."""
+    if isinstance(content, LegacyAIReportContent):
+        _validate_legacy(content, snapshot)
+        return
+    _validate_v2(content, snapshot, weekly_snapshot)
+
+
+# --- legacy v1 validation (preserved for archive compatibility) -----------
+
+
+def _validate_legacy(content: LegacyAIReportContent, snapshot: TechnicalAnalysisSnapshot) -> None:
     index = _build_index(snapshot)
     problems: list[ValidationProblem] = []
 
@@ -154,22 +205,567 @@ def validate_report_content(
             problems=problems,
         )
 
-    for path, text in _iter_texts(content):
+    for path, text in _iter_legacy_texts(content):
         _check_dates(path, text, index.dates, problems)
-        _check_numbers(path, text, index, problems)
+        _check_numbers(path, text, index, allowed_percentages=None, problems=problems)
 
-    all_text = " ".join(text for _, text in _iter_texts(content)).lower()
-    for phrase in PROHIBITED_PHRASES:
-        if phrase in all_text:
-            problems.append(
-                ValidationProblem(
-                    code="prohibited_advice",
-                    message=f"Yatırım tavsiyesi/garanti içeren ifade kullanılamaz: '{phrase}'.",
-                )
-            )
+    all_text = " ".join(text for _, text in _iter_legacy_texts(content)).lower()
+    _check_prohibited_phrases(all_text, problems)
 
     if problems:
         raise ReportValidationError(problems)
+
+
+# --- v2 validation (M4.1) -------------------------------------------------
+
+
+def _validate_v2(
+    content: AIReportContent,
+    daily_snapshot: TechnicalAnalysisSnapshot,
+    weekly_snapshot: TechnicalAnalysisSnapshot | None,
+) -> None:
+    context = build_report_context(daily_snapshot, weekly_snapshot)
+    problems: list[ValidationProblem] = []
+
+    if (
+        daily_snapshot.as_of_bar_date is None
+        or content.as_of_bar_date != daily_snapshot.as_of_bar_date
+    ):
+        problems.append(
+            ValidationProblem(
+                code="as_of_date_mismatch",
+                message="Rapor tarihi günlük snapshot'ın son tamamlanmış bar tarihiyle eşleşmiyor.",
+            )
+        )
+
+    if content.data_quality.model_dump(exclude={"model_note"}) != context.data_quality.model_dump(
+        exclude={"model_note"}
+    ):
+        problems.append(
+            ValidationProblem(
+                code="data_quality_mismatch",
+                message="Veri kalitesi bloğu backend tarafından hesaplanan değerlerle uyuşmuyor.",
+            )
+        )
+
+    _check_horizons(content, context, problems)
+
+    indexes: dict[str, _ReferenceIndex] = {"1d": _build_index(daily_snapshot)}
+    if context.weekly is not None:
+        indexes["1wk"] = _build_index(context.weekly)
+
+    allowed_percentages = set(allowed_percentage_values(context))
+    for reference in (
+        *content.support_resistance_analysis.supports,
+        *content.support_resistance_analysis.resistances,
+    ):
+        _add_percentage_variants(allowed_percentages, reference.distance_pct)
+
+    _check_v2_structured(content, context, indexes, problems)
+    _check_v2_scenario_rules(content, context, problems)
+    _check_limitations(content, context, problems)
+
+    known_dates = _known_dates(indexes, context)
+    for path, text in _iter_v2_texts(content):
+        _check_dates(path, text, known_dates, problems)
+        _check_numbers(
+            path,
+            text,
+            _combine_indexes(indexes),
+            allowed_percentages=allowed_percentages,
+            problems=problems,
+        )
+
+    all_text = " ".join(text for _, text in _iter_v2_texts(content)).lower()
+    _check_prohibited_phrases(all_text, problems)
+
+    if problems:
+        raise ReportValidationError(problems)
+
+
+def _check_horizons(
+    content: AIReportContent,
+    context: ReportInputContext,
+    problems: list[ValidationProblem],
+) -> None:
+    any_sufficient = False
+    for key in HORIZONS:
+        assessment = getattr(content.time_horizon_analysis, key)
+        readiness = context.readiness[key]
+        any_sufficient = any_sufficient or readiness.sufficient
+        if not readiness.sufficient:
+            if assessment.outlook != "insufficient_data":
+                problems.append(
+                    ValidationProblem(
+                        code="insufficient_horizon_outlook",
+                        message=(
+                            f"{key}: yeterli veri olmadığı halde görünüm "
+                            f"'{assessment.outlook}' olarak verilmiş."
+                        ),
+                    )
+                )
+            if key == "long_term" and (
+                "yeterli tarihsel veri bulunmuyor" not in assessment.what_we_see.casefold()
+            ):
+                problems.append(
+                    ValidationProblem(
+                        code="missing_insufficient_data_statement",
+                        message=(
+                            "Uzun vade veri yetersizken 'yeterli tarihsel veri bulunmuyor' "
+                            "ifadesi açıkça belirtilmelidir."
+                        ),
+                    )
+                )
+        elif assessment.outlook == "insufficient_data":
+            problems.append(
+                ValidationProblem(
+                    code="horizon_outlook_contradicts_data",
+                    message=f"{key}: yeterli veri olduğu halde görünüm 'insufficient_data'.",
+                )
+            )
+        if readiness.sufficient:
+            horizon_text = " ".join(
+                (
+                    assessment.what_we_see,
+                    assessment.investor_meaning,
+                    assessment.what_could_change,
+                )
+            ).casefold()
+            if any(
+                phrase in horizon_text
+                for phrase in (
+                    "yeterli tarihsel veri bulunmuyor",
+                    "yeterli veri bulunmuyor",
+                    "yeterli veri yok",
+                )
+            ):
+                problems.append(
+                    ValidationProblem(
+                        code="contradictory_insufficient_data_statement",
+                        message=(
+                            f"{key}: veri yeterliyken veri yetersizliği ifadesi kullanılamaz."
+                        ),
+                    )
+                )
+
+    overall = content.overall_technical_outlook
+    if not any_sufficient and overall != "insufficient_data":
+        problems.append(
+            ValidationProblem(
+                code="insufficient_overall_outlook",
+                message="Tüm vadelerde veri yetersizken genel görünüm de insufficient_data olmalı.",
+            )
+        )
+    if any_sufficient and overall == "insufficient_data":
+        problems.append(
+            ValidationProblem(
+                code="overall_outlook_contradicts_data",
+                message="Yeterli veri bulunan vadede genel görünüm insufficient_data olamaz.",
+            )
+        )
+
+
+def _check_v2_structured(
+    content: AIReportContent,
+    context: ReportInputContext,
+    indexes: dict[str, _ReferenceIndex],
+    problems: list[ValidationProblem],
+) -> None:
+    for side_name, side, expected_kind in (
+        ("supports", content.support_resistance_analysis.supports, "support"),
+        ("resistances", content.support_resistance_analysis.resistances, "resistance"),
+    ):
+        for position, item in enumerate(side):
+            path = f"support_resistance_analysis.{side_name}[{position}]"
+            if item.kind != expected_kind:
+                problems.append(
+                    ValidationProblem(
+                        code="support_resistance_kind_mismatch",
+                        message=f"{path}: tür '{expected_kind}' olmalı, '{item.kind}' verilmiş.",
+                    )
+                )
+            snapshot = _snapshot_for_timeframe(context, item.timeframe)
+            if snapshot is None or snapshot.last_close is None:
+                problems.append(
+                    ValidationProblem(
+                        code="support_reference_timeframe_unavailable",
+                        message=f"{path}: {item.timeframe} verisi mevcut değil.",
+                    )
+                )
+                continue
+            matched = _v2_reference_matches(
+                reference=PriceReferenceV2(
+                    level=item.level,
+                    kind=item.kind,
+                    timeframe=item.timeframe,
+                    label=item.label,
+                ),
+                index=indexes.get(item.timeframe),
+                expected_side=side_name,
+            )
+            if not matched:
+                problems.append(
+                    ValidationProblem(
+                        code="price_reference_unmatched",
+                        message=(
+                            f"{path}: {item.level} değeri {item.timeframe} snapshot'ındaki "
+                            f"{side_name} seviyeleriyle eşleşmiyor."
+                        ),
+                    )
+                )
+            expected_distance = level_distance_pct(item.level, context.daily.last_close)
+            if abs(item.distance_pct - expected_distance) > DISTANCE_TOLERANCE:
+                problems.append(
+                    ValidationProblem(
+                        code="support_distance_mismatch",
+                        message=(
+                            f"{path}: distance_pct backend tarafından hesaplanan "
+                            f"{expected_distance} değeriyle uyuşmuyor."
+                        ),
+                    )
+                )
+
+    if context.readiness["short_term"].sufficient and len(content.indicator_interpretation) < 2:
+        problems.append(
+            ValidationProblem(
+                code="insufficient_indicator_interpretation",
+                message="Kısa vadeli veri yeterliyken en az iki gösterge yorumu gereklidir.",
+            )
+        )
+
+    for position, interpretation in enumerate(content.indicator_interpretation):
+        path = f"indicator_interpretation[{position}]"
+        snapshot = _snapshot_for_timeframe(context, interpretation.timeframe)
+        if snapshot is None:
+            problems.append(
+                ValidationProblem(
+                    code="indicator_timeframe_unavailable",
+                    message=f"{path}: {interpretation.timeframe} verisi mevcut değil.",
+                )
+            )
+            continue
+        expected = _indicator_value(snapshot, interpretation.indicator)
+        if expected is None:
+            problems.append(
+                ValidationProblem(
+                    code="indicator_value_unavailable",
+                    message=(
+                        f"{path}: {interpretation.timeframe} {interpretation.indicator} "
+                        "değeri snapshot'ta mevcut değil."
+                    ),
+                )
+            )
+            continue
+        if not math.isfinite(interpretation.value) or not _matches(
+            interpretation.value, (expected,)
+        ):
+            problems.append(
+                ValidationProblem(
+                    code="indicator_value_unmatched",
+                    message=(
+                        f"{path}: {interpretation.value} değeri {interpretation.timeframe} "
+                        f"{interpretation.indicator} snapshot değeriyle eşleşmiyor."
+                    ),
+                )
+            )
+
+    scenario_items = (
+        ("bullish", content.scenarios.bullish),
+        ("base", content.scenarios.base),
+        ("bearish", content.scenarios.bearish),
+    )
+    for label, scenario in scenario_items:
+        _check_v2_reference(
+            scenario.key_level,
+            indexes=indexes,
+            path=f"scenarios.{label}.key_level",
+            problems=problems,
+        )
+    for position, item in enumerate(content.watchlist):
+        if item.reference is not None:
+            _check_v2_reference(
+                item.reference,
+                indexes=indexes,
+                path=f"watchlist[{position}].reference",
+                problems=problems,
+            )
+
+
+def _check_v2_reference(
+    reference: PriceReferenceV2,
+    *,
+    indexes: dict[str, _ReferenceIndex],
+    path: str,
+    problems: list[ValidationProblem],
+) -> None:
+    if not math.isfinite(reference.level) or reference.level <= 0:
+        problems.append(
+            ValidationProblem(
+                code="price_reference_unmatched",
+                message=f"{path}: geçersiz fiyat referansı.",
+            )
+        )
+        return
+    index = indexes.get(reference.timeframe)
+    if index is None:
+        problems.append(
+            ValidationProblem(
+                code="price_reference_unmatched",
+                message=f"{path}: {reference.timeframe} snapshot'ı mevcut değil.",
+            )
+        )
+        return
+    if not _v2_reference_matches(reference=reference, index=index, expected_side=None):
+        problems.append(
+            ValidationProblem(
+                code="price_reference_unmatched",
+                message=(
+                    f"{path}: {reference.level} değeri {reference.timeframe} snapshot'ındaki "
+                    f"{reference.kind} seviyeleriyle eşleşmiyor."
+                ),
+            )
+        )
+
+
+def _v2_reference_matches(
+    *,
+    reference: PriceReferenceV2,
+    index: _ReferenceIndex | None,
+    expected_side: str | None,
+) -> bool:
+    if index is None:
+        return False
+    value = reference.level
+    if not math.isfinite(value) or value <= 0:
+        return False
+    if reference.kind == "last_close":
+        return index.last_close is not None and _matches(value, (index.last_close,))
+    if reference.kind == "indicator":
+        return _matches(value, index.indicator_values)
+    if reference.kind == "support":
+        if expected_side == "resistances":
+            return False
+        return any(_zone_contains(zone, value) for zone in index.supports)
+    if reference.kind == "resistance":
+        if expected_side == "supports":
+            return False
+        return any(_zone_contains(zone, value) for zone in index.resistances)
+    return False
+
+
+def _check_v2_scenario_rules(
+    content: AIReportContent,
+    context: ReportInputContext,
+    problems: list[ValidationProblem],
+) -> None:
+    scenarios = (
+        ("bullish", content.scenarios.bullish),
+        ("base", content.scenarios.base),
+        ("bearish", content.scenarios.bearish),
+    )
+    names = [_normalize_text(item.name) for _, item in scenarios]
+    triggers = [_normalize_text(item.trigger_condition) for _, item in scenarios]
+    if len(set(names)) < len(names):
+        problems.append(
+            ValidationProblem(
+                code="scenarios_not_distinct",
+                message="Olumlu, ana ve olumsuz senaryoların adları birbirinden farklı olmalı.",
+            )
+        )
+    if len(set(triggers)) < len(triggers):
+        problems.append(
+            ValidationProblem(
+                code="scenarios_not_distinct",
+                message="Senaryoların devreye girme koşulları birbirinden farklı olmalı.",
+            )
+        )
+
+    short_ready = context.readiness["short_term"].sufficient
+    medium_ready = context.readiness["medium_term"].sufficient
+    long_ready = context.readiness["long_term"].sufficient
+    for label, scenario in scenarios:
+        if not (short_ready and medium_ready):
+            if scenario.reliability != "low":
+                problems.append(
+                    ValidationProblem(
+                        code="insufficient_scenario_reliability",
+                        message=(
+                            f"scenarios.{label}: kısa/orta vade verisi yetersizken "
+                            "güvenilirlik 'low' olmalı."
+                        ),
+                    )
+                )
+        elif not long_ready and scenario.reliability == "high":
+            problems.append(
+                ValidationProblem(
+                    code="insufficient_scenario_reliability",
+                    message=(
+                        f"scenarios.{label}: uzun vade verisi yetersizken güvenilirlik "
+                        "'high' olamaz."
+                    ),
+                )
+            )
+
+
+def _check_limitations(
+    content: AIReportContent,
+    context: ReportInputContext,
+    problems: list[ValidationProblem],
+) -> None:
+    dq = context.data_quality
+    # Incomplete-bar exclusion is always reported deterministically in the
+    # backend-computed data_quality block (warnings/notes/fields), so it does
+    # not force the model to author a separate limitations paragraph by itself.
+    required = (
+        context.daily.data_sufficiency != "sufficient"
+        or context.weekly is None
+        or context.weekly.data_sufficiency != "sufficient"
+        or dq.stale
+        or not dq.weekly_history_sufficient_for_long_term
+        or any(not item.sufficient for item in context.readiness.values())
+    )
+    limitations = (content.limitations or "").strip()
+    if required and len(limitations) < 20:
+        problems.append(
+            ValidationProblem(
+                code="missing_data_limitations",
+                message="Eksik/stale/yetersiz veride veri sınırlamaları bölümü zorunludur.",
+            )
+        )
+    elif limitations and len(limitations) < 20:
+        problems.append(
+            ValidationProblem(
+                code="data_limitations_too_short",
+                message="Veri sınırlamaları metni çok kısa.",
+            )
+        )
+
+
+def _known_dates(
+    indexes: dict[str, _ReferenceIndex],
+    context: ReportInputContext,
+) -> frozenset[date]:
+    dates: set[date] = {context.data_quality.report_generated_date}
+    for index in indexes.values():
+        dates.update(index.dates)
+    return frozenset(dates)
+
+
+def _combine_indexes(indexes: dict[str, _ReferenceIndex]) -> _ReferenceIndex:
+    prices: set[float] = set()
+    indicator_values: set[float] = set()
+    parameters: set[float] = set()
+    counts: set[float] = set()
+    dates: set[date] = set()
+    supports: list[PriceLevelZoneSnapshot] = []
+    resistances: list[PriceLevelZoneSnapshot] = []
+    for index in indexes.values():
+        prices.update(index.prices)
+        indicator_values.update(index.indicator_values)
+        parameters.update(index.parameters)
+        counts.update(index.counts)
+        dates.update(index.dates)
+        supports.extend(index.supports)
+        resistances.extend(index.resistances)
+    daily_index = indexes.get("1d")
+    return _ReferenceIndex(
+        prices=tuple(sorted(prices)),
+        indicator_values=tuple(sorted(indicator_values)),
+        parameters=tuple(sorted(parameters)),
+        counts=tuple(sorted(counts)),
+        dates=frozenset(dates),
+        supports=tuple(supports),
+        resistances=tuple(resistances),
+        last_close=daily_index.last_close if daily_index is not None else None,
+    )
+
+
+def _indicator_value(snapshot: TechnicalAnalysisSnapshot, indicator: str) -> float | None:
+    ind = snapshot.indicators
+    mapping: dict[str, float | None] = {
+        "sma_20": ind.sma_20,
+        "sma_50": ind.sma_50,
+        "sma_200": ind.sma_200,
+        "ema_12": ind.ema_12,
+        "ema_26": ind.ema_26,
+        "rsi_14": ind.rsi_14,
+        "macd_line": ind.macd.line,
+        "macd_signal": ind.macd.signal,
+        "macd_histogram": ind.macd.histogram,
+        "bollinger_basis": ind.bollinger_bands.basis,
+        "bollinger_upper": ind.bollinger_bands.upper,
+        "bollinger_lower": ind.bollinger_bands.lower,
+        "atr_14": ind.atr_14,
+    }
+    return mapping.get(indicator)
+
+
+def _snapshot_for_timeframe(
+    context: ReportInputContext, timeframe: str
+) -> TechnicalAnalysisSnapshot | None:
+    if timeframe == "1wk":
+        return context.weekly
+    return context.daily
+
+
+def _add_percentage_variants(target: set[float], value: float) -> None:
+    for candidate in (value, abs(value), round(value, 1), round(abs(value), 1)):
+        target.add(round(candidate, 4))
+
+
+def _iter_v2_texts(content: AIReportContent):
+    yield "headline", content.headline
+    yield "executive_summary", content.executive_summary
+    for key in HORIZONS:
+        assessment = getattr(content.time_horizon_analysis, key)
+        yield f"time_horizon_analysis.{key}.what_we_see", assessment.what_we_see
+        yield f"time_horizon_analysis.{key}.investor_meaning", assessment.investor_meaning
+        yield f"time_horizon_analysis.{key}.what_could_change", assessment.what_could_change
+    for position, item in enumerate(content.indicator_interpretation):
+        prefix = f"indicator_interpretation[{position}]"
+        yield f"{prefix}.state", item.state
+        yield f"{prefix}.meaning", item.meaning
+        yield f"{prefix}.consistency", item.consistency
+    yield "support_resistance_analysis.summary", content.support_resistance_analysis.summary
+    for side_name, side in (
+        ("supports", content.support_resistance_analysis.supports),
+        ("resistances", content.support_resistance_analysis.resistances),
+    ):
+        for position, item in enumerate(side):
+            prefix = f"support_resistance_analysis.{side_name}[{position}]"
+            yield f"{prefix}.label", item.label
+            yield f"{prefix}.significance", item.significance
+            yield f"{prefix}.breakout_implication", item.breakout_implication
+    for label, scenario in (
+        ("bullish", content.scenarios.bullish),
+        ("base", content.scenarios.base),
+        ("bearish", content.scenarios.bearish),
+    ):
+        prefix = f"scenarios.{label}"
+        yield f"{prefix}.name", scenario.name
+        yield f"{prefix}.trigger_condition", scenario.trigger_condition
+        yield f"{prefix}.expected_technical_behavior", scenario.expected_technical_behavior
+        for position, factor in enumerate(scenario.supporting_factors):
+            yield f"{prefix}.supporting_factors[{position}]", factor
+        yield f"{prefix}.invalidation_condition", scenario.invalidation_condition
+        yield f"{prefix}.key_level.label", scenario.key_level.label
+    for position, item in enumerate(content.watchlist):
+        prefix = f"watchlist[{position}]"
+        yield f"{prefix}.title", item.title
+        yield f"{prefix}.detail", item.detail
+        if item.reference is not None:
+            yield f"{prefix}.reference.label", item.reference.label
+    if content.data_quality.model_note:
+        yield "data_quality.model_note", content.data_quality.model_note
+    if content.limitations:
+        yield "limitations", content.limitations
+
+
+def _normalize_text(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
+# --- shared semantic helpers ----------------------------------------------
 
 
 def _build_index(snapshot: TechnicalAnalysisSnapshot) -> _ReferenceIndex:
@@ -310,7 +906,7 @@ def _tolerance(reference: float) -> float:
     return max(ABSOLUTE_TOLERANCE, RELATIVE_TOLERANCE * abs(reference))
 
 
-def _iter_texts(content: AIReportContent):
+def _iter_legacy_texts(content: LegacyAIReportContent):
     yield "headline", content.headline
     yield "overall_view", content.overall_view
     yield "trend.summary", content.trend.summary
@@ -350,6 +946,19 @@ def _evidence_texts(prefix: str, position: int, item: EvidenceItem):
     yield f"{prefix}[{position}].detail", item.detail
 
 
+def _check_prohibited_phrases(all_text: str, problems: list[ValidationProblem]) -> None:
+    for phrase in PROHIBITED_PHRASES:
+        if phrase in all_text:
+            problems.append(
+                ValidationProblem(
+                    code="prohibited_advice",
+                    message=(
+                        f"Yatırım tavsiyesi/garanti/olasılık içeren ifade kullanılamaz: '{phrase}'."
+                    ),
+                )
+            )
+
+
 def _check_dates(
     path: str,
     text: str,
@@ -370,7 +979,7 @@ def _validate_date_token(path, token, parser, known_dates, problems) -> None:
         problems.append(
             ValidationProblem(
                 code="date_reference_unmatched",
-                message=f"{path}: '{token}' tarihi snapshot'ta doğrulanamadı.",
+                message=f"{path}: '{token}' tarihi doğrulanmış verilerde bulunamadı.",
             )
         )
 
@@ -411,6 +1020,8 @@ def _check_numbers(
     path: str,
     text: str,
     index: _ReferenceIndex,
+    *,
+    allowed_percentages: set[float] | None,
     problems: list[ValidationProblem],
 ) -> None:
     cleaned = _strip_dates(text)
@@ -432,11 +1043,25 @@ def _check_numbers(
                         message=f"{path}: yüzde değeri 0-100 aralığında değil ({value}).",
                     )
                 )
+            elif allowed_percentages is not None and not _matches_percentage(
+                value, allowed_percentages
+            ):
+                problems.append(
+                    ValidationProblem(
+                        code="percent_claim_unverified",
+                        message=(
+                            f"{path}: '%{match.group(0)}' yüzde değeri backend tarafından "
+                            "hesaplanan yüzde değerleriyle eşleşmiyor."
+                        ),
+                    )
+                )
             continue
 
-        if _matches(value, index.prices) or _matches(value, index.parameters):
-            continue
-        if _matches(value, index.counts):
+        if (
+            _matches(value, index.prices)
+            or _matches(value, index.parameters)
+            or _matches(value, index.counts)
+        ):
             continue
 
         window = cleaned[max(0, start - 32) : min(len(cleaned), end + 24)]
@@ -449,9 +1074,14 @@ def _check_numbers(
         problems.append(
             ValidationProblem(
                 code="numeric_claim_unverified",
-                message=f"{path}: '{match.group(0)}' sayısı snapshot verisiyle eşleşmiyor.",
+                message=f"{path}: '{match.group(0)}' sayısı doğrulanmış verilerle eşleşmiyor.",
             )
         )
+
+
+def _matches_percentage(value: float, allowed: set[float]) -> bool:
+    absolute = abs(value)
+    return any(abs(absolute - candidate) <= PERCENT_TOLERANCE for candidate in allowed)
 
 
 def _strip_dates(text: str) -> str:
@@ -493,3 +1123,10 @@ def _parse_number(raw: str) -> float | None:
         return float(normalized)
     except ValueError:
         return None
+
+
+__all__ = [
+    "ReportValidationError",
+    "ValidationProblem",
+    "validate_report_content",
+]
