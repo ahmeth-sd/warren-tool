@@ -59,9 +59,14 @@ def test_full_schema_upgrade_and_downgrade(
         assert set(inspect(engine).get_table_names()) == {
             "ai_reports",
             "alembic_version",
+            "fx_rates",
             "instrument_provider_mappings",
             "instruments",
+            "manual_asset_valuations",
+            "manual_assets",
             "ohlcv_bars",
+            "portfolio_accounts",
+            "portfolio_transactions",
             "sync_states",
             "watchlist_items",
         }
@@ -69,7 +74,7 @@ def test_full_schema_upgrade_and_downgrade(
             version = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert version == "0004_multi_timeframe_bars"
+        assert version == "0005_portfolio_ledger"
     finally:
         engine.dispose()
 
@@ -179,6 +184,79 @@ def test_0004_migration_preserves_daily_weekly_and_supports_intraday_round_trip(
         with engine.connect() as connection:
             count = connection.execute(text("SELECT COUNT(*) FROM ohlcv_bars")).scalar_one()
         assert count == 2
+    finally:
+        engine.dispose()
+
+
+def test_0005_portfolio_migration_round_trip_preserves_existing_data(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0004_multi_timeframe_bars")
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO instruments "
+                    "(id, symbol, exchange, currency, asset_type, name, timezone, is_active) "
+                    "VALUES (1, 'AAPL', 'NASDAQ', 'USD', 'equity', 'Apple Inc.', "
+                    "'America/New_York', 1)"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "head")
+
+    engine = _create_engine(url)
+    try:
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
+        assert {
+            "fx_rates",
+            "manual_asset_valuations",
+            "manual_assets",
+            "portfolio_accounts",
+            "portfolio_transactions",
+        }.issubset(tables)
+        transaction_columns = {
+            column["name"] for column in inspector.get_columns("portfolio_transactions")
+        }
+        assert {
+            "account_id",
+            "transaction_type",
+            "executed_at",
+            "quantity",
+            "unit_price",
+            "fee",
+            "currency",
+            "fx_rate",
+            "instrument_id",
+            "manual_asset_id",
+            "transfer_account_id",
+            "fingerprint",
+        }.issubset(transaction_columns)
+        with engine.connect() as connection:
+            symbols = connection.execute(text("SELECT symbol FROM instruments")).all()
+        assert symbols == [("AAPL",)]
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, "0004_multi_timeframe_bars")
+
+    engine = _create_engine(url)
+    try:
+        tables = set(inspect(engine).get_table_names())
+        assert "fx_rates" not in tables
+        assert "manual_asset_valuations" not in tables
+        assert "manual_assets" not in tables
+        assert "portfolio_accounts" not in tables
+        assert "portfolio_transactions" not in tables
+        with engine.connect() as connection:
+            symbols = connection.execute(text("SELECT symbol FROM instruments")).all()
+        assert symbols == [("AAPL",)]
     finally:
         engine.dispose()
 

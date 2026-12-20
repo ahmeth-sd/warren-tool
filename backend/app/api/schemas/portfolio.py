@@ -1,0 +1,297 @@
+"""Pydantic schemas for the M8 portfolio ledger API."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
+
+
+def _decimal_to_float(value: Decimal) -> float:
+    return float(value)
+
+
+# Response decimals are computed and persisted exactly as Decimal; only the
+# JSON transport rounds them to a display-safe float.
+DecimalJSON = Annotated[
+    Decimal, PlainSerializer(_decimal_to_float, return_type=float, when_used="json")
+]
+
+PositiveDecimal = Annotated[Decimal, Field(gt=0)]
+NonNegativeDecimal = Annotated[Decimal, Field(ge=0)]
+
+
+# ---------------------------------------------------------------------------
+# Accounts
+# ---------------------------------------------------------------------------
+
+
+class AccountCreate(BaseModel):
+    name: Annotated[str, Field(min_length=1, max_length=120)]
+    currency: Annotated[str, Field(min_length=3, max_length=3)]
+    broker: Annotated[str | None, Field(max_length=120)] = None
+    account_type: Annotated[str, Field(max_length=20)] = "manual"
+    note: str | None = None
+
+
+class AccountUpdate(BaseModel):
+    name: Annotated[str | None, Field(min_length=1, max_length=120)] = None
+    broker: Annotated[str | None, Field(max_length=120)] = None
+    currency: Annotated[str | None, Field(min_length=3, max_length=3)] = None
+    account_type: Annotated[str | None, Field(max_length=20)] = None
+    note: str | None = None
+    is_active: bool | None = None
+
+
+class AccountRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    broker: str | None
+    currency: str
+    account_type: str
+    note: str | None
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Transactions
+# ---------------------------------------------------------------------------
+
+
+class TransactionCreate(BaseModel):
+    account_id: Annotated[int, Field(ge=1)]
+    transaction_type: Annotated[str, Field(min_length=1, max_length=20)]
+    executed_at: datetime
+    quantity: PositiveDecimal
+    unit_price: PositiveDecimal = Decimal("1")
+    fee: NonNegativeDecimal = Decimal("0")
+    currency: Annotated[str, Field(min_length=3, max_length=3)]
+    fx_rate: PositiveDecimal | None = None
+    instrument_id: Annotated[int | None, Field(ge=1)] = None
+    manual_asset_id: Annotated[int | None, Field(ge=1)] = None
+    transfer_account_id: Annotated[int | None, Field(ge=1)] = None
+    note: str | None = None
+
+
+class TransactionRead(BaseModel):
+    id: int
+    account_id: int
+    account_name: str
+    account_currency: str
+    transaction_type: str
+    executed_at: datetime
+    quantity: DecimalJSON
+    unit_price: DecimalJSON
+    fee: DecimalJSON
+    currency: str
+    fx_rate: DecimalJSON
+    instrument_id: int | None
+    manual_asset_id: int | None
+    asset_kind: str | None
+    symbol: str | None
+    asset_name: str | None
+    transfer_account_id: int | None
+    transfer_account_name: str | None
+    note: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Manual assets and valuations
+# ---------------------------------------------------------------------------
+
+
+class ManualAssetCreate(BaseModel):
+    symbol: Annotated[str, Field(min_length=1, max_length=32)]
+    name: Annotated[str, Field(min_length=1, max_length=255)]
+    asset_type: Annotated[str, Field(max_length=20)] = "other"
+    currency: Annotated[str, Field(min_length=3, max_length=3)]
+    unit: Annotated[str, Field(max_length=32)] = "adet"
+    note: str | None = None
+
+
+class ManualAssetUpdate(BaseModel):
+    symbol: Annotated[str | None, Field(min_length=1, max_length=32)] = None
+    name: Annotated[str | None, Field(min_length=1, max_length=255)] = None
+    asset_type: Annotated[str | None, Field(max_length=20)] = None
+    currency: Annotated[str | None, Field(min_length=3, max_length=3)] = None
+    unit: Annotated[str | None, Field(max_length=32)] = None
+    note: str | None = None
+    is_active: bool | None = None
+
+
+class ManualAssetValuationCreate(BaseModel):
+    valuation_date: date
+    unit_price: PositiveDecimal
+    note: str | None = None
+
+
+class ManualAssetValuationRead(BaseModel):
+    id: int
+    manual_asset_id: int
+    valuation_date: date
+    unit_price: DecimalJSON
+    source: str
+    note: str | None
+    created_at: datetime
+
+
+class ManualAssetRead(BaseModel):
+    id: int
+    symbol: str
+    name: str
+    asset_type: str
+    currency: str
+    unit: str
+    note: str | None
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+    latest_valuation: ManualAssetValuationRead | None = None
+
+
+# ---------------------------------------------------------------------------
+# FX rates
+# ---------------------------------------------------------------------------
+
+
+class FxRateManualCreate(BaseModel):
+    base_currency: Annotated[str, Field(min_length=3, max_length=3)]
+    quote_currency: Annotated[str, Field(min_length=3, max_length=3)]
+    rate: PositiveDecimal
+    as_of_date: date | None = None
+    note: str | None = None
+
+
+class FxRateRead(BaseModel):
+    base_currency: str
+    quote_currency: str
+    rate: DecimalJSON
+    as_of_date: date
+    source: str
+    fetched_at: datetime
+
+
+class FxRateUpsertResponse(BaseModel):
+    created: bool
+    rate: FxRateRead
+
+
+class FxRefreshItemRead(BaseModel):
+    base_currency: str
+    quote_currency: str
+    provider_symbol: str
+    success: bool
+    rate: DecimalJSON | None = None
+    as_of_date: date | None = None
+    source: str | None = None
+    error: str | None = None
+
+
+class FxRefreshResponse(BaseModel):
+    results: list[FxRefreshItemRead]
+
+
+# ---------------------------------------------------------------------------
+# Portfolio overview
+# ---------------------------------------------------------------------------
+
+
+class PortfolioSummaryRead(BaseModel):
+    display_currency: str
+    total_value: DecimalJSON | None
+    total_positions_value: DecimalJSON | None
+    total_cash_value: DecimalJSON | None
+    total_cost_basis: DecimalJSON | None
+    unrealized_pnl: DecimalJSON | None
+    unrealized_price_effect: DecimalJSON | None
+    unrealized_fx_effect: DecimalJSON | None
+    realized_pnl: DecimalJSON | None
+    realized_price_effect: DecimalJSON | None
+    realized_fx_effect: DecimalJSON | None
+    dividend_income: DecimalJSON | None
+    fees: DecimalJSON | None
+    position_count: int
+    account_count: int
+    missing_price_count: int
+    missing_fx_count: int
+    warnings: list[str] = Field(default_factory=list)
+
+
+class PortfolioAccountRead(BaseModel):
+    account_id: int
+    name: str
+    broker: str | None
+    account_type: str
+    currency: str
+    is_active: bool
+    note: str | None
+    cash_balance: DecimalJSON
+    cash_balance_display: DecimalJSON | None
+    fx_rate_to_display: DecimalJSON | None
+    deposits: DecimalJSON
+    withdrawals: DecimalJSON
+    fees_total: DecimalJSON
+    dividends_net: DecimalJSON
+    transfer_in: DecimalJSON
+    transfer_out: DecimalJSON
+    transaction_count: int
+    warnings: list[str] = Field(default_factory=list)
+
+
+class PortfolioPositionRead(BaseModel):
+    asset_kind: str
+    instrument_id: int | None
+    manual_asset_id: int | None
+    symbol: str
+    name: str
+    detail: str | None
+    currency: str
+    quantity: DecimalJSON
+    total_bought_quantity: DecimalJSON
+    avg_cost: DecimalJSON
+    cost_basis: DecimalJSON
+    market_value: DecimalJSON | None
+    unrealized_pnl: DecimalJSON | None
+    realized_pnl: DecimalJSON
+    dividends: DecimalJSON
+    fees: DecimalJSON
+    current_price: DecimalJSON | None
+    price_date: date | None
+    price_source: str | None
+    market_value_display: DecimalJSON | None
+    cost_basis_display: DecimalJSON | None
+    unrealized_pnl_display: DecimalJSON | None
+    price_effect_display: DecimalJSON | None
+    fx_effect_display: DecimalJSON | None
+    realized_pnl_display: DecimalJSON | None
+    dividends_display: DecimalJSON | None
+    fees_display: DecimalJSON | None
+    warnings: list[str] = Field(default_factory=list)
+
+
+class AllocationEntryRead(BaseModel):
+    kind: str
+    label: str
+    symbol: str | None
+    currency: str | None
+    value: DecimalJSON
+    percentage: DecimalJSON | None
+
+
+class PortfolioOverviewResponse(BaseModel):
+    display_currency: str
+    generated_at: datetime
+    summary: PortfolioSummaryRead
+    accounts: list[PortfolioAccountRead]
+    positions: list[PortfolioPositionRead]
+    allocation_by_asset: list[AllocationEntryRead]
+    allocation_by_currency: list[AllocationEntryRead]
+    fx_rates: list[FxRateRead]
