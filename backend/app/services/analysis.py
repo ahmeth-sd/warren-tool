@@ -16,7 +16,7 @@ unfinished last bar.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 
@@ -124,17 +124,44 @@ class TechnicalAnalysisService:
 
         now = self._now()
         rows = self._query_rows(session, instrument_id, timeframe)
-        bars = self._build_bars(
+        state = session.get(SyncState, (instrument_id, timeframe))
+        return self.snapshot_from_rows(
+            instrument,
             rows,
+            timeframe,
+            data_delay_note=state.data_delay_note if state is not None else None,
+            now=now,
+        )
+
+    def snapshot_from_rows(
+        self,
+        instrument: Instrument,
+        rows: Sequence[OHLCVBar],
+        timeframe: SnapshotTimeframe = "1d",
+        *,
+        data_delay_note: str | None = None,
+        now: datetime | None = None,
+    ) -> TechnicalAnalysisSnapshot:
+        """Build one complete-bar snapshot from preloaded, ordered rows.
+
+        Used by the dashboard bulk service to avoid per-instrument queries while
+        preserving the exact completeness, validation, and calculation rules of
+        ``snapshot_for_instrument``.  ``rows`` must be ascending by
+        ``bar_date``/``bar_timestamp``.
+        """
+        if timeframe not in ("1d", "1wk"):
+            raise AnalysisValidationError(f"Unsupported snapshot timeframe: {timeframe}")
+        effective_now = now or self._now()
+        bars = self._build_bars(
+            list(rows),
             timeframe,
             timezone_name=instrument.timezone,
             exchange_name=instrument.exchange,
-            now=now,
+            now=effective_now,
             error_label=timeframe,
         )
         complete_bars = [bar for bar in bars if bar.is_complete]
         excluded_count = len(bars) - len(complete_bars)
-        state = session.get(SyncState, (instrument_id, timeframe))
         return build_snapshot(
             InstrumentIdentity(
                 instrument_id=instrument.id,
@@ -144,8 +171,8 @@ class TechnicalAnalysisService:
             ),
             complete_bars,
             source_provider=rows[-1].source_provider if rows else None,
-            data_delay_note=state.data_delay_note if state is not None else None,
-            generated_at=now,
+            data_delay_note=data_delay_note,
+            generated_at=effective_now,
             detector=self._detector,
             support_resistance_config=self._config,
             excluded_incomplete_bars=excluded_count,
