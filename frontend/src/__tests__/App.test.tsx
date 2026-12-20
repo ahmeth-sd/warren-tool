@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
+import { makeDashboard } from "../test/dashboardFixtures";
 
 vi.mock("lightweight-charts", () => ({
   createChart: vi.fn(),
@@ -36,47 +37,78 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function healthFetchMock() {
+  return async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/health/ready")) {
+      return jsonResponse({
+        status: "ready",
+        database: {
+          connected: true,
+          journal_mode: "wal",
+          foreign_keys: true,
+        },
+      });
+    }
+    if (url.endsWith("/health")) {
+      return jsonResponse({
+        status: "ok",
+        service: "marketscope-backend",
+        environment: "development",
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+}
+
 describe("MarketScope AI App", () => {
+  beforeEach(() => {
+    window.history.replaceState({}, "", "/");
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
   });
 
-  it("renders the chart workspace heading and loading state while requests are pending", () => {
+  it("renders the dashboard heading and loading state while requests are pending", () => {
     const pendingFetch = vi.fn(() => new Promise<Response>(() => {}));
     vi.stubGlobal("fetch", pendingFetch);
 
     renderAppWithQueryClient();
 
     expect(screen.getByRole("heading", { name: "MarketScope AI" })).toBeInTheDocument();
-    expect(screen.getByText("Enstrümanlar yükleniyor...")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Yatırımcı Paneli" })).toBeInTheDocument();
+    expect(screen.getByText("Panel yükleniyor...")).toBeInTheDocument();
     expect(screen.getByTestId("backend-status-badge")).toHaveTextContent("Kontrol ediliyor...");
   });
 
-  it("displays backend liveness and the empty instrument state on success", async () => {
+  it("displays backend liveness and the empty watchlist state on success", async () => {
     const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/health/ready")) {
-        return jsonResponse({
-          status: "ready",
-          database: {
-            connected: true,
-            journal_mode: "wal",
-            foreign_keys: true,
-          },
-        });
+      if (url.endsWith("/dashboard")) {
+        return jsonResponse(
+          makeDashboard({
+            instruments: [],
+            summary: {
+              total_instruments: 0,
+              daily_positive: 0,
+              daily_neutral: 0,
+              daily_negative: 0,
+              daily_insufficient: 0,
+              weekly_positive: 0,
+              weekly_neutral: 0,
+              weekly_negative: 0,
+              weekly_insufficient: 0,
+              data_issues_count: 0,
+              stale_or_missing_count: 0,
+              last_successful_sync: null,
+              latest_ai_report: null,
+            },
+          }),
+        );
       }
-      if (url.endsWith("/health")) {
-        return jsonResponse({
-          status: "ok",
-          service: "marketscope-backend",
-          environment: "development",
-        });
-      }
-      if (url.endsWith("/instruments")) {
-        return jsonResponse([]);
-      }
-      return jsonResponse({}, 404);
+      return healthFetchMock()(input);
     });
 
     vi.stubGlobal("fetch", fetchMock);
@@ -87,12 +119,13 @@ describe("MarketScope AI App", () => {
       expect(screen.getByTestId("backend-status-badge")).toHaveTextContent("Backend Bağlı");
     });
 
-    expect(await screen.findByText("Henüz enstrüman yok")).toBeInTheDocument();
+    expect(await screen.findByText("İzleme listeniz boş")).toBeInTheDocument();
+    expect(screen.getByText("Henüz AI raporu yok")).toBeInTheDocument();
     expect(screen.getByText("marketscope-backend (ok)")).toBeInTheDocument();
     expect(screen.getByText("ready (wal, FK: Aktif)")).toBeInTheDocument();
   });
 
-  it("displays a Turkish error state when health API fails", async () => {
+  it("displays a Turkish error state when the dashboard API fails", async () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error("connect ECONNREFUSED"));
     vi.stubGlobal("fetch", fetchMock);
 
@@ -103,6 +136,51 @@ describe("MarketScope AI App", () => {
     });
 
     expect(screen.getByText("Backend sunucusuna ulaşılamadı")).toBeInTheDocument();
-    expect(screen.getByText("Enstrüman listesi alınamadı")).toBeInTheDocument();
+    expect(screen.getByText("Panel verileri alınamadı")).toBeInTheDocument();
+  });
+
+  it("navigates from a dashboard row to the instrument detail route and back", async () => {
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/dashboard")) {
+        return jsonResponse(makeDashboard());
+      }
+      if (url.endsWith("/instruments")) {
+        return jsonResponse([
+          {
+            id: 1,
+            symbol: "AAPL",
+            exchange: "NASDAQ",
+            currency: "USD",
+            asset_type: "equity",
+            name: "Apple Inc.",
+            timezone: "America/New_York",
+            is_active: true,
+            provider_mappings: [],
+          },
+        ]);
+      }
+      if (url.includes("/instruments/1/timeframes")) {
+        return jsonResponse([]);
+      }
+      return healthFetchMock()(input);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderAppWithQueryClient();
+
+    const symbolLink = await screen.findByRole("link", { name: "AAPL" });
+    fireEvent.click(symbolLink);
+
+    await waitFor(() => {
+      expect(window.location.pathname).toBe("/instrument/1");
+    });
+    expect(screen.getByRole("button", { name: "← Panele dön" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "← Panele dön" }));
+    await waitFor(() => {
+      expect(window.location.pathname).toBe("/");
+    });
+    expect(await screen.findByRole("heading", { name: "Yatırımcı Paneli" })).toBeInTheDocument();
   });
 });

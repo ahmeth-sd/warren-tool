@@ -97,11 +97,23 @@ function buildLegend(data: ChartData | undefined, visibility: ChartVisibility): 
   return entries.filter((entry) => entry.visible);
 }
 
-export function ChartWorkspace() {
+interface ChartWorkspaceProps {
+  initialInstrumentId?: number | null;
+  onBackToDashboard?: () => void;
+  onInstrumentChange?: (instrumentId: number) => void;
+}
+
+export function ChartWorkspace({
+  initialInstrumentId = null,
+  onBackToDashboard,
+  onInstrumentChange,
+}: ChartWorkspaceProps = {}) {
   const instrumentsQuery = useInstruments();
   const instruments = instrumentsQuery.data ?? [];
 
-  const [selectedInstrumentId, setSelectedInstrumentId] = useState<number | null>(null);
+  const [selectedInstrumentId, setSelectedInstrumentId] = useState<number | null>(
+    initialInstrumentId,
+  );
   const [timeframe, setTimeframe] = useState<ChartTimeframe>("1d");
   const [visibility, setVisibility] = useState<ChartVisibility>(DEFAULT_CHART_VISIBILITY);
 
@@ -109,6 +121,11 @@ export function ChartWorkspace() {
     selectedInstrumentId ?? (instruments.length > 0 ? instruments[0]!.id : null);
   const activeInstrument =
     instruments.find((instrument) => instrument.id === effectiveInstrumentId) ?? null;
+  const instrumentNotFound =
+    instrumentsQuery.isSuccess &&
+    instruments.length > 0 &&
+    effectiveInstrumentId != null &&
+    activeInstrument == null;
 
   const timeframesQuery = useInstrumentTimeframes(effectiveInstrumentId);
   const availableTimeframes = timeframesQuery.data ?? [];
@@ -143,6 +160,17 @@ export function ChartWorkspace() {
 
   return (
     <section className="space-y-4">
+      {onBackToDashboard ? (
+        <div>
+          <button
+            type="button"
+            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+            onClick={onBackToDashboard}
+          >
+            ← Panele dön
+          </button>
+        </div>
+      ) : null}
       <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
         <div className="flex flex-wrap items-end gap-4">
           <InstrumentSelect
@@ -151,6 +179,9 @@ export function ChartWorkspace() {
             disabled={instrumentsQuery.isLoading || instruments.length === 0}
             onChange={(instrumentId) => {
               setSelectedInstrumentId(instrumentId);
+              if (instrumentId != null) {
+                onInstrumentChange?.(instrumentId);
+              }
             }}
           />
           <TimeframeSwitch
@@ -184,6 +215,16 @@ export function ChartWorkspace() {
               onRetry={() => {
                 void instrumentsQuery.refetch();
               }}
+            />
+          </div>
+        ) : null}
+
+        {instrumentNotFound ? (
+          <div className="mt-4">
+            <ChartStatus
+              variant="error"
+              title="Enstrüman bulunamadı"
+              message="Bu bağlantıdaki enstrüman kayıtlı değil veya kaldırılmış olabilir. Panele dönüp listeden tekrar seçin."
             />
           </div>
         ) : null}

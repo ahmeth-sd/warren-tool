@@ -1,34 +1,109 @@
+import { useCallback, useEffect, useState } from "react";
 import { useBackendHealth } from "./api/health";
 import { BackendStatusBadge } from "./components/BackendStatusBadge";
 import { BackendStatusCard } from "./components/BackendStatusCard";
 import { ChartWorkspace } from "./components/chart/ChartWorkspace";
+import { Dashboard } from "./components/dashboard/Dashboard";
+
+type Route =
+  | { page: "dashboard" }
+  | { page: "instrument"; instrumentId: number };
+
+function parseRoute(pathname: string): Route {
+  const match = /^\/instrument\/(\d+)\/?$/.exec(pathname);
+  if (match?.[1]) {
+    const instrumentId = Number(match[1]);
+    if (Number.isInteger(instrumentId) && instrumentId > 0) {
+      return { page: "instrument", instrumentId };
+    }
+  }
+  return { page: "dashboard" };
+}
+
+function isSameRoute(left: Route, right: Route): boolean {
+  if (left.page !== right.page) {
+    return false;
+  }
+  return (
+    left.page === "dashboard" ||
+    (right.page === "instrument" && left.instrumentId === right.instrumentId)
+  );
+}
+
+function useAppRoute() {
+  const [route, setRoute] = useState<Route>(() => parseRoute(window.location.pathname));
+
+  useEffect(() => {
+    const handlePopState = () => {
+      setRoute(parseRoute(window.location.pathname));
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => {
+      window.removeEventListener("popstate", handlePopState);
+    };
+  }, []);
+
+  const navigate = useCallback((path: string) => {
+    const nextRoute = parseRoute(path);
+    window.history.pushState({}, "", path);
+    setRoute((previous) => (isSameRoute(previous, nextRoute) ? previous : nextRoute));
+  }, []);
+
+  const replace = useCallback((path: string) => {
+    const nextRoute = parseRoute(path);
+    window.history.replaceState({}, "", path);
+    setRoute((previous) => (isSameRoute(previous, nextRoute) ? previous : nextRoute));
+  }, []);
+
+  return { route, navigate, replace };
+}
 
 export function App() {
   const healthQuery = useBackendHealth();
+  const { route, navigate, replace } = useAppRoute();
   const isConnected = healthQuery.data?.liveness.status === "ok";
   const isReady = healthQuery.data?.readiness?.status === "ready";
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6 lg:px-8">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6 lg:px-8">
           <div>
             <h1 className="text-xl font-bold tracking-tight text-slate-900">MarketScope AI</h1>
             <p className="text-xs text-slate-500">
               Yerel Yatırım Araştırma ve Teknik Analiz Çalışma Alanı
             </p>
           </div>
-          <BackendStatusBadge
-            isLoading={healthQuery.isLoading}
-            isError={healthQuery.isError}
-            isConnected={isConnected}
-            isReady={isReady}
-          />
+          <div className="flex flex-wrap items-center gap-3">
+            <BackendStatusBadge
+              isLoading={healthQuery.isLoading}
+              isError={healthQuery.isError}
+              isConnected={isConnected}
+              isReady={isReady}
+            />
+          </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6 lg:px-8">
-        <ChartWorkspace />
+      <main className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6 lg:px-8">
+        {route.page === "dashboard" ? (
+          <Dashboard
+            onOpenInstrument={(instrumentId) => {
+              navigate(`/instrument/${instrumentId}`);
+            }}
+          />
+        ) : (
+          <ChartWorkspace
+            key={route.instrumentId}
+            initialInstrumentId={route.instrumentId}
+            onBackToDashboard={() => {
+              navigate("/");
+            }}
+            onInstrumentChange={(instrumentId) => {
+              replace(`/instrument/${instrumentId}`);
+            }}
+          />
+        )}
 
         <details className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
           <summary className="cursor-pointer text-sm font-medium text-slate-700">
