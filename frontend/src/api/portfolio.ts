@@ -1,0 +1,603 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ApiError,
+  apiDelete,
+  apiGetRaw,
+  apiPatchRaw,
+  apiPostRaw,
+  apiPutRaw,
+} from "./client";
+
+export const SUPPORTED_CURRENCIES = ["TRY", "USD", "EUR"] as const;
+export type Currency = (typeof SUPPORTED_CURRENCIES)[number];
+
+export const TRANSACTION_TYPES = [
+  "BUY",
+  "SELL",
+  "DEPOSIT",
+  "WITHDRAWAL",
+  "FEE",
+  "DIVIDEND",
+  "TRANSFER",
+] as const;
+export type TransactionType = (typeof TRANSACTION_TYPES)[number];
+
+export const MANUAL_ASSET_TYPES = ["gold", "ppf", "other"] as const;
+export type ManualAssetType = (typeof MANUAL_ASSET_TYPES)[number];
+
+export const ACCOUNT_TYPES = ["broker", "bank", "crypto", "manual", "other"] as const;
+export type AccountType = (typeof ACCOUNT_TYPES)[number];
+
+export interface PortfolioSummary {
+  display_currency: Currency;
+  total_value: number | null;
+  total_positions_value: number | null;
+  total_cash_value: number | null;
+  total_cost_basis: number | null;
+  unrealized_pnl: number | null;
+  unrealized_price_effect: number | null;
+  unrealized_fx_effect: number | null;
+  realized_pnl: number | null;
+  realized_price_effect: number | null;
+  realized_fx_effect: number | null;
+  dividend_income: number | null;
+  fees: number | null;
+  position_count: number;
+  account_count: number;
+  missing_price_count: number;
+  missing_fx_count: number;
+  warnings: string[];
+}
+
+export interface PortfolioAccountView {
+  account_id: number;
+  name: string;
+  broker: string | null;
+  account_type: string;
+  currency: Currency;
+  is_active: boolean;
+  note: string | null;
+  cash_balance: number;
+  cash_balance_display: number | null;
+  fx_rate_to_display: number | null;
+  deposits: number;
+  withdrawals: number;
+  fees_total: number;
+  dividends_net: number;
+  transfer_in: number;
+  transfer_out: number;
+  transaction_count: number;
+  warnings: string[];
+}
+
+export interface PortfolioPosition {
+  asset_kind: string;
+  instrument_id: number | null;
+  manual_asset_id: number | null;
+  symbol: string;
+  name: string;
+  detail: string | null;
+  currency: Currency;
+  quantity: number;
+  total_bought_quantity: number;
+  avg_cost: number;
+  cost_basis: number;
+  market_value: number | null;
+  unrealized_pnl: number | null;
+  realized_pnl: number;
+  dividends: number;
+  fees: number;
+  current_price: number | null;
+  price_date: string | null;
+  price_source: string | null;
+  market_value_display: number | null;
+  cost_basis_display: number | null;
+  unrealized_pnl_display: number | null;
+  price_effect_display: number | null;
+  fx_effect_display: number | null;
+  realized_pnl_display: number | null;
+  dividends_display: number | null;
+  fees_display: number | null;
+  warnings: string[];
+}
+
+export interface AllocationEntry {
+  kind: string;
+  label: string;
+  symbol: string | null;
+  currency: string | null;
+  value: number;
+  percentage: number | null;
+}
+
+export interface FxRate {
+  base_currency: Currency;
+  quote_currency: Currency;
+  rate: number;
+  as_of_date: string;
+  source: string;
+  fetched_at: string;
+}
+
+export interface PortfolioOverview {
+  display_currency: Currency;
+  generated_at: string;
+  summary: PortfolioSummary;
+  accounts: PortfolioAccountView[];
+  positions: PortfolioPosition[];
+  allocation_by_asset: AllocationEntry[];
+  allocation_by_currency: AllocationEntry[];
+  fx_rates: FxRate[];
+}
+
+export interface AccountRecord {
+  id: number;
+  name: string;
+  broker: string | null;
+  currency: Currency;
+  account_type: string;
+  note: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AccountPayload {
+  name: string;
+  currency: Currency;
+  broker?: string | null;
+  account_type?: AccountType;
+  note?: string | null;
+  is_active?: boolean;
+}
+
+export interface TransactionRecord {
+  id: number;
+  account_id: number;
+  account_name: string;
+  account_currency: Currency;
+  transaction_type: TransactionType;
+  executed_at: string;
+  quantity: number;
+  unit_price: number;
+  fee: number;
+  currency: Currency;
+  fx_rate: number;
+  instrument_id: number | null;
+  manual_asset_id: number | null;
+  asset_kind: string | null;
+  symbol: string | null;
+  asset_name: string | null;
+  transfer_account_id: number | null;
+  transfer_account_name: string | null;
+  note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TransactionPayload {
+  account_id: number;
+  transaction_type: TransactionType;
+  executed_at: string;
+  quantity: number;
+  unit_price: number;
+  fee: number;
+  currency: Currency;
+  fx_rate?: number | null;
+  instrument_id?: number | null;
+  manual_asset_id?: number | null;
+  transfer_account_id?: number | null;
+  note?: string | null;
+}
+
+export interface ManualAssetValuation {
+  id: number;
+  manual_asset_id: number;
+  valuation_date: string;
+  unit_price: number;
+  source: string;
+  note: string | null;
+  created_at: string;
+}
+
+export interface ManualAssetRecord {
+  id: number;
+  symbol: string;
+  name: string;
+  asset_type: string;
+  currency: Currency;
+  unit: string;
+  note: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+  latest_valuation: ManualAssetValuation | null;
+}
+
+export interface ManualAssetPayload {
+  symbol: string;
+  name: string;
+  asset_type: ManualAssetType;
+  currency: Currency;
+  unit?: string;
+  note?: string | null;
+  is_active?: boolean;
+}
+
+export interface ManualAssetValuationPayload {
+  valuation_date: string;
+  unit_price: number;
+  note?: string | null;
+}
+
+export interface FxRatePayload {
+  base_currency: Currency;
+  quote_currency: Currency;
+  rate: number;
+  as_of_date?: string | null;
+  note?: string | null;
+}
+
+export interface FxRateUpsertResponse {
+  created: boolean;
+  rate: FxRate;
+}
+
+export interface FxRefreshItem {
+  base_currency: Currency;
+  quote_currency: Currency;
+  provider_symbol: string;
+  success: boolean;
+  rate: number | null;
+  as_of_date: string | null;
+  source: string | null;
+  error: string | null;
+}
+
+export interface FxRefreshResponse {
+  results: FxRefreshItem[];
+}
+
+export const PORTFOLIO_QUERY_KEY = ["portfolio"] as const;
+
+export function portfolioErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.status) {
+      case 0:
+        return "Backend sunucusuna bağlanılamadı. Sunucunun çalıştığından emin olun.";
+      case 404:
+        return error.detail ?? "Kayıt bulunamadı.";
+      case 409:
+        return error.detail ?? "İşlem mevcut portföy kayıtlarıyla çakışıyor.";
+      case 422:
+        return error.detail ?? "Girilen bilgiler doğrulanamadı.";
+      case 502:
+        return "Piyasa verisi sağlayıcısına ulaşılamadı veya geçerli veri döndürmedi.";
+      default:
+        return error.detail ?? `Sunucu ${error.status} hata kodu döndürdü.`;
+    }
+  }
+  return error instanceof Error ? error.message : "Beklenmedik bir hata oluştu.";
+}
+
+// ---------------------------------------------------------------------------
+// Fetch functions
+// ---------------------------------------------------------------------------
+
+export async function fetchPortfolioOverview(
+  displayCurrency: Currency,
+  signal?: AbortSignal,
+): Promise<PortfolioOverview> {
+  const params = new URLSearchParams({ display_currency: displayCurrency });
+  const result = await apiGetRaw<PortfolioOverview>(`/portfolio?${params.toString()}`, {
+    signal,
+  });
+  return result.data;
+}
+
+export async function fetchPortfolioAccounts(signal?: AbortSignal): Promise<AccountRecord[]> {
+  const result = await apiGetRaw<AccountRecord[]>("/portfolio/accounts", { signal });
+  return result.data;
+}
+
+export async function fetchTransactions(signal?: AbortSignal): Promise<TransactionRecord[]> {
+  const params = new URLSearchParams({ limit: "1000" });
+  const result = await apiGetRaw<TransactionRecord[]>(
+    `/portfolio/transactions?${params.toString()}`,
+    { signal },
+  );
+  return result.data;
+}
+
+export async function fetchManualAssets(signal?: AbortSignal): Promise<ManualAssetRecord[]> {
+  const result = await apiGetRaw<ManualAssetRecord[]>("/portfolio/manual-assets", { signal });
+  return result.data;
+}
+
+export async function fetchManualAssetValuations(
+  manualAssetId: number,
+  signal?: AbortSignal,
+): Promise<ManualAssetValuation[]> {
+  const result = await apiGetRaw<ManualAssetValuation[]>(
+    `/portfolio/manual-assets/${manualAssetId}/valuations`,
+    { signal },
+  );
+  return result.data;
+}
+
+export async function fetchFxRates(signal?: AbortSignal): Promise<FxRate[]> {
+  const result = await apiGetRaw<FxRate[]>("/portfolio/fx-rates", { signal });
+  return result.data;
+}
+
+// ---------------------------------------------------------------------------
+// API operations
+// ---------------------------------------------------------------------------
+
+export async function createAccount(payload: AccountPayload): Promise<AccountRecord> {
+  const result = await apiPostRaw<AccountRecord>("/portfolio/accounts", payload);
+  return result.data;
+}
+
+export async function updateAccount(
+  accountId: number,
+  payload: Partial<AccountPayload>,
+): Promise<AccountRecord> {
+  const result = await apiPatchRaw<AccountRecord>(`/portfolio/accounts/${accountId}`, payload);
+  return result.data;
+}
+
+export async function deleteAccount(accountId: number): Promise<void> {
+  await apiDelete(`/portfolio/accounts/${accountId}`);
+}
+
+function duplicateQuery(allowDuplicate: boolean): string {
+  return allowDuplicate ? "?allow_duplicate=true" : "";
+}
+
+export async function createTransaction(
+  payload: TransactionPayload,
+  allowDuplicate = false,
+): Promise<TransactionRecord> {
+  const result = await apiPostRaw<TransactionRecord>(
+    `/portfolio/transactions${duplicateQuery(allowDuplicate)}`,
+    payload,
+  );
+  return result.data;
+}
+
+export async function updateTransaction(
+  transactionId: number,
+  payload: TransactionPayload,
+  allowDuplicate = false,
+): Promise<TransactionRecord> {
+  const result = await apiPutRaw<TransactionRecord>(
+    `/portfolio/transactions/${transactionId}${duplicateQuery(allowDuplicate)}`,
+    payload,
+  );
+  return result.data;
+}
+
+export async function deleteTransaction(transactionId: number): Promise<void> {
+  await apiDelete(`/portfolio/transactions/${transactionId}`);
+}
+
+export async function createManualAsset(payload: ManualAssetPayload): Promise<ManualAssetRecord> {
+  const result = await apiPostRaw<ManualAssetRecord>("/portfolio/manual-assets", payload);
+  return result.data;
+}
+
+export async function updateManualAsset(
+  manualAssetId: number,
+  payload: Partial<ManualAssetPayload>,
+): Promise<ManualAssetRecord> {
+  const result = await apiPatchRaw<ManualAssetRecord>(
+    `/portfolio/manual-assets/${manualAssetId}`,
+    payload,
+  );
+  return result.data;
+}
+
+export async function deleteManualAsset(manualAssetId: number): Promise<void> {
+  await apiDelete(`/portfolio/manual-assets/${manualAssetId}`);
+}
+
+export async function createManualAssetValuation(
+  manualAssetId: number,
+  payload: ManualAssetValuationPayload,
+): Promise<ManualAssetValuation> {
+  const result = await apiPostRaw<ManualAssetValuation>(
+    `/portfolio/manual-assets/${manualAssetId}/valuations`,
+    payload,
+  );
+  return result.data;
+}
+
+export async function createFxRate(payload: FxRatePayload): Promise<FxRateUpsertResponse> {
+  const result = await apiPostRaw<FxRateUpsertResponse>("/portfolio/fx-rates", payload);
+  return result.data;
+}
+
+export async function refreshFxRates(): Promise<FxRefreshResponse> {
+  const result = await apiPostRaw<FxRefreshResponse>("/portfolio/fx-rates/refresh");
+  return result.data;
+}
+
+// ---------------------------------------------------------------------------
+// Query hooks
+// ---------------------------------------------------------------------------
+
+export function usePortfolioOverview(displayCurrency: Currency) {
+  return useQuery({
+    queryKey: [...PORTFOLIO_QUERY_KEY, "overview", displayCurrency] as const,
+    queryFn: ({ signal }) => fetchPortfolioOverview(displayCurrency, signal),
+  });
+}
+
+export function usePortfolioAccounts() {
+  return useQuery({
+    queryKey: [...PORTFOLIO_QUERY_KEY, "accounts"] as const,
+    queryFn: ({ signal }) => fetchPortfolioAccounts(signal),
+  });
+}
+
+export function useTransactions() {
+  return useQuery({
+    queryKey: [...PORTFOLIO_QUERY_KEY, "transactions"] as const,
+    queryFn: ({ signal }) => fetchTransactions(signal),
+  });
+}
+
+export function useManualAssets() {
+  return useQuery({
+    queryKey: [...PORTFOLIO_QUERY_KEY, "manual-assets"] as const,
+    queryFn: ({ signal }) => fetchManualAssets(signal),
+  });
+}
+
+export function useManualAssetValuations(manualAssetId: number | null) {
+  return useQuery({
+    queryKey: [...PORTFOLIO_QUERY_KEY, "valuations", manualAssetId] as const,
+    queryFn: ({ signal }) => fetchManualAssetValuations(manualAssetId ?? 0, signal),
+    enabled: manualAssetId !== null,
+  });
+}
+
+export function useFxRates() {
+  return useQuery({
+    queryKey: [...PORTFOLIO_QUERY_KEY, "fx-rates"] as const,
+    queryFn: ({ signal }) => fetchFxRates(signal),
+  });
+}
+
+function useInvalidatePortfolio() {
+  const queryClient = useQueryClient();
+  return () => queryClient.invalidateQueries({ queryKey: PORTFOLIO_QUERY_KEY });
+}
+
+// ---------------------------------------------------------------------------
+// Mutation hooks
+// ---------------------------------------------------------------------------
+
+export function useCreateAccount() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: (payload: AccountPayload) => createAccount(payload),
+    onSuccess: () => invalidate(),
+  });
+}
+
+export function useUpdateAccount() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: ({ accountId, payload }: { accountId: number; payload: Partial<AccountPayload> }) =>
+      updateAccount(accountId, payload),
+    onSuccess: () => invalidate(),
+  });
+}
+
+export function useDeleteAccount() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: (accountId: number) => deleteAccount(accountId),
+    onSuccess: () => invalidate(),
+  });
+}
+
+export function useCreateTransaction() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: ({
+      payload,
+      allowDuplicate = false,
+    }: {
+      payload: TransactionPayload;
+      allowDuplicate?: boolean;
+    }) => createTransaction(payload, allowDuplicate),
+    onSuccess: () => invalidate(),
+  });
+}
+
+export function useUpdateTransaction() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: ({
+      transactionId,
+      payload,
+      allowDuplicate = false,
+    }: {
+      transactionId: number;
+      payload: TransactionPayload;
+      allowDuplicate?: boolean;
+    }) => updateTransaction(transactionId, payload, allowDuplicate),
+    onSuccess: () => invalidate(),
+  });
+}
+
+export function useDeleteTransaction() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: (transactionId: number) => deleteTransaction(transactionId),
+    onSuccess: () => invalidate(),
+  });
+}
+
+export function useCreateManualAsset() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: (payload: ManualAssetPayload) => createManualAsset(payload),
+    onSuccess: () => invalidate(),
+  });
+}
+
+export function useUpdateManualAsset() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: ({
+      manualAssetId,
+      payload,
+    }: {
+      manualAssetId: number;
+      payload: Partial<ManualAssetPayload>;
+    }) => updateManualAsset(manualAssetId, payload),
+    onSuccess: () => invalidate(),
+  });
+}
+
+export function useDeleteManualAsset() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: (manualAssetId: number) => deleteManualAsset(manualAssetId),
+    onSuccess: () => invalidate(),
+  });
+}
+
+export function useCreateManualAssetValuation() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: ({
+      manualAssetId,
+      payload,
+    }: {
+      manualAssetId: number;
+      payload: ManualAssetValuationPayload;
+    }) => createManualAssetValuation(manualAssetId, payload),
+    onSuccess: () => invalidate(),
+  });
+}
+
+export function useCreateFxRate() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: (payload: FxRatePayload) => createFxRate(payload),
+    onSuccess: () => invalidate(),
+  });
+}
+
+export function useRefreshFxRates() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: () => refreshFxRates(),
+    onSuccess: () => invalidate(),
+  });
+}

@@ -4,12 +4,17 @@ import { BackendStatusBadge } from "./components/BackendStatusBadge";
 import { BackendStatusCard } from "./components/BackendStatusCard";
 import { ChartWorkspace } from "./components/chart/ChartWorkspace";
 import { Dashboard } from "./components/dashboard/Dashboard";
+import { PortfolioPage } from "./components/portfolio/PortfolioPage";
 
 type Route =
   | { page: "dashboard" }
+  | { page: "portfolio" }
   | { page: "instrument"; instrumentId: number };
 
 function parseRoute(pathname: string): Route {
+  if (/^\/portfolio\/?$/.test(pathname)) {
+    return { page: "portfolio" };
+  }
   const match = /^\/instrument\/(\d+)\/?$/.exec(pathname);
   if (match?.[1]) {
     const instrumentId = Number(match[1]);
@@ -26,6 +31,7 @@ function isSameRoute(left: Route, right: Route): boolean {
   }
   return (
     left.page === "dashboard" ||
+    left.page === "portfolio" ||
     (right.page === "instrument" && left.instrumentId === right.instrumentId)
   );
 }
@@ -75,6 +81,32 @@ export function App() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
+            <nav aria-label="Ana gezinme" className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => navigate("/")}
+                aria-current={route.page === "dashboard" ? "page" : undefined}
+                className={`rounded-md px-3 py-1.5 text-sm font-medium ${
+                  route.page === "dashboard"
+                    ? "bg-slate-900 text-white"
+                    : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                Panel
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate("/portfolio")}
+                aria-current={route.page === "portfolio" ? "page" : undefined}
+                className={`rounded-md px-3 py-1.5 text-sm font-medium ${
+                  route.page === "portfolio"
+                    ? "bg-slate-900 text-white"
+                    : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                Portföy
+              </button>
+            </nav>
             <BackendStatusBadge
               isLoading={healthQuery.isLoading}
               isError={healthQuery.isError}
@@ -92,6 +124,8 @@ export function App() {
               navigate(`/instrument/${instrumentId}`);
             }}
           />
+        ) : route.page === "portfolio" ? (
+          <PortfolioPage />
         ) : (
           <ChartWorkspace
             key={route.instrumentId}

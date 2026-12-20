@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { makeDashboard } from "../test/dashboardFixtures";
+import { makeOverview } from "../test/portfolioFixtures";
 
 vi.mock("lightweight-charts", () => ({
   createChart: vi.fn(),
@@ -182,5 +183,41 @@ describe("MarketScope AI App", () => {
       expect(window.location.pathname).toBe("/");
     });
     expect(await screen.findByRole("heading", { name: "Yatırımcı Paneli" })).toBeInTheDocument();
+  });
+
+  it("navigates to the separate portfolio page from the header navigation", async () => {
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/dashboard")) {
+        return jsonResponse(makeDashboard());
+      }
+      if (url.startsWith("/api/portfolio?")) {
+        return jsonResponse(makeOverview());
+      }
+      if (url.startsWith("/api/portfolio/transactions")) {
+        return jsonResponse([]);
+      }
+      if (url.startsWith("/api/portfolio/manual-assets")) {
+        return jsonResponse([]);
+      }
+      if (url.startsWith("/api/portfolio/fx-rates")) {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/instruments")) {
+        return jsonResponse([]);
+      }
+      return healthFetchMock()(input);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderAppWithQueryClient();
+    await screen.findByRole("heading", { name: "Yatırımcı Paneli" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Portföy" }));
+    await waitFor(() => {
+      expect(window.location.pathname).toBe("/portfolio");
+    });
+    expect(await screen.findByRole("heading", { name: "Portföy Yönetimi" })).toBeInTheDocument();
+    expect(await screen.findByTestId("position-row-AAPL")).toBeInTheDocument();
   });
 });
