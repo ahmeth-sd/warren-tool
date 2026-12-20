@@ -19,6 +19,7 @@ MarketScope AI, tek kullanıcı için yerel bilgisayarda (`localhost`) çalışa
 6. Yapılandırılmış teknik analiz özeti (backend tarafından üretilen kompakt snapshot).
 7. Kullanıcının manuel talebiyle Gemini üzerinden Türkçe araştırma raporu üretimi.
 8. Üretilen raporların zaman damgası ve veri snapshot'ı ile arşivlenmesi ve yeniden görüntülenmesi.
+9. Çok para birimli portföy yönetimi (M8): hesap ve işlem defteri (alış/satış/transfer/para yatırma-çekme/ücret/temettü), ağırlıklı ortalama maliyet, fiyat ve kur etkisi ayrıştırmalı gerçekleşmiş/gerçekleşmemiş K/Z, manuel varlık ve salt-eklemeli değerleme geçmişi, güncel/geçmiş döviz kurlarının ayrı tutulması, eksik fiyat/kur için tahmin yerine açık uyarı.
 
 ## 4. Başlangıç Enstrüman Kataloğu
 
@@ -44,3 +45,4 @@ Ticker tek başına benzersiz değildir; aynı sembol farklı borsalarda ve para
 2. `1d` / `1wk` mum grafiğini, indikatörleri ve otomatik destek/direnç bölgelerini inceler; gerekirse veriyi manuel yeniler (M6 ile 12 provider-native timeframe kullanılabilir).
 3. Sağ panelde Python tarafından hesaplanmış sayısal teknik özeti görür.
 4. İsterse **"AI Raporu Oluştur"** ile mevcut doğrulanmış snapshot üzerinden Türkçe analiz raporu alır; önceki raporları arşivden karşılaştırır.
+5. **Portföy** sayfasında hesaplarını ve işlem defterini (alış/satış, transfer, para yatırma/çekme, ücret, temettü) yönetir; çok para birimli pozisyonları, manuel varlıkları (altın, PPF vb.) ve değerleme geçmişini kaydeder; gerçekleşmiş/gerçekleşmemiş K/Z'yi fiyat ve kur etkisiyle ayrıştırılmış, eksik veriler tahmin edilmeden görüntüler.

@@ -1,4 +1,4 @@
-# MarketScope AI — Geliştirme Yol Haritası (M0–M7)
+# MarketScope AI - Geliştirme Yol Haritası (M0-M8)
 
 Her milestone kendi içinde test edilebilir ve bağımsızdır. Kullanıcı onayı olmadan bir sonraki milestone'a geçilmez.
 
@@ -122,6 +122,19 @@ Her milestone kendi içinde test edilebilir ve bağımsızdır. Kullanıcı onay
   - Gerçek AAPL kabul testi: günlük ve haftalık verinin birlikte kullanıldığı, kısa vadeli zayıflığın haftalık trendden ayrıldığı, senaryoların gerçek seviyelerle anlamlı farklılaştığı ve uydurma hacim/hedef içermediği doğrulanır.
 - **Kabul Kriterleri:** Backend unit/API testleri ve frontend testleri yeşil; eski v1 raporlar açılabilir; aynı girdide reuse, değişen snapshot/sürüm/modelde yeni hash; gerçek rapor çıktısı tüm doğrulamalardan geçer; lint/typecheck/build temiz.
 - **Test Gereksinimleri:** Günlük+haftalık birleşik payload/rapor, yetersiz haftalık veri, stale/eksik bar dışlama, destek/direnç ve SMA uzaklıkları, senaryo seviye tutarlılığı, uydurma değer reddi, şema doğrulaması, cache hash değişimi, eski rapor okunabilirliği ve reuse testleri (mock/fake provider ile).
+
+---
+
+## M8 – Portföy Yönetimi (Çok Para Birimli İşlem Defteri) ✅ Tamamlandı
+- **Amaç:** İşlem defterine dayalı çok para birimli portföy takibi; hesaplar, işlemler, ağırlıklı ortalama maliyet, fiyat/kur ayrıştırmalı gerçekleşmiş/gerçekleşmemiş K/Z, manuel varlıklar ve eksik veriyi tahmin etmeyen değerleme.
+- **Kapsam ve Görevler:**
+  - `0005_portfolio_ledger` eklemeli migration'ı (`portfolio_accounts`, `portfolio_transactions`, `manual_assets`, `manual_asset_valuations`, `fx_rates`; `ScaledDecimal` BigInteger depolama; FK/CHECK/index; geçici DB'de tur testi; kullanıcı DB'sine uygulanmadı) — [D-021](DECISIONS.md#d-021-m8-portföy-defteri-ağırlıklı-ortalama-maliyet-ve-çok-para-birimli-değerleme-mimarisi).
+  - Backend servis/hesaplayıcı: `BUY/SELL/DEPOSIT/WITHDRAWAL/FEE/DIVIDEND/TRANSFER`, pozitif miktar/fiyat, SELL≤pozisyon, para birimi/hesap tutarlılığı, geçmiş tarihli işlemlerde kronolojik yeniden oynatma, düzenleme/silmede yeniden doğrulama, SHA-256 parmak izi + `allow_duplicate` onayı, transfer net-sıfır; alış ücreti maliyete eklenir, fiyat/kur etkisi ayrı; işlem anı kuru değişmez; eksik kur/fiyat `null` + uyarı.
+  - Manuel varlıklar: kullanıcı tanımlı varlık, salt-eklemeli değerleme geçmişi (`source=manual`), piyasa verisine zorlanmaz.
+  - API: `/api/portfolio` özet + hesap/işlem/manuel varlık/değerleme/kur uçları, kur yenileme; Pydantic `DecimalJSON` taşıması.
+  - Frontend: `/portfolio` ayrı sayfası ve gezinme; özet kartları, varlık/para birimi dağılım çubukları, pozisyon tablosu, hesap yönetimi, işlem ekleme/düzenleme/silme + geçmiş, manuel varlık/değerleme yönetimi, kur yönetimi; Türkçe yükleme/boş/eksik veri/hata durumları; `tr-TR` tutar/yüzde formatı ve K/Z renk ayrımı.
+- **Kabul Kriterleri:** Backend `ruff check`/`ruff format --check` ve `pytest` (420 test) yeşil; frontend `typecheck`/`lint`/`vitest` (79 test)/`build` yeşil; kullanıcı DB'si ve `.env` değişmemiş; migration yalnız geçici DB'de doğrulanmış.
+- **Test Gereksinimleri:** Hesaplayıcı birim testleri (ağırlıklı ortalama maliyet, kısmi satış, fiyat/kur ayrımı, transfer net-sıfır, geçmiş tarihli işlem, eksik fiyat/kur, manuel değerleme), API entegrasyon testleri (CRUD, doğrulamalar, mükerrer/`allow_duplicate`, silme sonrası yeniden doğrulama, kur yenileme), migration tur testi ve frontend yükleme/boş/CRUD/pozisyon tablosu/hata/format testleri.
 
 ---
 
