@@ -1,25 +1,24 @@
-# MarketScope AI — Agent Kuralları
+# MarketScope AI — Ajan Kuralları
 
-Bu dosya her görevde otomatik yüklenir. Kısa tutulmuştur; ayrıntılar `docs/` altındadır.
+MarketScope AI: local-first kişisel yatırım araştırma ve teknik analiz uygulaması (Python/FastAPI + SQLite; React/TS/Vite; Gemini).
 
-## 1. Görev Başlangıcı
-1. Her görevden önce [STATUS.md](docs/STATUS.md) ve yalnızca ilgili doküman/kaynak dosyaları oku.
-2. Görev kapsamı dışına çıkma; ilgisiz klasör ve dosyaları gereksiz yere yeniden tarama.
-3. Onaylanmış kararları ([DECISIONS.md](docs/DECISIONS.md)) yeni bir çelişki yoksa tekrar tartışma.
+## Oturum ve Token
+Yeni bir oturumda varsayılan olarak tüm kod tabanını keşfetme. Önce STATUS.md ve ROADMAP.md üzerinden mevcut durumu belirle. Yalnızca görevle ilgili dosyaları hedefli olarak incele. Kullanıcı açıkça kapsamlı audit istemedikçe bütün projeyi tarama.
 
-## 2. Mimari ve Güvenlik Sınırları
-- **Matematik Python'da:** İndikatör ve destek/direnç hesaplamaları yalnızca backend'de deterministik yapılır; frontend veya LLM hesaplama yapmaz.
-- **LLM Sınırı:** Gemini yalnızca doğrulanmış kompakt analiz snapshot'ını yorumlar; olmayan fiyat veya seviye uyduramaz.
-- **Enstrüman Kimliği:** Ticker tek başına yeterli değildir; `(symbol, exchange, currency)` ve doğrulanmış `provider_symbol` birlikte kullanılır.
-- **Gizlilik:** `.env`, API anahtarları, secret'lar veya kişisel hesap/bakiye bilgileri asla koda, loga, LLM promptuna veya Git'e yazılmaz.
-- **Veri Doğruluğu:** Hatalı/eksik OHLCV verisi sessizce kabul edilmez; veri kaynağı ve zaman damgası izlenebilir tutulur.
+- İlgisizken tarama: `.venv`, `venv`, `node_modules`, `dist`, `build`, `.pytest_cache`, `.mypy_cache`, `__pycache__`, coverage, `*.db*`, yedek, log, büyük OHLCV/data. Recursive listeleme yapma.
+- Büyük dosyayı baştan sona okuma; grep ve hedefli satır aralığı kullan, aynı dosyayı tekrar okuma. Önce modül yapısını keşfet. Test çıktısında yalnız hata/özet ver.
+- Komutlar: `/start`, `/milestone <hedef>`, `/audit`, `/finish` (`.opencode/commands/`).
 
-## 3. Araç ve Dokümantasyon Politikası
-- Güncel kütüphane API'si (`lightweight-charts` 5.x, `google-genai` vb.) gerektiğinde Context7'yi [AI_TOOLS.md](docs/AI_TOOLS.md) kurallarına göre kullan; basit görevlerde çağırma.
-- Çalışma düzeni ayrıntıları için [AI_WORKFLOW.md](docs/AI_WORKFLOW.md) kurallarını izle.
+## Yığın, Mimari ve Güvenlik
+- **Stack:** Python 3.12+/`uv`/FastAPI/SQLAlchemy/Alembic/SQLite WAL, `yfinance`, `google-genai`; Vite/React/TS/Tailwind/Lightweight Charts 5.x/Vitest.
+- **Sınırlar:** İndikatör ve destek/direnç yalnız backend'de deterministik hesaplanır (frontend/LLM hesaplamaz); Gemini yalnız doğrulanmış kompakt snapshot'ı yorumlar, sync AI tetiklemez; enstrüman `(symbol, exchange, currency)` + doğrulanmış `provider_symbol`; bozuk/eksik OHLCV sessizce kabul edilmez, `4h`/resampling yok; `.env`, API anahtarı, secret ve kişisel hesap/bakiye koda, loga, LLM promptuna veya Git'e yazılmaz.
+- **Kullanıcı DB'si:** `backend/data/marketscope.db` ve `backups/` git dışıdır; silme/üzerine yazma/migration öncesi kullanıcı onayı + `app.db.backup` ve `PRAGMA integrity_check` şarttır; testler izole/geçici DB kullanır, eski rapor/veriler silinmez.
 
-## 4. Görev Tamamlama ve Kalite Kapısı
-1. İlgili testleri (`pytest` / `vitest`) ve lint/tip kontrollerini (`ruff` / `tsc`) çalıştırıp yeşil olduğunu doğrula.
-2. Yeni mimari/ürün kararı alındıysa [DECISIONS.md](docs/DECISIONS.md) dosyasına ekle.
-3. İş bitiminde [STATUS.md](docs/STATUS.md) dosyasını güncelle.
-4. Değişen dosyaları ve gerçek test sonuçlarını özetle; kullanıcı onayı olmadan sonraki göreve veya milestone'a geçme.
+## Çalışma, Test ve Git
+- Kapsam dışına çıkma; mevcut mimari/desene uy, kullanıcı değişikliklerini koru. Onaylı kararları (`docs/DECISIONS.md`) yeni çelişki yoksa tartışma; kullanıcı onayı olmadan sonraki göreve/milestone'a geçme.
+- API'si belirsiz kütüphanelerde (`lightweight-charts` 5.x, `google-genai` vb.) Context7'yi `docs/AI_TOOLS.md`'ye göre kullan; basit işte çağırma.
+- **Doğrulama:** backend `uv run ruff check .` + `uv run pytest`; frontend `npx tsc --noEmit`, lint, `npm test` (gerekirse build). Test atlama/gevşetme yok; gerçek sonuçları raporla, başarısızı başarılı gösterme.
+- Yeni karar `docs/DECISIONS.md`; iş bitimi `docs/STATUS.md`. **Commit/push yapma** (kullanıcı istemedikçe); değişen dosyaları, test sonuçlarını ve gerekliyse commit önerisini raporla.
+
+## Dokümantasyon
+`docs/`: `STATUS.md` (güncel durum), `ROADMAP.md` (milestone), `ARCHITECTURE.md`, `PRODUCT_BRIEF.md`, `DECISIONS.md` (ADR), `AI_WORKFLOW.md`, `AI_TOOLS.md`, `M7_PLAN.md`. Ayrıntıları gerektiğinde hedefli oku; bu dosyaya kopyalama.
