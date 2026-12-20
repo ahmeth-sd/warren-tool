@@ -11,7 +11,7 @@ MarketScope AI, tek kullanıcı için yerel bilgisayarda (`localhost`) çalışa
 - **Kişisel Veri Sınırı:** AI promptlarına API anahtarı veya kişisel broker/bakiye bilgisi gönderilmez.
 
 ## 3. MVP Özellikleri
-1. Çoklu borsa/para birimi duyarlı enstrüman yönetimi ve takip listesi (watchlist).
+1. Çoklu borsa/para birimi duyarlı enstrüman yönetimi ve takip listesi (watchlist); günlük/haftalık trend, RSI, SMA ilişkisi, destek/direnç ve veri tazeliğini tek panelde özetleyen yatırımcı panosu (arama/filtre/sıralama, ekleme/çıkarma/sıralama, manuel ve toplu veri yenileme).
 2. Sağlayıcıdan tarihsel OHLCV çekme, doğrulama, yerel SQLite'ta önbellekleme ve manuel yenileme.
 3. Günlük (`1d`) ve haftalık (`1wk`) zaman aralıklarında TradingView Lightweight Charts 5.x ile interaktif mum grafikleri.
 4. Teknik indikatörler: SMA, EMA, RSI, MACD, Bollinger Bands, ATR.
@@ -40,7 +40,7 @@ Ticker tek başına benzersiz değildir; aynı sembol farklı borsalarda ve para
 > **Kural:** Hiçbir sağlayıcı sembolü M1 aşamasında metadata ve tarihsel veriyle doğrulanmadan aktif senkronizasyona açılmayacaktır (bkz. [D-005](DECISIONS.md#d-005-vwce-ve-enstrüman-sembol-eşlemesi)).
 
 ## 5. Tipik Kullanıcı Akışı
-1. Takip listesinden enstrüman seçer (veya yeni enstrüman arayıp doğrulanmış borsa/para birimi ile ekler).
-2. `1d` / `1wk` mum grafiğini, indikatörleri ve otomatik destek/direnç bölgelerini inceler; gerekirse veriyi manuel yeniler.
+1. Yatırımcı panelinde takip listesini inceler; enstrüman ekler/çıkarır/sıralar, verileri manuel veya toplu yeniler ve bir enstrümanın grafik detayına geçer.
+2. `1d` / `1wk` mum grafiğini, indikatörleri ve otomatik destek/direnç bölgelerini inceler; gerekirse veriyi manuel yeniler (M6 ile 12 provider-native timeframe kullanılabilir).
 3. Sağ panelde Python tarafından hesaplanmış sayısal teknik özeti görür.
 4. İsterse **"AI Raporu Oluştur"** ile mevcut doğrulanmış snapshot üzerinden Türkçe analiz raporu alır; önceki raporları arşivden karşılaştırır.

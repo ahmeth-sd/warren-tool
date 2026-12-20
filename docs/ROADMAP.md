@@ -1,4 +1,4 @@
-# MarketScope AI — Geliştirme Yol Haritası (M0–M5)
+# MarketScope AI — Geliştirme Yol Haritası (M0–M7)
 
 Her milestone kendi içinde test edilebilir ve bağımsızdır. Kullanıcı onayı olmadan bir sonraki milestone'a geçilmez.
 
@@ -122,3 +122,15 @@ Her milestone kendi içinde test edilebilir ve bağımsızdır. Kullanıcı onay
   - Gerçek AAPL kabul testi: günlük ve haftalık verinin birlikte kullanıldığı, kısa vadeli zayıflığın haftalık trendden ayrıldığı, senaryoların gerçek seviyelerle anlamlı farklılaştığı ve uydurma hacim/hedef içermediği doğrulanır.
 - **Kabul Kriterleri:** Backend unit/API testleri ve frontend testleri yeşil; eski v1 raporlar açılabilir; aynı girdide reuse, değişen snapshot/sürüm/modelde yeni hash; gerçek rapor çıktısı tüm doğrulamalardan geçer; lint/typecheck/build temiz.
 - **Test Gereksinimleri:** Günlük+haftalık birleşik payload/rapor, yetersiz haftalık veri, stale/eksik bar dışlama, destek/direnç ve SMA uzaklıkları, senaryo seviye tutarlılığı, uydurma değer reddi, şema doğrulaması, cache hash değişimi, eski rapor okunabilirliği ve reuse testleri (mock/fake provider ile).
+
+---
+
+## M7 – Watchlist ve Yatırımcı Paneli ✅ Tamamlandı
+- **Amaç:** Tek enstrümanlık grafik çalışma alanını, tüm izleme listesini tek toplu istekle yatırımcı bakışıyla sunan, güvenli senkronizasyon ve manuel AI raporu erişimi sağlayan bir panele dönüştürmek; mevcut M1–M6/M4.1 sözleşmelerini korumak.
+- **Kapsam ve Görevler:**
+  - Watchlist CRUD API'si (`GET/POST /api/watchlist`, `DELETE /api/watchlist/{instrument_id}`, atomik `PATCH /api/watchlist/reorder`, `GET /api/watchlist/search?q=`); mükerrer ekleme engeli, veri silmeyen çıkarma — [D-020](DECISIONS.md#d-020-m7-watchlist-ve-yatırımcı-paneli-mimarisi).
+  - Tek toplu `GET /api/dashboard` ucu: sabit sorgu sayısı (N+1 yok), günlük/haftalık M6 tamamlanmış bar snapshot'ları, backend trend/tazelik sınıflandırması, v1/v2 AI rapor metaları, provider/Gemini çağrısı yok.
+  - `POST /api/dashboard/sync` ile sıralı, ID tekilleştiren, enstrüman başına hatayı izole eden toplu senkronizasyon; mevcut tek enstrüman sync ucu korunur.
+  - Frontend: `/` Yatırımcı Paneli (özet, aranabilir/filtrelenebilir/sıralanabilir tablo, ekleme/kaldırma/sıralama, tek/toplu sync, manuel AI raporu), `/instrument/:id` mevcut grafik çalışma alanı (M6 12 timeframe korunur), Türkçe yükleme/boş/hata/kısmi hata durumları.
+- **Kabul Kriterleri:** Watchlist'ten çıkarma enstrüman/OHLCV verisini silmez; dashboard açılışı sağlayıcı veya AI çağrısı yapmaz; toplu sync kısmi hatada diğer enstrümanları tamamlar; frontend'de indikatör hesabı yapılmaz; backend/frontend test, lint, tip ve build kontrolleri yeşildir.
+- **Test Gereksinimleri:** Watchlist CRUD/kenar durumları, dashboard sorgu sayısı/trend/tazelik/v1-v2 rapor/kısmi hata, toplu sync başarı ve izolasyon, frontend panel özet/tablo/arama/filtre/sıralama/ekleme-kaldırma/sync/AI raporu/rota testleri.
