@@ -41,7 +41,7 @@ function extractDetail(payload: unknown): string | undefined {
  */
 export async function apiGetRaw<T>(
   path: string,
-  options?: { signal?: AbortSignal; acceptedStatuses?: readonly number[] },
+  options?: { signal?: AbortSignal; acceptedStatuses?: readonly number[]; allowNull?: boolean },
 ): Promise<ApiJsonResult<T>> {
   const url = buildApiUrl(path);
   let response: Response;
@@ -76,7 +76,7 @@ export async function apiGetRaw<T>(
     );
   }
 
-  if (payload === null) {
+  if (payload === null && !options?.allowNull) {
     throw new ApiError("Sunucudan geçerli JSON yanıtı alınamadı.", response.status);
   }
 

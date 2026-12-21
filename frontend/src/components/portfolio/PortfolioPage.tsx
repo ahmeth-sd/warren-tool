@@ -18,7 +18,11 @@ import { PositionsTable } from "./PositionsTable";
 import { TransactionsPanel } from "./TransactionsPanel";
 import { CURRENCY_LABELS, portfolioWarningLabel } from "./portfolioFormat";
 
-export function PortfolioPage() {
+interface PortfolioPageProps {
+  onOpenInvestor?: () => void;
+}
+
+export function PortfolioPage({ onOpenInvestor }: PortfolioPageProps = {}) {
   const [displayCurrency, setDisplayCurrency] = useState<Currency>("TRY");
   const [selectedManualAssetId, setSelectedManualAssetId] = useState<number | null>(null);
 
@@ -47,6 +51,15 @@ export function PortfolioPage() {
             ağırlıklı ortalama maliyet yöntemiyle hesaplanır; manuel varlıklar piyasa verisine
             zorlanmaz.
           </p>
+          {onOpenInvestor ? (
+            <button
+              type="button"
+              onClick={onOpenInvestor}
+              className="mt-2 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+            >
+              Yatırımcı profili ve karar günlüğü sayfasına git →
+            </button>
+          ) : null}
         </div>
         <div className="text-right">
           <label

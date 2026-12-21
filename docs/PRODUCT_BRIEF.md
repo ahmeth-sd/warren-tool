@@ -4,11 +4,11 @@
 MarketScope AI, tek kullanıcı için yerel bilgisayarda (`localhost`) çalışan, **local-first** bir yatırım araştırma ve teknik analiz uygulamasıdır. Küresel hisse senetleri ve ETF'lerin tarihsel fiyat verilerini saklar, deterministik teknik analiz üretir ve bu doğrulanmış analiz verisini Gemini API aracılığıyla anlaşılır Türkçe araştırma raporlarına dönüştürür.
 
 ## 2. Temel İlkeler
-- **Kapsam Dışı Olanlar:** Otomatik alım-satım, emir iletimi, broker entegrasyonu, bulut backend, çoklu kullanıcı yönetimi, canlı WebSocket fiyat akışı ve yatırım tavsiyesi/getiri vaadi **yoktur**.
+- **Kapsam Dışı Olanlar:** Otomatik alım-satım, emir iletimi, broker entegrasyonu, bulut backend, çoklu kullanıcı yönetimi, canlı WebSocket fiyat akışı, yatırım tavsiyesi/uygunluk skoru/getiri vaadi ve otomatik AI tetikleme **yoktur**.
 - **Dil:** Kullanıcı arayüzü ve yapay zekâ raporları **Türkçe**dir.
 - **Veri Tazeliği:** Gün sonu (EOD) ve gecikmeli piyasa verileri yeterlidir.
 - **Deterministik Analiz + Güvenilir AI:** Hesaplamalar Python'da yapılır; LLM yalnızca doğrulanmış sayısal özeti yorumlar, fiyat veya seviye uydurmaz.
-- **Kişisel Veri Sınırı:** AI promptlarına API anahtarı veya kişisel broker/bakiye bilgisi gönderilmez.
+- **Kişisel Veri Sınırı:** Varsayılan olarak AI promptlarına API anahtarı veya kişisel broker/bakiye bilgisi gönderilmez. Tek istisna, M9.2'nin her istekte kullanıcı önizlemesi ve açık onayı zorunlu, veri-minimizasyonlu portföy + yatırımcı profili değerlendirmesidir (bkz. [D-026](DECISIONS.md#d-026-m92-onaylı-veri-minimizasyonlu-portföy--profil-ai-değerlendirmesi-onaylandı-uygulanmadı)): varsayılan olarak yalnız dağılım oranları/getiri yüzdeleri ve yapılandırılmış alanlar gönderilir; mutlak tutarlar ve serbest metinler yalnızca kullanıcı seçerse eklenir; hesap/broker adları, işlem notları ve ham işlem defteri her zaman hariçtir.
 
 ## 3. MVP Özellikleri
 1. Çoklu borsa/para birimi duyarlı enstrüman yönetimi ve takip listesi (watchlist); günlük/haftalık trend, RSI, SMA ilişkisi, destek/direnç ve veri tazeliğini tek panelde özetleyen yatırımcı panosu (arama/filtre/sıralama, ekleme/çıkarma/sıralama, manuel ve toplu veri yenileme).
@@ -20,6 +20,8 @@ MarketScope AI, tek kullanıcı için yerel bilgisayarda (`localhost`) çalışa
 7. Kullanıcının manuel talebiyle Gemini üzerinden Türkçe araştırma raporu üretimi.
 8. Üretilen raporların zaman damgası ve veri snapshot'ı ile arşivlenmesi ve yeniden görüntülenmesi.
 9. Çok para birimli portföy yönetimi (M8): hesap ve işlem defteri (alış/satış/transfer/para yatırma-çekme/ücret/temettü), ağırlıklı ortalama maliyet, fiyat ve kur etkisi ayrıştırmalı gerçekleşmiş/gerçekleşmemiş K/Z, manuel varlık ve salt-eklemeli değerleme geçmişi, güncel/geçmiş döviz kurlarının ayrı tutulması, eksik fiyat/kur için tahmin yerine açık uyarı.
+10. Yatırımcı profili ve karar günlüğü (M9.1): beş alanlı profil (risk toleransı, yatırım ufku, likidite ihtiyacı, hedefler, kısıtlar) ve salt-eklemeli revizyon geçmişi; alım anında, sonrasında veya görüş değiştiğinde eklenebilen opsiyonel karar günlüğü (gerekçe, beklenti, opsiyonel gözden geçirme tarihi, açık/kapalı durumu, revizyon geçmişi); yalnızca `/investor` sayfasında gösterilen, hedef bazlı deterministik bağlamsal sorular (tek seferde en fazla bir soru; 7 gün erteleme veya koşul değişene kadar reddetme; kapatma anahtarı).
+11. Portföy ve yatırımcı profili bağlamlı AI değerlendirmesi (M9.2, planlandı): yalnızca kullanıcının açık onayıyla ve önizlemede gördüğü minimize edilmiş bağlamla çalışan, tavsiye vermeyen ayrı değerlendirme raporu; onaylanan payload ve rapor arşivlenir, kullanıcı kaydı silebilir.
 
 ## 4. Başlangıç Enstrüman Kataloğu
 
@@ -46,3 +48,4 @@ Ticker tek başına benzersiz değildir; aynı sembol farklı borsalarda ve para
 3. Sağ panelde Python tarafından hesaplanmış sayısal teknik özeti görür.
 4. İsterse **"AI Raporu Oluştur"** ile mevcut doğrulanmış snapshot üzerinden Türkçe analiz raporu alır; önceki raporları arşivden karşılaştırır.
 5. **Portföy** sayfasında hesaplarını ve işlem defterini (alış/satış, transfer, para yatırma/çekme, ücret, temettü) yönetir; çok para birimli pozisyonları, manuel varlıkları (altın, PPF vb.) ve değerleme geçmişini kaydeder; gerçekleşmiş/gerçekleşmemiş K/Z'yi fiyat ve kur etkisiyle ayrıştırılmış, eksik veriler tahmin edilmeden görüntüler.
+6. **Yatırımcı** sayfasında profilini düzenleyebilir ya da kısa bir öz-değerlendirme ile güncelleyebilir, istediği kararların gerekçe ve beklentilerini revizyon geçmişiyle kaydedebilir; yalnızca bu sayfada gösterilen bağlamsal bir soruyu yanıtlayabilir, 7 gün erteleyebilir, koşul değişene kadar reddedebilir veya tüm soruları kapatabilir. M9.2 ile istediğinde önizleyip açıkça onayladığı minimize edilmiş portföy/profil bağlamıyla AI değerlendirmesi alabilir.

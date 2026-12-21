@@ -59,14 +59,19 @@ def test_full_schema_upgrade_and_downgrade(
         assert set(inspect(engine).get_table_names()) == {
             "ai_reports",
             "alembic_version",
+            "decision_entries",
+            "decision_revisions",
             "fx_rates",
             "instrument_provider_mappings",
             "instruments",
+            "investor_profile_revisions",
+            "investor_settings",
             "manual_asset_valuations",
             "manual_assets",
             "ohlcv_bars",
             "portfolio_accounts",
             "portfolio_transactions",
+            "prompt_dismissals",
             "sync_states",
             "watchlist_items",
         }
@@ -74,7 +79,7 @@ def test_full_schema_upgrade_and_downgrade(
             version = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert version == "0005_portfolio_ledger"
+        assert version == "0006_investor_memory"
     finally:
         engine.dispose()
 
@@ -257,6 +262,111 @@ def test_0005_portfolio_migration_round_trip_preserves_existing_data(
         with engine.connect() as connection:
             symbols = connection.execute(text("SELECT symbol FROM instruments")).all()
         assert symbols == [("AAPL",)]
+    finally:
+        engine.dispose()
+
+
+def test_0006_investor_migration_round_trip_preserves_m8_data(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0005_portfolio_ledger")
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO instruments "
+                    "(id, symbol, exchange, currency, asset_type, name, timezone, is_active) "
+                    "VALUES (1, 'AAPL', 'NASDAQ', 'USD', 'equity', 'Apple Inc.', "
+                    "'America/New_York', 1)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_accounts "
+                    "(id, name, broker, currency, account_type, is_active) "
+                    "VALUES (1, 'Ana Hesap', NULL, 'USD', 'broker', 1)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, note, fingerprint) "
+                    "VALUES (1, 1, 'BUY', '2026-06-01 10:00:00', 100000000, 10000000000, "
+                    "0, 'USD', 1, 1, 'seed', 'fp-1')"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "head")
+
+    engine = _create_engine(url)
+    try:
+        tables = set(inspect(engine).get_table_names())
+        assert {
+            "investor_profile_revisions",
+            "decision_entries",
+            "decision_revisions",
+            "investor_settings",
+            "prompt_dismissals",
+        }.issubset(tables)
+        with engine.connect() as connection:
+            count = connection.execute(
+                text("SELECT COUNT(*) FROM portfolio_transactions")
+            ).scalar_one()
+            symbols = connection.execute(text("SELECT symbol FROM instruments")).all()
+            triggers = connection.execute(
+                text(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'trigger' AND name = 'trg_decision_entries_no_reopen'"
+                )
+            ).all()
+        assert count == 1
+        assert symbols == [("AAPL",)]
+        assert triggers == [("trg_decision_entries_no_reopen",)]
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, "0005_portfolio_ledger")
+
+    engine = _create_engine(url)
+    try:
+        tables = set(inspect(engine).get_table_names())
+        assert "investor_profile_revisions" not in tables
+        assert "decision_entries" not in tables
+        assert "decision_revisions" not in tables
+        assert "investor_settings" not in tables
+        assert "prompt_dismissals" not in tables
+        with engine.connect() as connection:
+            count = connection.execute(
+                text("SELECT COUNT(*) FROM portfolio_transactions")
+            ).scalar_one()
+            symbols = connection.execute(text("SELECT symbol FROM instruments")).all()
+            triggers = connection.execute(
+                text("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+            ).all()
+        assert count == 1
+        assert symbols == [("AAPL",)]
+        assert triggers == []
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            count = connection.execute(
+                text("SELECT COUNT(*) FROM portfolio_transactions")
+            ).scalar_one()
+        assert version == "0006_investor_memory"
+        assert count == 1
     finally:
         engine.dispose()
 

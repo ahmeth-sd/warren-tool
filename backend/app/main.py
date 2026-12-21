@@ -15,6 +15,7 @@ from app.api.routes.chart import router as chart_router
 from app.api.routes.dashboard import router as dashboard_router
 from app.api.routes.health import router as health_router
 from app.api.routes.instruments import router as instruments_router
+from app.api.routes.investor import router as investor_router
 from app.api.routes.portfolio import router as portfolio_router
 from app.api.routes.watchlist import router as watchlist_router
 from app.core.config import Settings, get_settings
@@ -89,6 +90,7 @@ def create_app(
     application.include_router(watchlist_router, prefix="/api")
     application.include_router(dashboard_router, prefix="/api")
     application.include_router(portfolio_router, prefix="/api")
+    application.include_router(investor_router, prefix="/api")
     return application
 
 

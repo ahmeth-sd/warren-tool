@@ -206,6 +206,24 @@ describe("MarketScope AI App", () => {
       if (url.endsWith("/instruments")) {
         return jsonResponse([]);
       }
+      if (url.endsWith("/api/investor/profile")) {
+        return jsonResponse(null);
+      }
+      if (url.endsWith("/api/investor/profile/revisions")) {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/api/investor/decisions")) {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/api/investor/prompts")) {
+        return jsonResponse(null);
+      }
+      if (url.endsWith("/api/investor/preferences")) {
+        return jsonResponse({ contextual_prompts_enabled: true });
+      }
+      if (url.endsWith("/api/portfolio/manual-assets")) {
+        return jsonResponse([]);
+      }
       return healthFetchMock()(input);
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -219,5 +237,56 @@ describe("MarketScope AI App", () => {
     });
     expect(await screen.findByRole("heading", { name: "Portföy Yönetimi" })).toBeInTheDocument();
     expect(await screen.findByTestId("position-row-AAPL")).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Yatırımcı profili ve karar günlüğü sayfasına git →" }),
+    );
+    await waitFor(() => {
+      expect(window.location.pathname).toBe("/investor");
+    });
+    expect(
+      await screen.findByRole("heading", { name: "Yatırımcı Hafızası" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByTestId("profile-empty-state")).toBeInTheDocument();
+  });
+
+  it("navigates to the investor page from the header navigation", async () => {
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/investor/profile")) {
+        return jsonResponse(null);
+      }
+      if (url.endsWith("/api/investor/profile/revisions")) {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/api/investor/decisions")) {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/api/investor/prompts")) {
+        return jsonResponse(null);
+      }
+      if (url.endsWith("/api/investor/preferences")) {
+        return jsonResponse({ contextual_prompts_enabled: true });
+      }
+      if (url.endsWith("/instruments")) {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/api/portfolio/manual-assets")) {
+        return jsonResponse([]);
+      }
+      return healthFetchMock()(input);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderAppWithQueryClient();
+    await screen.findByRole("heading", { name: "Yatırımcı Paneli" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Yatırımcı" }));
+    await waitFor(() => {
+      expect(window.location.pathname).toBe("/investor");
+    });
+    expect(
+      await screen.findByRole("heading", { name: "Yatırımcı Hafızası" }),
+    ).toBeInTheDocument();
   });
 });

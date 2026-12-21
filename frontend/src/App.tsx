@@ -4,16 +4,21 @@ import { BackendStatusBadge } from "./components/BackendStatusBadge";
 import { BackendStatusCard } from "./components/BackendStatusCard";
 import { ChartWorkspace } from "./components/chart/ChartWorkspace";
 import { Dashboard } from "./components/dashboard/Dashboard";
+import { InvestorPage } from "./components/investor/InvestorPage";
 import { PortfolioPage } from "./components/portfolio/PortfolioPage";
 
 type Route =
   | { page: "dashboard" }
   | { page: "portfolio" }
+  | { page: "investor" }
   | { page: "instrument"; instrumentId: number };
 
 function parseRoute(pathname: string): Route {
   if (/^\/portfolio\/?$/.test(pathname)) {
     return { page: "portfolio" };
+  }
+  if (/^\/investor\/?$/.test(pathname)) {
+    return { page: "investor" };
   }
   const match = /^\/instrument\/(\d+)\/?$/.exec(pathname);
   if (match?.[1]) {
@@ -32,6 +37,7 @@ function isSameRoute(left: Route, right: Route): boolean {
   return (
     left.page === "dashboard" ||
     left.page === "portfolio" ||
+    left.page === "investor" ||
     (right.page === "instrument" && left.instrumentId === right.instrumentId)
   );
 }
@@ -106,6 +112,18 @@ export function App() {
               >
                 Portföy
               </button>
+              <button
+                type="button"
+                onClick={() => navigate("/investor")}
+                aria-current={route.page === "investor" ? "page" : undefined}
+                className={`rounded-md px-3 py-1.5 text-sm font-medium ${
+                  route.page === "investor"
+                    ? "bg-slate-900 text-white"
+                    : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                Yatırımcı
+              </button>
             </nav>
             <BackendStatusBadge
               isLoading={healthQuery.isLoading}
@@ -125,7 +143,9 @@ export function App() {
             }}
           />
         ) : route.page === "portfolio" ? (
-          <PortfolioPage />
+          <PortfolioPage onOpenInvestor={() => navigate("/investor")} />
+        ) : route.page === "investor" ? (
+          <InvestorPage />
         ) : (
           <ChartWorkspace
             key={route.instrumentId}
