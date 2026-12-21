@@ -104,6 +104,37 @@ INITIAL_INSTRUMENTS: tuple[InitialInstrument, ...] = (
         "America/New_York",
         "MSFT",
     ),
+    # M8.1: IBKR UCITS listings verified against FII ISINs (IE00BFZXGZ54,
+    # IE00BYXVGX24, IE00BMC38736) and Yahoo metadata/close levels on 2026-12-21.
+    # SMH (LSE) is the VanEck Semiconductor UCITS ETF, distinct from the
+    # NASDAQ-listed SMH above; instruments are keyed by (symbol, exchange).
+    InitialInstrument(
+        "EQAC",
+        "SWX",
+        "USD",
+        "etf",
+        "Invesco EQQQ NASDAQ-100 UCITS ETF Acc",
+        "Europe/Zurich",
+        "EQAC.SW",
+    ),
+    InitialInstrument(
+        "FUSD",
+        "LSE",
+        "USD",
+        "etf",
+        "Fidelity US Quality Income UCITS ETF Inc",
+        "Europe/London",
+        "FUSD.L",
+    ),
+    InitialInstrument(
+        "SMH",
+        "LSE",
+        "USD",
+        "etf",
+        "VanEck Semiconductor UCITS ETF",
+        "Europe/London",
+        "SMH.L",
+    ),
 )
 
 _EXCHANGE_ALIASES = {
@@ -112,6 +143,7 @@ _EXCHANGE_ALIASES = {
     "NYSEARCA": {"NYSEARCA", "PCX", "ARCA"},
     "XETRA": {"XETRA", "XETR", "GER", "DEUTSCHEBOERSE"},
     "LSE": {"LSE", "LONDON", "LONDONSTOCKEXCHANGE"},
+    "SWX": {"SWX", "EBS", "SIX", "SIXSWISS", "SIXSWISSEXCHANGE"},
 }
 
 

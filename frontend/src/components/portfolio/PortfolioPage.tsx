@@ -10,6 +10,7 @@ import {
 import { ChartStatus } from "../chart/ChartStatus";
 import { AccountsPanel } from "./AccountsPanel";
 import { FxRatesPanel } from "./FxRatesPanel";
+import { ImportPanel } from "./ImportPanel";
 import { ManualAssetsPanel } from "./ManualAssetsPanel";
 import { PortfolioAllocationCharts } from "./PortfolioAllocationCharts";
 import { PortfolioSummaryCards } from "./PortfolioSummaryCards";
@@ -138,6 +139,7 @@ export function PortfolioPage() {
               manualAssets={manualAssets}
               instruments={instruments}
             />
+            <ImportPanel accounts={accounts} instruments={instruments} />
             <ManualAssetsPanel
               selectedId={selectedManualAssetId}
               onSelect={setSelectedManualAssetId}

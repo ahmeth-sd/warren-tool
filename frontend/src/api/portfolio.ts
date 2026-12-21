@@ -7,6 +7,7 @@ import {
   apiPostRaw,
   apiPutRaw,
 } from "./client";
+import { buildApiUrl } from "./config";
 
 export const SUPPORTED_CURRENCIES = ["TRY", "USD", "EUR"] as const;
 export type Currency = (typeof SUPPORTED_CURRENCIES)[number];
@@ -424,6 +425,138 @@ export async function refreshFxRates(): Promise<FxRefreshResponse> {
 }
 
 // ---------------------------------------------------------------------------
+// Broker import (M8.1)
+// ---------------------------------------------------------------------------
+
+export interface ImportRow {
+  index: number;
+  section: string;
+  status: string;
+  transaction_type: string | null;
+  executed_at: string | null;
+  symbol: string | null;
+  description: string | null;
+  quantity: number | null;
+  unit_price: number | null;
+  fee: number;
+  currency: string | null;
+  fx_rate_file: number | null;
+  cash_amount: number | null;
+  ibkr_realized_pl: number | null;
+  instrument_id: number | null;
+  instrument_symbol: string | null;
+  transfer_source_currency: string | null;
+  transfer_dest_currency: string | null;
+  fee_currency: string | null;
+  duplicate_possible: boolean;
+  warnings: string[];
+  errors: string[];
+  raw: Record<string, string>;
+}
+
+export interface ImportEstimatedPosition {
+  symbol: string;
+  quantity: number;
+  avg_cost: number;
+  cost_basis: number;
+}
+
+export interface ImportPreview {
+  broker: string;
+  format_type: string;
+  base_currency: string | null;
+  file_hash: string;
+  file_name: string;
+  file_size: number;
+  summary: Record<string, number>;
+  currencies: string[];
+  rows: ImportRow[];
+  estimated_positions: ImportEstimatedPosition[];
+  estimated_cash_by_currency: Record<string, number>;
+  cash_ending_by_currency: Record<string, number>;
+  instrument_info: Array<Record<string, string | null>>;
+  open_positions: Array<Record<string, string | null>>;
+  reconciliation_warnings: string[];
+  file_warnings: string[];
+}
+
+export interface ImportRowDecision {
+  index: number;
+  include: boolean;
+  quantity?: number;
+  unit_price?: number;
+  fee?: number;
+  fx_rate?: number;
+  instrument_id?: number;
+  transaction_type?: string;
+}
+
+export interface ImportCommitPayload {
+  file_hash: string;
+  account_by_currency: Record<string, number>;
+  rows: ImportRowDecision[];
+  allow_duplicate_indexes: number[];
+}
+
+export interface ImportCommitResult {
+  file_hash: string;
+  created_count: number;
+  created_ids: number[];
+  by_type: Record<string, number>;
+  overview: PortfolioOverview;
+}
+
+async function postFormData<T>(path: string, form: FormData): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(buildApiUrl(path), { method: "POST", body: form });
+  } catch (error) {
+    throw new ApiError(
+      "Backend sunucusuna bağlanılamadı. Sunucunun çalıştığından emin olun.",
+      0,
+      error instanceof Error ? error.message : undefined,
+    );
+  }
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    const detail =
+      payload && typeof payload === "object" && "detail" in payload
+        ? String((payload as { detail?: unknown }).detail ?? "")
+        : undefined;
+    throw new ApiError(
+      detail || `Sunucu ${response.status} hata kodu döndürdü.`,
+      response.status,
+      detail,
+    );
+  }
+  if (payload === null) {
+    throw new ApiError("Sunucudan geçerli JSON yanıtı alınamadı.", response.status);
+  }
+  return payload as T;
+}
+
+export async function previewBrokerImport(file: File): Promise<ImportPreview> {
+  const form = new FormData();
+  form.append("file", file);
+  return postFormData<ImportPreview>("/portfolio/import/preview", form);
+}
+
+export async function commitBrokerImport(
+  file: File,
+  payload: ImportCommitPayload,
+): Promise<ImportCommitResult> {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("payload", JSON.stringify(payload));
+  return postFormData<ImportCommitResult>("/portfolio/import/commit", form);
+}
+
+// ---------------------------------------------------------------------------
 // Query hooks
 // ---------------------------------------------------------------------------
 
@@ -598,6 +731,21 @@ export function useRefreshFxRates() {
   const invalidate = useInvalidatePortfolio();
   return useMutation({
     mutationFn: () => refreshFxRates(),
+    onSuccess: () => invalidate(),
+  });
+}
+
+export function usePreviewBrokerImport() {
+  return useMutation({
+    mutationFn: (file: File) => previewBrokerImport(file),
+  });
+}
+
+export function useCommitBrokerImport() {
+  const invalidate = useInvalidatePortfolio();
+  return useMutation({
+    mutationFn: ({ file, payload }: { file: File; payload: ImportCommitPayload }) =>
+      commitBrokerImport(file, payload),
     onSuccess: () => invalidate(),
   });
 }

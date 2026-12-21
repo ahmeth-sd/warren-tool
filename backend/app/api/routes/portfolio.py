@@ -4,7 +4,18 @@ from __future__ import annotations
 
 from typing import Annotated, NoReturn
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
@@ -17,6 +28,9 @@ from app.api.schemas.portfolio import (
     FxRateUpsertResponse,
     FxRefreshItemRead,
     FxRefreshResponse,
+    ImportCommitPayload,
+    ImportCommitResponse,
+    ImportPreviewResponse,
     ManualAssetCreate,
     ManualAssetRead,
     ManualAssetUpdate,
@@ -28,6 +42,7 @@ from app.api.schemas.portfolio import (
 )
 from app.db.models import FxRate, ManualAsset, ManualAssetValuation, PortfolioTransaction
 from app.portfolio_constants import DEFAULT_DISPLAY_CURRENCY
+from app.services import broker_import
 from app.services import portfolio as portfolio_service
 from app.services.portfolio import (
     PortfolioConflictError,
@@ -482,4 +497,103 @@ def refresh_fx_rates(
             )
             for item in items
         ]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Broker import (M8.1)
+# ---------------------------------------------------------------------------
+
+
+def _check_csv_filename(filename: str | None) -> str:
+    name = filename or "import.csv"
+    if not name.lower().endswith(".csv"):
+        raise broker_import.BrokerImportError(
+            "Yalnızca CSV dosyaları desteklenir; XLSX veya diğer biçimler reddedilir."
+        )
+    return name
+
+
+async def _read_upload(file: UploadFile) -> tuple[str, bytes]:
+    name = _check_csv_filename(file.filename)
+    data = await file.read()
+    return name, data
+
+
+@router.post("/import/preview", response_model=ImportPreviewResponse)
+async def preview_broker_import(
+    db: Annotated[Session, Depends(get_db)],
+    file: Annotated[UploadFile, File()],
+) -> ImportPreviewResponse:
+    """Parse an IBKR CSV in memory and return a preview; writes nothing."""
+    try:
+        name, data = await _read_upload(file)
+        parsed, file_hash = broker_import.parse_broker_csv(data)
+        preview = broker_import.build_preview(db, parsed)
+    except PortfolioError as exc:
+        db.rollback()
+        _raise_http(exc)
+    return ImportPreviewResponse(
+        file_hash=file_hash,
+        file_name=name,
+        file_size=len(data),
+        **preview,
+    )
+
+
+@router.post("/import/commit", response_model=ImportCommitResponse)
+async def commit_broker_import(
+    db: Annotated[Session, Depends(get_db)],
+    file: Annotated[UploadFile, File()],
+    payload: Annotated[str, Form()],
+) -> ImportCommitResponse:
+    """Re-parse the same file (hash must match preview) and import atomically."""
+    try:
+        _name, data = await _read_upload(file)
+        parsed, file_hash = broker_import.parse_broker_csv(data)
+        body = ImportCommitPayload.model_validate_json(payload)
+        if body.file_hash.lower() != file_hash:
+            raise broker_import.BrokerImportError(
+                "Dosya, önizlemenin yapıldığı dosyayla aynı değil (hash uyuşmazlığı). "
+                "Lütfen dosyayı yeniden analiz edip onaylayın."
+            )
+        decisions = {
+            item.index: broker_import.ImportDecision(
+                index=item.index,
+                include=item.include,
+                quantity=item.quantity,
+                unit_price=item.unit_price,
+                fee=item.fee,
+                fx_rate=item.fx_rate,
+                instrument_id=item.instrument_id,
+                transaction_type=item.transaction_type,
+            )
+            for item in body.rows
+        }
+        # Rows absent from decisions default to included in the service only
+        # when explicitly sent; require explicit decisions from the client.
+        result = broker_import.commit_import(
+            db,
+            parsed,
+            file_hash=file_hash,
+            account_by_currency={k.upper(): v for k, v in body.account_by_currency.items()},
+            decisions=decisions,
+            allow_duplicate_indexes=set(body.allow_duplicate_indexes),
+        )
+    except PortfolioError as exc:
+        db.rollback()
+        _raise_http(exc)
+    except ValueError as exc:  # malformed JSON payload
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Aktarım kararı okunamadı: {exc}",
+        ) from exc
+    db.commit()
+    return ImportCommitResponse(
+        file_hash=result["file_hash"],
+        created_count=result["created_count"],
+        created_ids=result["created_ids"],
+        by_type=result["by_type"],
+        overview=PortfolioOverviewResponse(**result["overview"]),
     )

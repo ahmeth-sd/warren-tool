@@ -62,7 +62,7 @@ def test_list_instruments_reports_mapping_status(
 
     assert response.status_code == 200
     payload = response.json()
-    assert len(payload) == 10
+    assert len(payload) == 13
     by_symbol = {item["symbol"]: item for item in payload}
     aapl_mapping = by_symbol["AAPL"]["provider_mappings"][0]
     vwce_mapping = by_symbol["VWCE"]["provider_mappings"][0]

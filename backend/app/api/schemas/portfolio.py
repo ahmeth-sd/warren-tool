@@ -295,3 +295,86 @@ class PortfolioOverviewResponse(BaseModel):
     allocation_by_asset: list[AllocationEntryRead]
     allocation_by_currency: list[AllocationEntryRead]
     fx_rates: list[FxRateRead]
+
+
+# ---------------------------------------------------------------------------
+# Broker import (M8.1)
+# ---------------------------------------------------------------------------
+
+
+class ImportRowRead(BaseModel):
+    index: int
+    section: str
+    status: str
+    transaction_type: str | None
+    executed_at: datetime | None
+    symbol: str | None
+    description: str | None
+    quantity: DecimalJSON | None
+    unit_price: DecimalJSON | None
+    fee: DecimalJSON
+    currency: str | None
+    fx_rate_file: DecimalJSON | None
+    cash_amount: DecimalJSON | None
+    ibkr_realized_pl: DecimalJSON | None
+    instrument_id: int | None
+    instrument_symbol: str | None
+    transfer_source_currency: str | None = None
+    transfer_dest_currency: str | None = None
+    fee_currency: str | None = None
+    duplicate_possible: bool
+    warnings: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    raw: dict[str, str] = Field(default_factory=dict)
+
+
+class ImportEstimatedPosition(BaseModel):
+    symbol: str
+    quantity: DecimalJSON
+    avg_cost: DecimalJSON
+    cost_basis: DecimalJSON
+
+
+class ImportPreviewResponse(BaseModel):
+    broker: str
+    format_type: str
+    base_currency: str | None
+    file_hash: str
+    file_name: str
+    file_size: int
+    summary: dict[str, int]
+    currencies: list[str]
+    rows: list[ImportRowRead]
+    estimated_positions: list[ImportEstimatedPosition]
+    estimated_cash_by_currency: dict[str, DecimalJSON]
+    cash_ending_by_currency: dict[str, DecimalJSON] = Field(default_factory=dict)
+    instrument_info: list[dict] = Field(default_factory=list)
+    open_positions: list[dict]
+    reconciliation_warnings: list[str] = Field(default_factory=list)
+    file_warnings: list[str] = Field(default_factory=list)
+
+
+class ImportRowDecision(BaseModel):
+    index: int
+    include: bool = True
+    quantity: PositiveDecimal | None = None
+    unit_price: PositiveDecimal | None = None
+    fee: NonNegativeDecimal | None = None
+    fx_rate: PositiveDecimal | None = None
+    instrument_id: Annotated[int | None, Field(ge=1)] = None
+    transaction_type: Annotated[str | None, Field(max_length=20)] = None
+
+
+class ImportCommitPayload(BaseModel):
+    file_hash: Annotated[str, Field(min_length=64, max_length=64)]
+    account_by_currency: dict[str, int]
+    rows: list[ImportRowDecision] = Field(default_factory=list)
+    allow_duplicate_indexes: list[int] = Field(default_factory=list)
+
+
+class ImportCommitResponse(BaseModel):
+    file_hash: str
+    created_count: int
+    created_ids: list[int]
+    by_type: dict[str, int]
+    overview: PortfolioOverviewResponse

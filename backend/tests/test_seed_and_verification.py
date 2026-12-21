@@ -33,10 +33,14 @@ def test_seed_creates_initial_catalog_with_unverified_mappings(
     with factory() as session:
         result = seed_initial_instruments(session)
 
-        assert result.instruments_created == 10
-        assert result.mappings_created == 10
-        assert session.scalar(select(func.count()).select_from(Instrument)) == 10
-        assert session.scalar(select(func.count()).select_from(InstrumentProviderMapping)) == 10
+        assert result.instruments_created == len(INITIAL_INSTRUMENTS)
+        assert result.mappings_created == len(INITIAL_INSTRUMENTS)
+        assert session.scalar(select(func.count()).select_from(Instrument)) == len(
+            INITIAL_INSTRUMENTS
+        )
+        assert session.scalar(select(func.count()).select_from(InstrumentProviderMapping)) == len(
+            INITIAL_INSTRUMENTS
+        )
         identities = {
             (instrument.symbol, instrument.exchange, instrument.currency)
             for instrument in session.scalars(select(Instrument)).all()
@@ -97,7 +101,9 @@ def test_seed_is_idempotent_and_preserves_verification(
 
         assert result.instruments_created == 0
         assert result.mappings_created == 0
-        assert session.scalar(select(func.count()).select_from(Instrument)) == 10
+        assert session.scalar(select(func.count()).select_from(Instrument)) == len(
+            INITIAL_INSTRUMENTS
+        )
         session.refresh(mapping)
         assert mapping.is_verified is True
 
