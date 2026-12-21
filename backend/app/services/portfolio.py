@@ -28,6 +28,7 @@ from app.portfolio_constants import (
     FX_PROVIDER_PAIRS,
     FX_SCALE,
     MANUAL_ASSET_TYPES,
+    PORTFOLIO_STALE_AFTER_DAYS,
     SUPPORTED_CURRENCIES,
     TRANSACTION_TYPES,
 )
@@ -44,6 +45,7 @@ from app.services.portfolio_calculator import (
     LedgerTransaction,
     build_portfolio_view,
     calculate_ledger,
+    quantize_output,
 )
 from app.timeframes import bar_is_complete
 
@@ -509,8 +511,22 @@ def current_fx_rates(session: Session) -> list[FxRate]:
 
 
 def load_fx_table(session: Session) -> FxTable:
-    rates = {(row.base_currency, row.quote_currency): row.rate for row in current_fx_rates(session)}
-    return FxTable(rates)
+    rows = session.scalars(
+        select(FxRate).order_by(
+            FxRate.base_currency,
+            FxRate.quote_currency,
+            FxRate.as_of_date,
+            FxRate.id,
+        )
+    ).all()
+    latest: dict[tuple[str, str], FxRate] = {}
+    historical: dict[tuple[str, str], list[tuple[date, Decimal]]] = {}
+    for row in rows:
+        pair = (row.base_currency, row.quote_currency)
+        latest[pair] = row
+        historical.setdefault(pair, []).append((row.as_of_date, row.rate))
+    rates = {pair: row.rate for pair, row in latest.items()}
+    return FxTable(rates, historical)
 
 
 def upsert_fx_rate(
@@ -1076,9 +1092,17 @@ def _latest_instrument_quotes(
     return quotes
 
 
-def build_portfolio_overview(session: Session, display_currency: str) -> dict[str, Any]:
+def build_portfolio_overview(
+    session: Session,
+    display_currency: str,
+    reporting_currency: str | None = None,
+) -> dict[str, Any]:
     display = _normalize_currency(display_currency)
+    reporting = (
+        _normalize_currency(reporting_currency) if reporting_currency is not None else display
+    )
     now = utc_now_naive()
+    valuation_date = now.date()
 
     account_rows = list_accounts(session)
     accounts_by_id = {account.id: account for account in account_rows}
@@ -1097,7 +1121,14 @@ def build_portfolio_overview(session: Session, display_currency: str) -> dict[st
     for asset in manual_assets.values():
         asset_currencies[AssetKey("manual_asset", asset.id)] = asset.currency
 
-    ledger_result = calculate_ledger(ledger_accounts, ledger_transactions, asset_currencies)
+    fx_table = load_fx_table(session)
+    ledger_result = calculate_ledger(
+        ledger_accounts,
+        ledger_transactions,
+        asset_currencies,
+        reporting_currency=reporting,
+        reporting_fx=fx_table,
+    )
 
     asset_meta: dict[AssetKey, AssetMeta] = {}
     for instrument in instruments.values():
@@ -1128,12 +1159,62 @@ def build_portfolio_overview(session: Session, display_currency: str) -> dict[st
             source=valuation.source,
         )
 
+    rate_rows = current_fx_rates(session)
+    fx_rows_by_pair = {(row.base_currency, row.quote_currency): row for row in rate_rows}
+    fx_as_of_dates = {pair: row.as_of_date for pair, row in fx_rows_by_pair.items()}
+    used_stored_pairs: set[tuple[str, str]] = set()
+
+    def _mark_used_conversion(base_currency: str, quote_currency: str) -> None:
+        if base_currency == quote_currency:
+            return
+        _, pairs = fx_table.resolve(base_currency, quote_currency)
+        used_stored_pairs.update(pairs)
+
+    for state in ledger_result.asset_states.values():
+        if state.quantity <= ZERO:
+            continue
+        asset_ccy = asset_currencies[state.asset]
+        account = ledger_result.accounts[state.account_id]
+        quote = quotes.get(state.asset)
+        if quote is not None and quote.price is not None:
+            _mark_used_conversion(asset_ccy, reporting)
+            _mark_used_conversion(asset_ccy, account.currency)
+    for account in ledger_result.accounts.values():
+        _mark_used_conversion(account.currency, reporting)
+        _mark_used_conversion(account.currency, display)
+
+    stale_fx_pairs: set[tuple[str, str]] = set()
+    used_fx_rates: list[dict[str, Any]] = []
+    for pair in sorted(used_stored_pairs):
+        row = fx_rows_by_pair.get(pair)
+        if row is None:
+            continue
+        age_days = (valuation_date - row.as_of_date).days
+        stale = age_days > PORTFOLIO_STALE_AFTER_DAYS
+        if stale:
+            stale_fx_pairs.add(pair)
+        used_fx_rates.append(
+            {
+                "base_currency": row.base_currency,
+                "quote_currency": row.quote_currency,
+                "rate": row.rate,
+                "as_of_date": row.as_of_date,
+                "source": row.source,
+                "fetched_at": row.fetched_at,
+                "age_days": age_days,
+                "stale": stale,
+            }
+        )
+
     view = build_portfolio_view(
         ledger_result,
         display_currency=display,
         asset_meta=asset_meta,
         quotes=quotes,
-        fx=load_fx_table(session),
+        fx=fx_table,
+        as_of_date=valuation_date,
+        fx_as_of_dates=fx_as_of_dates,
+        stale_fx_pairs=stale_fx_pairs,
     )
 
     account_views: list[dict[str, Any]] = []
@@ -1150,6 +1231,7 @@ def build_portfolio_overview(session: Session, display_currency: str) -> dict[st
                 "note": account.note,
                 "cash_balance": account_view.cash_balance,
                 "cash_balance_display": account_view.cash_balance_display,
+                "cash_balance_reporting": account_view.cash_balance_reporting,
                 "fx_rate_to_display": account_view.fx_rate_to_display,
                 "deposits": account_view.deposits,
                 "withdrawals": account_view.withdrawals,
@@ -1159,6 +1241,17 @@ def build_portfolio_overview(session: Session, display_currency: str) -> dict[st
                 "transfer_out": account_view.transfer_out,
                 "transaction_count": account_view.transaction_count,
                 "warnings": account_view.warnings,
+                "warning_details": [
+                    {
+                        "code": detail.code,
+                        "base_currency": detail.base_currency,
+                        "quote_currency": detail.quote_currency,
+                        "required_date": detail.required_date,
+                        "observed_date": detail.observed_date,
+                        "context": detail.context,
+                    }
+                    for detail in account_view.warning_details
+                ],
             }
         )
 
@@ -1194,18 +1287,63 @@ def build_portfolio_overview(session: Session, display_currency: str) -> dict[st
                 "realized_pnl_display": position.realized_pnl_display,
                 "dividends_display": position.dividends_display,
                 "fees_display": position.fees_display,
+                "market_value_reporting": position.market_value_reporting,
+                "cost_basis_reporting": position.cost_basis_reporting,
+                "unrealized_pnl_reporting": position.unrealized_pnl_reporting,
+                "price_effect_reporting": position.price_effect_reporting,
+                "fx_effect_reporting": position.fx_effect_reporting,
+                "return_pct_reporting": position.return_pct_reporting,
                 "warnings": position.warnings,
+                "warning_details": [
+                    {
+                        "code": detail.code,
+                        "base_currency": detail.base_currency,
+                        "quote_currency": detail.quote_currency,
+                        "required_date": detail.required_date,
+                        "observed_date": detail.observed_date,
+                        "context": detail.context,
+                    }
+                    for detail in position.warning_details
+                ],
             }
         )
 
     summary = view.summary
-    rate_rows = current_fx_rates(session)
+
+    cash_balances_map: dict[str, dict[str, Any]] = {}
+    for account_view in view.accounts:
+        entry = cash_balances_map.setdefault(
+            account_view.currency,
+            {
+                "currency": account_view.currency,
+                "cash_balance": ZERO,
+                "cash_balance_reporting": ZERO,
+                "conversion_ok": True,
+            },
+        )
+        entry["cash_balance"] += account_view.cash_balance
+        if account_view.cash_balance_reporting is None:
+            entry["conversion_ok"] = False
+        elif entry["conversion_ok"]:
+            entry["cash_balance_reporting"] += account_view.cash_balance_reporting
+    cash_balances = [
+        {
+            "currency": currency,
+            "cash_balance": quantize_output(entry["cash_balance"]),
+            "cash_balance_reporting": (
+                quantize_output(entry["cash_balance_reporting"]) if entry["conversion_ok"] else None
+            ),
+        }
+        for currency, entry in sorted(cash_balances_map.items())
+    ]
 
     return {
         "display_currency": display,
+        "reporting_currency": reporting,
         "generated_at": now,
         "summary": {
             "display_currency": summary.display_currency,
+            "reporting_currency": summary.reporting_currency,
             "total_value": summary.total_value,
             "total_positions_value": summary.total_positions_value,
             "total_cash_value": summary.total_cash_value,
@@ -1218,11 +1356,39 @@ def build_portfolio_overview(session: Session, display_currency: str) -> dict[st
             "realized_fx_effect": summary.realized_fx_effect,
             "dividend_income": summary.dividend_income,
             "fees": summary.fees,
+            "total_value_reporting": summary.total_value_reporting,
+            "total_positions_value_reporting": summary.total_positions_value_reporting,
+            "total_cash_value_reporting": summary.total_cash_value_reporting,
+            "total_cost_basis_reporting": summary.total_cost_basis_reporting,
+            "unrealized_pnl_reporting": summary.unrealized_pnl_reporting,
+            "unrealized_price_effect_reporting": summary.unrealized_price_effect_reporting,
+            "unrealized_fx_effect_reporting": summary.unrealized_fx_effect_reporting,
+            "realized_pnl_reporting": summary.realized_pnl_reporting,
+            "realized_price_effect_reporting": summary.realized_price_effect_reporting,
+            "realized_fx_effect_reporting": summary.realized_fx_effect_reporting,
+            "return_pct_reporting": summary.return_pct_reporting,
+            "missing_historical_fx_count": summary.missing_historical_fx_count,
+            "missing_current_fx_count": summary.missing_current_fx_count,
+            "stale_price_count": summary.stale_price_count,
+            "stale_fx_pair_count": summary.stale_fx_pair_count,
+            "used_fx_rates": used_fx_rates,
+            "cash_balances": cash_balances,
             "position_count": summary.position_count,
             "account_count": summary.account_count,
             "missing_price_count": summary.missing_price_count,
             "missing_fx_count": summary.missing_fx_count,
             "warnings": summary.warnings,
+            "warning_details": [
+                {
+                    "code": detail.code,
+                    "base_currency": detail.base_currency,
+                    "quote_currency": detail.quote_currency,
+                    "required_date": detail.required_date,
+                    "observed_date": detail.observed_date,
+                    "context": detail.context,
+                }
+                for detail in summary.warning_details
+            ],
         },
         "accounts": account_views,
         "positions": position_views,

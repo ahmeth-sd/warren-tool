@@ -48,12 +48,12 @@ export function PortfolioPage() {
             zorlanmaz.
           </p>
         </div>
-        <div>
+        <div className="text-right">
           <label
             htmlFor="portfolio-display-currency"
             className="block text-xs font-medium text-slate-600"
           >
-            Görüntüleme Para Birimi
+            Raporlama Para Birimi
           </label>
           <select
             id="portfolio-display-currency"
@@ -67,6 +67,12 @@ export function PortfolioPage() {
               </option>
             ))}
           </select>
+          {overview ? (
+            <p className="mt-2 max-w-xs text-xs text-slate-500" data-testid="portfolio-data-dates">
+              Fiyat tarihleri pozisyon bazında, kullanılan FX kurları çift bazında özet kartında
+              gösterilir.
+            </p>
+          ) : null}
         </div>
       </section>
 
@@ -81,21 +87,34 @@ export function PortfolioPage() {
         />
       ) : overview ? (
         <>
-          {overview.summary.missing_price_count > 0 || overview.summary.missing_fx_count > 0 ? (
+          {overview.summary.missing_price_count > 0 ||
+          overview.summary.missing_fx_count > 0 ||
+          overview.summary.stale_price_count > 0 ||
+          overview.summary.stale_fx_pair_count > 0 ? (
             <div
               role="status"
               data-testid="portfolio-missing-data-banner"
               className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900"
             >
-              <p className="font-medium">Eksik değerleme verisi var</p>
+              <p className="font-medium">Eksik veya eski değerleme verisi var</p>
               <p className="mt-1">
                 {overview.summary.missing_price_count > 0
                   ? `${overview.summary.missing_price_count} pozisyonun güncel fiyatı yok. `
                   : ""}
-                {overview.summary.missing_fx_count > 0
-                  ? `${overview.summary.missing_fx_count} hesap/pozisyon için döviz kuru yok. `
+                {overview.summary.stale_price_count > 0
+                  ? `${overview.summary.stale_price_count} pozisyonun fiyat verisi eski. `
                   : ""}
-                Eksik veriler tahmin edilmez; ilgili toplamlar hesaplanamaz olarak gösterilir.
+                {overview.summary.missing_historical_fx_count > 0
+                  ? `${overview.summary.missing_historical_fx_count} pozisyon için tarihsel kur eksik. `
+                  : ""}
+                {overview.summary.missing_current_fx_count > 0
+                  ? `${overview.summary.missing_current_fx_count} hesap/pozisyon için güncel kur eksik. `
+                  : ""}
+                {overview.summary.stale_fx_pair_count > 0
+                  ? `${overview.summary.stale_fx_pair_count} kullanılan kur çifti eski. `
+                  : ""}
+                Eksik veriler tahmin edilmez ve eski veriler güncelmiş gibi gösterilmez; ilgili
+                toplamlar hesaplanamaz olarak işaretlenir.
                 {overview.summary.warnings.length > 0
                   ? ` Uyarılar: ${overview.summary.warnings
                       .map(portfolioWarningLabel)
@@ -129,7 +148,7 @@ export function PortfolioPage() {
 
           <PositionsTable
             positions={overview.positions}
-            displayCurrency={overview.display_currency}
+            displayCurrency={overview.reporting_currency ?? overview.display_currency}
           />
 
           <div className="grid gap-4">

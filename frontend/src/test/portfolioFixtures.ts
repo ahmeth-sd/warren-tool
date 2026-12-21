@@ -16,6 +16,7 @@ export function makePortfolioSummary(
 ): PortfolioSummary {
   return {
     display_currency: "TRY",
+    reporting_currency: "TRY",
     total_value: 109488,
     total_positions_value: 23040,
     total_cash_value: 86448,
@@ -28,11 +29,46 @@ export function makePortfolioSummary(
     realized_fx_effect: 402,
     dividend_income: 540,
     fees: 272,
+    total_value_reporting: 109488,
+    total_positions_value_reporting: 23040,
+    total_cash_value_reporting: 86448,
+    total_cost_basis_reporting: 18090,
+    unrealized_pnl_reporting: 4950,
+    unrealized_price_effect_reporting: 3744,
+    unrealized_fx_effect_reporting: 1206,
+    realized_pnl_reporting: 3998,
+    realized_price_effect_reporting: 3596,
+    realized_fx_effect_reporting: 402,
+    return_pct_reporting: 27.363184,
+    missing_historical_fx_count: 0,
+    missing_current_fx_count: 0,
+    stale_price_count: 0,
+    stale_fx_pair_count: 0,
+    used_fx_rates: [
+      {
+        base_currency: "USD",
+        quote_currency: "TRY",
+        rate: 32.5,
+        as_of_date: "2026-06-03",
+        source: "manual",
+        fetched_at: "2026-06-03T12:00:00",
+        age_days: 0,
+        stale: false,
+      },
+    ],
+    cash_balances: [
+      {
+        currency: "TRY",
+        cash_balance: 86448,
+        cash_balance_reporting: 86448,
+      },
+    ],
     position_count: 2,
     account_count: 1,
     missing_price_count: 0,
     missing_fx_count: 0,
     warnings: [],
+    warning_details: [],
     ...overrides,
   };
 }
@@ -50,6 +86,7 @@ export function makeAccountView(
     note: null,
     cash_balance: 86448,
     cash_balance_display: 86448,
+    cash_balance_reporting: 86448,
     fx_rate_to_display: 1,
     deposits: 100000,
     withdrawals: 0,
@@ -59,6 +96,7 @@ export function makeAccountView(
     transfer_out: 0,
     transaction_count: 2,
     warnings: [],
+    warning_details: [],
     ...overrides,
   };
 }
@@ -92,7 +130,14 @@ export function makePosition(overrides: Partial<PortfolioPosition> = {}): Portfo
     realized_pnl_display: 120,
     dividends_display: 30,
     fees_display: 12,
+    market_value_reporting: 2050,
+    cost_basis_reporting: 1800,
+    unrealized_pnl_reporting: 250,
+    price_effect_reporting: 180,
+    fx_effect_reporting: 70,
+    return_pct_reporting: 13.888889,
     warnings: [],
+    warning_details: [],
     ...overrides,
   };
 }
@@ -111,6 +156,7 @@ export function makeOverview(
   });
   return {
     display_currency: "TRY",
+    reporting_currency: "TRY",
     generated_at: "2026-06-04T14:00:00",
     accounts,
     positions,

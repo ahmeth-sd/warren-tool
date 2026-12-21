@@ -2,6 +2,9 @@ import type { ReactNode } from "react";
 import type { PortfolioSummary } from "../../api/portfolio";
 import {
   formatMoney,
+  formatPercent,
+  formatPortfolioDate,
+  formatRate,
   formatSignedMoney,
   pnlToneClass,
   portfolioWarningLabel,
@@ -50,19 +53,23 @@ function PnlValue({
 }
 
 export function PortfolioSummaryCards({ summary }: PortfolioSummaryCardsProps) {
-  const currency = summary.display_currency;
+  const currency = summary.reporting_currency ?? summary.display_currency;
   const hasMissingData =
     summary.missing_price_count > 0 ||
     summary.missing_fx_count > 0 ||
+    summary.stale_price_count > 0 ||
+    summary.stale_fx_pair_count > 0 ||
     summary.warnings.length > 0;
+  const cashBalances = summary.cash_balances ?? [];
+  const usedFxRates = summary.used_fx_rates ?? [];
 
   return (
     <section aria-label="Portföy özeti" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-      <SummaryCard title="Toplam Değer" testId="summary-total-value">
+      <SummaryCard title="Toplam Piyasa Değeri" testId="summary-total-value">
         <p className="text-2xl font-semibold text-slate-900">
-          {formatMoney(summary.total_value, currency)}
+          {formatMoney(summary.total_value_reporting, currency)}
         </p>
-        {summary.total_value == null ? (
+        {summary.total_value_reporting == null ? (
           <p className="mt-1 text-xs text-amber-700">
             Eksik fiyat veya döviz kuru nedeniyle toplam değer hesaplanamıyor; eksik veriler tahmin
             edilmez.
@@ -72,12 +79,14 @@ export function PortfolioSummaryCards({ summary }: PortfolioSummaryCardsProps) {
           <div className="flex justify-between gap-3">
             <dt className="text-slate-500">Pozisyonlar</dt>
             <dd className="font-medium">
-              {formatMoney(summary.total_positions_value, currency)}
+              {formatMoney(summary.total_positions_value_reporting, currency)}
             </dd>
           </div>
           <div className="flex justify-between gap-3">
             <dt className="text-slate-500">Nakit</dt>
-            <dd className="font-medium">{formatMoney(summary.total_cash_value, currency)}</dd>
+            <dd className="font-medium">
+              {formatMoney(summary.total_cash_value_reporting, currency)}
+            </dd>
           </div>
           <div className="flex justify-between gap-3">
             <dt className="text-slate-500">Pozisyon / Hesap</dt>
@@ -90,29 +99,33 @@ export function PortfolioSummaryCards({ summary }: PortfolioSummaryCardsProps) {
 
       <SummaryCard title="Toplam Maliyet" testId="summary-total-cost">
         <p className="text-2xl font-semibold text-slate-900">
-          {formatMoney(summary.total_cost_basis, currency)}
+          {formatMoney(summary.total_cost_basis_reporting, currency)}
         </p>
         <p className="mt-1 text-xs text-slate-500">
-          Ağırlıklı ortalama maliyet yöntemi; işlem anındaki kurlarla hesaplanan maliyet tabanı
-          bugünkü kura çevrilir.
+          Ağırlıklı ortalama maliyet yöntemi; maliyet tabanı işlem anındaki kurlarla raporlama para
+          biriminde korunur.
         </p>
       </SummaryCard>
 
       <SummaryCard title="Gerçekleşmemiş K/Z" testId="summary-unrealized">
         <p className="text-2xl">
-          <PnlValue value={summary.unrealized_pnl} currency={currency} />
+          <PnlValue value={summary.unrealized_pnl_reporting} currency={currency} />
         </p>
         <dl className="mt-3 space-y-1 text-xs">
           <div className="flex justify-between gap-3">
+            <dt className="text-slate-500">Gerçekleşmemiş Pozisyon Getirisi</dt>
+            <dd className="font-medium">{formatPercent(summary.return_pct_reporting)}</dd>
+          </div>
+          <div className="flex justify-between gap-3">
             <dt className="text-slate-500">Fiyat etkisi</dt>
             <dd>
-              <PnlValue value={summary.unrealized_price_effect} currency={currency} />
+              <PnlValue value={summary.unrealized_price_effect_reporting} currency={currency} />
             </dd>
           </div>
           <div className="flex justify-between gap-3">
             <dt className="text-slate-500">Kur etkisi</dt>
             <dd>
-              <PnlValue value={summary.unrealized_fx_effect} currency={currency} />
+              <PnlValue value={summary.unrealized_fx_effect_reporting} currency={currency} />
             </dd>
           </div>
         </dl>
@@ -120,19 +133,19 @@ export function PortfolioSummaryCards({ summary }: PortfolioSummaryCardsProps) {
 
       <SummaryCard title="Gerçekleşmiş K/Z" testId="summary-realized">
         <p className="text-2xl">
-          <PnlValue value={summary.realized_pnl} currency={currency} />
+          <PnlValue value={summary.realized_pnl_reporting} currency={currency} />
         </p>
         <dl className="mt-3 space-y-1 text-xs">
           <div className="flex justify-between gap-3">
             <dt className="text-slate-500">Fiyat etkisi (satış kuruyla)</dt>
             <dd>
-              <PnlValue value={summary.realized_price_effect} currency={currency} />
+              <PnlValue value={summary.realized_price_effect_reporting} currency={currency} />
             </dd>
           </div>
           <div className="flex justify-between gap-3">
             <dt className="text-slate-500">Kur etkisi</dt>
             <dd>
-              <PnlValue value={summary.realized_fx_effect} currency={currency} />
+              <PnlValue value={summary.realized_fx_effect_reporting} currency={currency} />
             </dd>
           </div>
         </dl>
@@ -142,15 +155,30 @@ export function PortfolioSummaryCards({ summary }: PortfolioSummaryCardsProps) {
         <dl className="space-y-1 text-xs">
           <div className="flex justify-between gap-3">
             <dt className="text-slate-500">Toplam nakit ({currency})</dt>
-            <dd className="font-medium">{formatMoney(summary.total_cash_value, currency)}</dd>
+            <dd className="font-medium">
+              {formatMoney(summary.total_cash_value_reporting, currency)}
+            </dd>
           </div>
+          {cashBalances.map((balance) => (
+            <div key={balance.currency} className="flex justify-between gap-3">
+              <dt className="text-slate-500">Nakit ({balance.currency})</dt>
+              <dd className="font-medium">
+                {formatMoney(balance.cash_balance, balance.currency)}
+                <span className="ml-1 text-slate-500">
+                  ({formatMoney(balance.cash_balance_reporting, currency)})
+                </span>
+              </dd>
+            </div>
+          ))}
           <div className="flex justify-between gap-3">
             <dt className="text-slate-500">Net temettü geliri</dt>
-            <dd className="font-medium">{formatMoney(summary.dividend_income, currency)}</dd>
+            <dd className="font-medium">
+              {formatMoney(summary.dividend_income, summary.display_currency)}
+            </dd>
           </div>
           <div className="flex justify-between gap-3">
             <dt className="text-slate-500">Toplam ücret ve komisyon</dt>
-            <dd className="font-medium">{formatMoney(summary.fees, currency)}</dd>
+            <dd className="font-medium">{formatMoney(summary.fees, summary.display_currency)}</dd>
           </div>
         </dl>
       </SummaryCard>
@@ -161,10 +189,14 @@ export function PortfolioSummaryCards({ summary }: PortfolioSummaryCardsProps) {
         testId="summary-data-quality"
       >
         <p className="text-2xl font-semibold text-slate-900">
-          {summary.missing_price_count + summary.missing_fx_count}
+          {summary.missing_price_count +
+            summary.missing_historical_fx_count +
+            summary.missing_current_fx_count +
+            summary.stale_price_count +
+            summary.stale_fx_pair_count}
         </p>
         <p className="mt-1 text-xs text-slate-600">
-          fiyatı veya kuru eksik olduğu için değerlenemeyen kayıt
+          eksik veya eski fiyat/kur nedeniyle dikkat gerektiren kayıt
         </p>
         <dl className="mt-2 space-y-1 text-xs">
           <div className="flex justify-between gap-3">
@@ -172,8 +204,20 @@ export function PortfolioSummaryCards({ summary }: PortfolioSummaryCardsProps) {
             <dd className="font-medium">{summary.missing_price_count}</dd>
           </div>
           <div className="flex justify-between gap-3">
-            <dt className="text-slate-500">Kuru eksik pozisyon/hesap</dt>
-            <dd className="font-medium">{summary.missing_fx_count}</dd>
+            <dt className="text-slate-500">Fiyatı eski pozisyon</dt>
+            <dd className="font-medium">{summary.stale_price_count}</dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="text-slate-500">Tarihsel kuru eksik pozisyon</dt>
+            <dd className="font-medium">{summary.missing_historical_fx_count}</dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="text-slate-500">Güncel kuru eksik pozisyon/hesap</dt>
+            <dd className="font-medium">{summary.missing_current_fx_count}</dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="text-slate-500">Eski kullanılan kur çifti</dt>
+            <dd className="font-medium">{summary.stale_fx_pair_count}</dd>
           </div>
         </dl>
         {summary.warnings.length > 0 ? (
@@ -181,7 +225,49 @@ export function PortfolioSummaryCards({ summary }: PortfolioSummaryCardsProps) {
             {summary.warnings.map(portfolioWarningLabel).join(" · ")}
           </p>
         ) : (
-          <p className="mt-2 text-xs text-slate-500">Tüm değerlemeler için veri mevcut.</p>
+          <p className="mt-2 text-xs text-slate-500">Tüm değerlemeler için güncel veri mevcut.</p>
+        )}
+      </SummaryCard>
+
+      <SummaryCard title="Kullanılan FX Kurları" testId="summary-used-fx">
+        {usedFxRates.length === 0 ? (
+          <p className="text-xs text-slate-500">
+            Farklı para birimi dönüşümü gerekmiyor; kur kullanılmadı.
+          </p>
+        ) : (
+          <dl className="space-y-2 text-xs">
+            {usedFxRates.map((fx) => (
+              <div
+                key={`${fx.base_currency}-${fx.quote_currency}`}
+                className="flex flex-wrap items-center justify-between gap-2"
+                data-testid={`used-fx-${fx.base_currency}-${fx.quote_currency}`}
+              >
+                <dt className="font-medium text-slate-700">
+                  {fx.base_currency}/{fx.quote_currency}
+                  <span className="ml-1 font-normal text-slate-500">
+                    {formatRate(fx.rate)}
+                  </span>
+                </dt>
+                <dd className="flex items-center gap-2">
+                  <span className="text-slate-600">
+                    Kur tarihi: {formatPortfolioDate(fx.as_of_date)}
+                  </span>
+                  {fx.stale ? (
+                    <span
+                      className="inline-flex rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 font-medium text-amber-800"
+                      data-testid={`stale-fx-${fx.base_currency}-${fx.quote_currency}`}
+                    >
+                      Eski veri ({fx.age_days} gün)
+                    </span>
+                  ) : (
+                    <span className="inline-flex rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
+                      Güncel
+                    </span>
+                  )}
+                </dd>
+              </div>
+            ))}
+          </dl>
         )}
       </SummaryCard>
     </section>

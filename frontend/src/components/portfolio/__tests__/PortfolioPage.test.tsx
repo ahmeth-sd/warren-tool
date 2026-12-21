@@ -316,11 +316,29 @@ function emptyOverview(): PortfolioOverview {
       realized_fx_effect: null,
       dividend_income: null,
       fees: null,
+      total_value_reporting: null,
+      total_positions_value_reporting: null,
+      total_cash_value_reporting: null,
+      total_cost_basis_reporting: null,
+      unrealized_pnl_reporting: null,
+      unrealized_price_effect_reporting: null,
+      unrealized_fx_effect_reporting: null,
+      realized_pnl_reporting: null,
+      realized_price_effect_reporting: null,
+      realized_fx_effect_reporting: null,
+      return_pct_reporting: null,
+      missing_historical_fx_count: 0,
+      missing_current_fx_count: 0,
+      stale_price_count: 0,
+      stale_fx_pair_count: 0,
+      used_fx_rates: [],
+      cash_balances: [],
       position_count: 0,
       account_count: 0,
       missing_price_count: 0,
       missing_fx_count: 0,
       warnings: [],
+      warning_details: [],
     }),
   });
 }
@@ -413,7 +431,14 @@ describe("PortfolioPage", () => {
       realized_pnl_display: null,
       dividends_display: null,
       fees_display: null,
+      market_value_reporting: null,
+      cost_basis_reporting: null,
+      unrealized_pnl_reporting: null,
+      price_effect_reporting: null,
+      fx_effect_reporting: null,
+      return_pct_reporting: null,
       warnings: ["missing_price", "missing_fx"],
+      warning_details: [],
     });
     const overview = makeOverview({
       positions: [missingPosition],
@@ -430,11 +455,29 @@ describe("PortfolioPage", () => {
         realized_fx_effect: null,
         dividend_income: null,
         fees: null,
+        total_value_reporting: null,
+        total_positions_value_reporting: null,
+        total_cash_value_reporting: null,
+        total_cost_basis_reporting: null,
+        unrealized_pnl_reporting: null,
+        unrealized_price_effect_reporting: null,
+        unrealized_fx_effect_reporting: null,
+        realized_pnl_reporting: null,
+        realized_price_effect_reporting: null,
+        realized_fx_effect_reporting: null,
+        return_pct_reporting: null,
+        missing_historical_fx_count: 0,
+        missing_current_fx_count: 0,
+        stale_price_count: 0,
+        stale_fx_pair_count: 0,
+        used_fx_rates: [],
+        cash_balances: [],
         position_count: 1,
         account_count: 1,
         missing_price_count: 1,
         missing_fx_count: 1,
         warnings: ["missing_price", "missing_fx"],
+        warning_details: [],
       },
     });
     const state = createState({ overview });
@@ -442,7 +485,7 @@ describe("PortfolioPage", () => {
     renderPortfolio();
 
     expect(await screen.findByTestId("portfolio-missing-data-banner")).toHaveTextContent(
-      "Eksik değerleme verisi var",
+      "Eksik veya eski değerleme verisi var",
     );
     const row = await screen.findByTestId("position-row-GOLD");
     expect(within(row).getByText("Fiyat yok")).toBeInTheDocument();
@@ -697,5 +740,142 @@ describe("PortfolioPage", () => {
     expect(await within(valuationsSection).findByTestId(/^valuation-row-/)).toHaveTextContent(
       "₺42.000,00",
     );
+  });
+
+  it("shows reporting dates, collapsible price/FX effects, and switches reporting currency", async () => {
+    const state = createState();
+    installFetch(state);
+    renderPortfolio();
+
+    const row = await screen.findByTestId("position-row-AAPL");
+    expect(within(row).getByText("Detay")).toBeInTheDocument();
+    expect(within(row).getByText("Fiyat etkisi")).toBeInTheDocument();
+    expect(within(row).getByText("Kur etkisi")).toBeInTheDocument();
+    expect(within(row).getByText(/Fiyat tarihi: 03\.06\.2026/)).toBeInTheDocument();
+    expect(screen.getByTestId("portfolio-data-dates")).toHaveTextContent(
+      "Fiyat tarihleri pozisyon bazında",
+    );
+    expect(screen.getByTestId("summary-used-fx")).toHaveTextContent("USD/TRY");
+    expect(screen.getByTestId("used-fx-USD-TRY")).toHaveTextContent("Kur tarihi: 03.06.2026");
+    expect(screen.getByTestId("summary-unrealized")).toHaveTextContent(
+      "Gerçekleşmemiş Pozisyon Getirisi",
+    );
+
+    const selector = screen.getByLabelText("Raporlama Para Birimi");
+    expect(selector).toHaveValue("TRY");
+
+    state.overview = makeOverview({
+      display_currency: "USD",
+      reporting_currency: "USD",
+      summary: {
+        display_currency: "USD",
+        reporting_currency: "USD",
+        total_value_reporting: 1000,
+        total_positions_value_reporting: 1000,
+      },
+    });
+    fireEvent.change(selector, { target: { value: "USD" } });
+
+    await waitFor(() => {
+      expect(
+        state.requests.some(
+          (request) =>
+            request.path === "/api/portfolio" &&
+            request.search.includes("reporting_currency=USD"),
+        ),
+      ).toBe(true);
+    });
+    expect(await screen.findByTestId("summary-total-value")).toHaveTextContent("$1.000,00");
+  });
+
+  it("shows stale and granular missing FX warnings with pair/date details", async () => {
+    const stalePosition = makePosition({
+      instrument_id: 2,
+      symbol: "STALE",
+      name: "Stale Co",
+      price_date: "2026-05-01",
+      warnings: ["stale_price", "missing_historical_fx", "missing_current_fx", "missing_fx"],
+      warning_details: [
+        {
+          code: "stale_price",
+          base_currency: null,
+          quote_currency: null,
+          required_date: "2026-06-03",
+          observed_date: "2026-05-01",
+          context: "price_valuation",
+        },
+        {
+          code: "missing_historical_fx",
+          base_currency: "EUR",
+          quote_currency: "TRY",
+          required_date: "2026-01-10",
+          observed_date: null,
+          context: "position_cost",
+        },
+        {
+          code: "missing_current_fx",
+          base_currency: "EUR",
+          quote_currency: "TRY",
+          required_date: "2026-06-03",
+          observed_date: null,
+          context: "market_valuation",
+        },
+      ],
+    });
+    const overview = makeOverview({
+      positions: [stalePosition],
+      summary: {
+        used_fx_rates: [
+          {
+            base_currency: "USD",
+            quote_currency: "TRY",
+            rate: 32.5,
+            as_of_date: "2026-06-03",
+            source: "manual",
+            fetched_at: "2026-06-03T12:00:00",
+            age_days: 0,
+            stale: false,
+          },
+          {
+            base_currency: "EUR",
+            quote_currency: "TRY",
+            rate: 37,
+            as_of_date: "2026-05-20",
+            source: "manual",
+            fetched_at: "2026-05-20T12:00:00",
+            age_days: 14,
+            stale: true,
+          },
+        ],
+        stale_price_count: 1,
+        missing_historical_fx_count: 1,
+        missing_current_fx_count: 1,
+        stale_fx_pair_count: 1,
+        warnings: [
+          "stale_price",
+          "missing_historical_fx",
+          "missing_current_fx",
+          "stale_fx",
+          "missing_fx",
+        ],
+      },
+    });
+    const state = createState({ overview });
+    installFetch(state);
+    renderPortfolio();
+
+    expect(await screen.findByTestId("portfolio-missing-data-banner")).toHaveTextContent(
+      "Eksik veya eski değerleme verisi var",
+    );
+    const row = await screen.findByTestId("position-row-STALE");
+    expect(within(row).getByText(/Fiyat verisi güncel değil/)).toBeInTheDocument();
+    expect(
+      within(row).getByText(/Geçmiş işlem tarihi için kur yok EUR\/TRY \(10\.01\.2026\)/),
+    ).toBeInTheDocument();
+    expect(
+      within(row).getByText(/Güncel değerleme için kur yok EUR\/TRY \(03\.06\.2026\)/),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("stale-fx-EUR-TRY")).toHaveTextContent("Eski veri (14 gün)");
+    expect(screen.getByTestId("summary-data-quality")).toHaveTextContent("Fiyatı eski pozisyon");
   });
 });

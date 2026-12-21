@@ -168,11 +168,23 @@ def _transaction_input(body: TransactionCreate) -> TransactionInput:
 @router.get("", response_model=PortfolioOverviewResponse)
 def get_portfolio(
     db: Annotated[Session, Depends(get_db)],
-    display_currency: Annotated[str, Query(min_length=3, max_length=3)] = DEFAULT_DISPLAY_CURRENCY,
+    display_currency: Annotated[str | None, Query(min_length=3, max_length=3)] = None,
+    reporting_currency: Annotated[str | None, Query(min_length=3, max_length=3)] = None,
 ) -> PortfolioOverviewResponse:
-    """Return the full portfolio valuation in the selected display currency."""
+    """Return the full portfolio valuation in the selected display/reporting currency.
+
+    ``reporting_currency`` defaults to ``display_currency`` (legacy parameter),
+    which in turn defaults to TRY. Both parameters remain supported for
+    backward compatibility with M8/M8.1 clients.
+    """
+    effective_display = display_currency or reporting_currency or DEFAULT_DISPLAY_CURRENCY
+    effective_reporting = reporting_currency or display_currency or DEFAULT_DISPLAY_CURRENCY
     try:
-        data = portfolio_service.build_portfolio_overview(db, display_currency)
+        data = portfolio_service.build_portfolio_overview(
+            db,
+            effective_display,
+            reporting_currency=effective_reporting,
+        )
     except PortfolioError as exc:
         db.rollback()
         _raise_http(exc)

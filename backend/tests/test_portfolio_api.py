@@ -124,6 +124,10 @@ def get_overview(client: TestClient, display_currency: str = "TRY") -> dict:
     return response.json()
 
 
+def recent_day(days_ago: int = 1) -> date:
+    return utc_now_naive().date() - timedelta(days=days_ago)
+
+
 # ---------------------------------------------------------------------------
 # Empty state and accounts
 # ---------------------------------------------------------------------------
@@ -301,8 +305,9 @@ def test_full_ledger_overview_multicurrency_and_effects(
         instrument_id=ids["AAPL"],
     )
 
-    add_fx(client, "USD", "TRY", 32, "2026-06-03")
-    insert_daily_bar(factory, ids["AAPL"], date(2026, 6, 3), 120.0)
+    price_day = recent_day()
+    add_fx(client, "USD", "TRY", 32, price_day.isoformat())
+    insert_daily_bar(factory, ids["AAPL"], price_day, 120.0)
 
     overview = get_overview(client, "TRY")
     summary = overview["summary"]
@@ -422,8 +427,9 @@ def test_edit_transaction_recalculates_positions_and_prices(
         fx_rate=31,
         instrument_id=ids["AAPL"],
     )
-    add_fx(client, "USD", "TRY", 32, "2026-06-03")
-    insert_daily_bar(factory, ids["AAPL"], date(2026, 6, 3), 120.0)
+    price_day = recent_day()
+    add_fx(client, "USD", "TRY", 32, price_day.isoformat())
+    insert_daily_bar(factory, ids["AAPL"], price_day, 120.0)
 
     updated = client.put(
         f"{BASE}/transactions/{buy['id']}",
@@ -981,9 +987,11 @@ def test_manual_asset_positions_use_latest_valuation_and_flag_missing(
             "unit": "gram",
         },
     ).json()
+    first_val_date = recent_day(2).isoformat()
+    second_val_date = recent_day(1).isoformat()
     client.post(
         f"{BASE}/manual-assets/{gold['id']}/valuations",
-        json={"valuation_date": "2026-01-01", "unit_price": 3000},
+        json={"valuation_date": first_val_date, "unit_price": 3000},
     )
     post_tx(
         client,
@@ -1004,18 +1012,25 @@ def test_manual_asset_positions_use_latest_valuation_and_flag_missing(
     assert position["price_source"] == "manual"
     assert position["market_value"] == 15000
     assert position["unrealized_pnl"] == 0
+    assert position["cost_basis_reporting"] == 15000
+    assert position["market_value_reporting"] == 15000
+    assert position["price_effect_reporting"] == 0
+    assert position["fx_effect_reporting"] == 0
     assert position["warnings"] == []
     assert overview["summary"]["total_value"] == 35000 + 15000
 
     client.post(
         f"{BASE}/manual-assets/{gold['id']}/valuations",
-        json={"valuation_date": "2026-02-01", "unit_price": 3300},
+        json={"valuation_date": second_val_date, "unit_price": 3300},
     )
     updated = get_overview(client, "TRY")
     position = next(row for row in updated["positions"] if row["symbol"] == "GRAM")
     assert position["current_price"] == 3300
     assert position["market_value"] == 16500
     assert position["unrealized_pnl"] == 1500
+    assert position["market_value_reporting"] == 16500
+    assert position["price_effect_reporting"] == 1500
+    assert position["fx_effect_reporting"] == 0
     # Old valuation remains stored.
     history = client.get(f"{BASE}/manual-assets/{gold['id']}/valuations").json()
     assert [row["unit_price"] for row in history] == [3300, 3000]
@@ -1084,19 +1099,30 @@ def test_missing_price_and_missing_fx_states_are_explicit(
         instrument_id=ids["AAPL"],
     )
 
-    # No bar, no FX: both missing flags appear; totals stay None, never estimated.
+    # No bar, no FX: missing price + missing historical FX are explicit.
     missing_all = get_overview(client, "TRY")
     position = missing_all["positions"][0]
     assert position["current_price"] is None
     assert position["market_value_display"] is None
     assert position["cost_basis_display"] is None
-    assert position["warnings"] == ["missing_price", "missing_fx"]
+    assert position["warnings"] == ["missing_price", "missing_historical_fx", "missing_fx"]
+    detail = position["warning_details"][0]
+    assert detail["code"] == "missing_historical_fx"
+    assert detail["base_currency"] == "USD"
+    assert detail["quote_currency"] == "TRY"
+    assert detail["required_date"] == "2026-01-05"
     assert missing_all["summary"]["total_value"] is None
     assert missing_all["summary"]["missing_price_count"] == 1
     assert missing_all["summary"]["missing_fx_count"] == 1
-    assert set(missing_all["summary"]["warnings"]) == {"missing_price", "missing_fx"}
+    assert missing_all["summary"]["missing_historical_fx_count"] == 1
+    assert missing_all["summary"]["missing_current_fx_count"] == 0
+    assert set(missing_all["summary"]["warnings"]) == {
+        "missing_price",
+        "missing_historical_fx",
+        "missing_fx",
+    }
 
-    # Display in account currency needs no FX and shows only missing price.
+    # Display/reporting in account currency needs no FX and shows only missing price.
     missing_price_only = get_overview(client, "USD")
     usd_position = missing_price_only["positions"][0]
     assert usd_position["cost_basis_display"] == 100
@@ -1106,24 +1132,61 @@ def test_missing_price_and_missing_fx_states_are_explicit(
     assert missing_price_only["summary"]["total_value"] is None
 
     # Latest complete 1d bar is used; a future incomplete bar is ignored.
-    insert_daily_bar(factory, ids["AAPL"], date(2026, 6, 3), 110.0)
+    price_day = recent_day()
+    insert_daily_bar(factory, ids["AAPL"], price_day, 110.0)
     insert_daily_bar(factory, ids["AAPL"], utc_now_naive().date() + timedelta(days=2), 999.0)
     with_fx_less_usd = get_overview(client, "USD")
     assert with_fx_less_usd["positions"][0]["current_price"] == 110
     assert with_fx_less_usd["summary"]["total_value"] == 110
+    assert with_fx_less_usd["summary"]["stale_price_count"] == 0
 
     try_again = get_overview(client, "TRY")
+    # Current and historical trade-date FX are both missing.
+    assert try_again["positions"][0]["warnings"] == [
+        "missing_historical_fx",
+        "missing_current_fx",
+        "missing_fx",
+    ]
+    current_detail = next(
+        row
+        for row in try_again["positions"][0]["warning_details"]
+        if row["code"] == "missing_current_fx"
+    )
+    assert current_detail["base_currency"] == "USD"
+    assert current_detail["quote_currency"] == "TRY"
+    assert current_detail["required_date"] == utc_now_naive().date().isoformat()
     assert try_again["summary"]["total_value"] is None
     assert try_again["summary"]["missing_fx_count"] == 1
+    assert try_again["summary"]["missing_historical_fx_count"] == 1
+    assert try_again["summary"]["missing_current_fx_count"] == 1
 
-    add_fx(client, "USD", "TRY", 30, "2026-06-03")
+    add_fx(client, "USD", "TRY", 30, price_day.isoformat())
     converted = get_overview(client, "TRY")
     assert converted["positions"][0]["current_price"] == 110
     assert converted["positions"][0]["market_value_display"] == 3300
-    assert converted["summary"]["total_value"] == 3300
-    assert converted["summary"]["missing_price_count"] == 0
-    assert converted["summary"]["missing_fx_count"] == 0
-    assert converted["summary"]["warnings"] == []
+    assert converted["positions"][0]["market_value_reporting"] == 3300
+    # Current FX exists, but the trade-date (2026-01-05) historical rate is
+    # still missing for the reporting-currency cost basis: never estimated.
+    assert converted["positions"][0]["cost_basis_reporting"] is None
+    assert converted["positions"][0]["warnings"] == ["missing_historical_fx", "missing_fx"]
+    assert converted["summary"]["missing_fx_count"] == 1
+    assert converted["summary"]["missing_historical_fx_count"] == 1
+    assert converted["summary"]["missing_current_fx_count"] == 0
+    add_fx(client, "USD", "TRY", 28, "2026-01-05")
+    converted_historical = get_overview(client, "TRY")
+    position_hist = converted_historical["positions"][0]
+    assert position_hist["cost_basis_reporting"] == 2800
+    assert position_hist["market_value_reporting"] == 3300
+    assert position_hist["unrealized_pnl_reporting"] == 500
+    assert position_hist["price_effect_reporting"] == 300
+    assert position_hist["fx_effect_reporting"] == 200
+    assert position_hist["warnings"] == []
+    assert converted_historical["summary"]["total_value"] == 3300
+    assert converted_historical["summary"]["missing_price_count"] == 0
+    assert converted_historical["summary"]["missing_fx_count"] == 0
+    assert converted_historical["summary"]["missing_historical_fx_count"] == 0
+    assert converted_historical["summary"]["missing_current_fx_count"] == 0
+    assert converted_historical["summary"]["warnings"] == []
 
 
 def test_partial_update_and_inactive_account_are_reported(
@@ -1145,3 +1208,768 @@ def test_partial_update_and_inactive_account_are_reported(
     assert overview["summary"]["total_value"] == 100
     # Invalid display currency is still rejected on a populated portfolio.
     assert client.get(f"{BASE}", params={"display_currency": "JPY"}).status_code == 422
+    assert client.get(f"{BASE}", params={"reporting_currency": "GBP"}).status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# M8.2 reporting currency integration
+# ---------------------------------------------------------------------------
+
+
+def test_reporting_currency_example_try_usd_eur_with_identities(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, ids = portfolio_context
+    account = make_account(client, "TRY Broker", "TRY")
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="DEPOSIT",
+        executed_at="2026-01-01T10:00:00",
+        quantity=100000,
+        currency="TRY",
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-10T10:00:00",
+        quantity=10,
+        unit_price=100,
+        fee=5,
+        currency="USD",
+        fx_rate=30,
+        instrument_id=ids["AAPL"],
+    )
+    price_day = recent_day()
+    add_fx(client, "USD", "TRY", 32, price_day.isoformat())
+    insert_daily_bar(factory, ids["AAPL"], price_day, 120.0)
+
+    default = client.get(BASE)
+    assert default.status_code == 200, default.text
+    try_overview = default.json()
+    assert try_overview["display_currency"] == "TRY"
+    assert try_overview["reporting_currency"] == "TRY"
+    try_position = try_overview["positions"][0]
+    assert try_position["quantity"] == 10
+    assert try_position["avg_cost"] == 100.5
+    assert try_position["cost_basis"] == 1005
+    assert try_position["market_value"] == 1200
+    assert try_position["unrealized_pnl"] == 195
+    assert try_position["cost_basis_reporting"] == 30150
+    assert try_position["market_value_reporting"] == 38400
+    assert try_position["price_effect_reporting"] == 6240
+    assert try_position["fx_effect_reporting"] == 2010
+    assert try_position["unrealized_pnl_reporting"] == 8250
+    assert try_position["return_pct_reporting"] == pytest.approx(8250 / 30150 * 100)
+    assert try_position["unrealized_pnl_reporting"] == pytest.approx(
+        try_position["price_effect_reporting"] + try_position["fx_effect_reporting"]
+    )
+    assert try_position["market_value_reporting"] - try_position[
+        "cost_basis_reporting"
+    ] == pytest.approx(try_position["unrealized_pnl_reporting"])
+    try_summary = try_overview["summary"]
+    assert try_summary["reporting_currency"] == "TRY"
+    assert try_summary["total_value_reporting"] == 38400 + 69850
+    assert try_summary["total_cost_basis_reporting"] == 30150
+    assert try_summary["unrealized_pnl_reporting"] == 8250
+    assert try_summary["unrealized_price_effect_reporting"] == 6240
+    assert try_summary["unrealized_fx_effect_reporting"] == 2010
+    assert try_summary["return_pct_reporting"] == pytest.approx(8250 / 30150 * 100)
+    try_used_fx = {
+        (row["base_currency"], row["quote_currency"]): row for row in try_summary["used_fx_rates"]
+    }
+    assert set(try_used_fx) == {("USD", "TRY")}
+    assert try_used_fx[("USD", "TRY")]["as_of_date"] == price_day.isoformat()
+    assert try_used_fx[("USD", "TRY")]["stale"] is False
+    assert try_summary["stale_fx_pair_count"] == 0
+    assert try_summary["stale_price_count"] == 0
+    assert try_position["price_date"] == price_day.isoformat()
+    cash_try = {row["currency"]: row for row in try_summary["cash_balances"]}
+    assert cash_try["TRY"]["cash_balance"] == 69850
+    assert cash_try["TRY"]["cash_balance_reporting"] == 69850
+
+    usd_overview = get_overview(client, "USD")
+    usd_summary = usd_overview["summary"]
+    usd_position = usd_overview["positions"][0]
+    assert usd_overview["reporting_currency"] == "USD"
+    assert usd_position["cost_basis_reporting"] == 1005
+    assert usd_position["market_value_reporting"] == 1200
+    assert usd_position["price_effect_reporting"] == 195
+    assert usd_position["fx_effect_reporting"] == 0
+    assert usd_position["unrealized_pnl_reporting"] == 195
+    assert usd_summary["total_positions_value_reporting"] == 1200
+    assert usd_summary["total_cost_basis_reporting"] == 1005
+    assert usd_summary["unrealized_pnl_reporting"] == 195
+    assert usd_summary["unrealized_fx_effect_reporting"] == 0
+    assert usd_summary["unrealized_pnl_reporting"] == pytest.approx(
+        usd_summary["unrealized_price_effect_reporting"]
+        + usd_summary["unrealized_fx_effect_reporting"]
+    )
+    assert usd_summary["total_positions_value_reporting"] - usd_summary[
+        "total_cost_basis_reporting"
+    ] == pytest.approx(usd_summary["unrealized_pnl_reporting"])
+    assert usd_summary["total_cash_value_reporting"] == pytest.approx(69850 / 32)
+    assert usd_summary["total_value_reporting"] == pytest.approx(1200 + 69850 / 32)
+
+    add_fx(client, "USD", "EUR", 0.9, "2026-01-10")
+    add_fx(client, "USD", "EUR", 0.92, price_day.isoformat())
+    eur_response = client.get(BASE, params={"reporting_currency": "EUR"})
+    assert eur_response.status_code == 200, eur_response.text
+    eur_overview = eur_response.json()
+    eur_summary = eur_overview["summary"]
+    eur_position = eur_overview["positions"][0]
+    assert eur_overview["reporting_currency"] == "EUR"
+    assert eur_position["cost_basis_reporting"] == pytest.approx(904.5)
+    assert eur_position["market_value_reporting"] == pytest.approx(1104)
+    assert eur_position["price_effect_reporting"] == pytest.approx(179.4)
+    assert eur_position["fx_effect_reporting"] == pytest.approx(20.1)
+    assert eur_position["unrealized_pnl_reporting"] == pytest.approx(199.5)
+    assert eur_position["unrealized_pnl_reporting"] == pytest.approx(
+        eur_position["price_effect_reporting"] + eur_position["fx_effect_reporting"]
+    )
+    assert eur_position["market_value_reporting"] - eur_position[
+        "cost_basis_reporting"
+    ] == pytest.approx(eur_position["unrealized_pnl_reporting"])
+    assert eur_position["return_pct_reporting"] == pytest.approx(199.5 / 904.5 * 100)
+    assert eur_summary["total_cost_basis_reporting"] == pytest.approx(904.5)
+    assert eur_summary["unrealized_pnl_reporting"] == pytest.approx(199.5)
+    assert eur_summary["unrealized_price_effect_reporting"] == pytest.approx(179.4)
+    assert eur_summary["unrealized_fx_effect_reporting"] == pytest.approx(20.1)
+    assert eur_summary["unrealized_pnl_reporting"] == pytest.approx(
+        eur_summary["unrealized_price_effect_reporting"]
+        + eur_summary["unrealized_fx_effect_reporting"]
+    )
+    assert eur_summary["total_cash_value_reporting"] == pytest.approx(69850 * 0.92 / 32)
+    eur_used_fx = {
+        (row["base_currency"], row["quote_currency"]): row for row in eur_summary["used_fx_rates"]
+    }
+    assert set(eur_used_fx) == {("USD", "TRY"), ("USD", "EUR")}
+    for row in eur_used_fx.values():
+        assert row["as_of_date"] == price_day.isoformat()
+        assert row["stale"] is False
+    assert eur_position["warnings"] == []
+
+
+def test_reporting_currency_missing_historical_fx_is_explicit(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, ids = portfolio_context
+    account = make_account(client, "TRY Broker", "TRY")
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="DEPOSIT",
+        executed_at="2026-01-01T10:00:00",
+        quantity=100000,
+        currency="TRY",
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-10T10:00:00",
+        quantity=10,
+        unit_price=100,
+        fee=5,
+        currency="USD",
+        fx_rate=30,
+        instrument_id=ids["AAPL"],
+    )
+    price_day = recent_day()
+    add_fx(client, "USD", "TRY", 32, price_day.isoformat())
+    add_fx(client, "USD", "EUR", 0.92, price_day.isoformat())
+    insert_daily_bar(factory, ids["AAPL"], price_day, 120.0)
+
+    overview = client.get(BASE, params={"reporting_currency": "EUR"}).json()
+    position = overview["positions"][0]
+    assert position["market_value_reporting"] == pytest.approx(1104)
+    assert position["cost_basis_reporting"] is None
+    assert position["unrealized_pnl_reporting"] is None
+    assert position["price_effect_reporting"] is None
+    assert position["fx_effect_reporting"] is None
+    assert position["warnings"] == ["missing_historical_fx", "missing_fx"]
+    hist_detail = next(
+        row for row in position["warning_details"] if row["code"] == "missing_historical_fx"
+    )
+    assert hist_detail["base_currency"] == "USD"
+    assert hist_detail["quote_currency"] == "EUR"
+    assert hist_detail["required_date"] == "2026-01-10"
+    assert overview["summary"]["total_cost_basis_reporting"] is None
+    assert overview["summary"]["unrealized_pnl_reporting"] is None
+    assert overview["summary"]["missing_fx_count"] == 1
+    assert overview["summary"]["missing_historical_fx_count"] == 1
+    assert overview["summary"]["missing_current_fx_count"] == 0
+    assert len(position["warning_details"]) == 2
+    assert {
+        (row["base_currency"], row["quote_currency"]) for row in position["warning_details"]
+    } == {("USD", "EUR"), ("TRY", "EUR")}
+    assert {
+        (row["code"], row["base_currency"], row["quote_currency"], row["required_date"])
+        for row in overview["summary"]["warning_details"]
+    } == {
+        ("missing_historical_fx", "USD", "EUR", "2026-01-10"),
+        ("missing_historical_fx", "TRY", "EUR", "2026-01-10"),
+    }
+
+    # Only a rate on or before the trade date makes historical cost known.
+    add_fx(client, "USD", "EUR", 0.9, "2026-01-09")
+    overview_after = client.get(BASE, params={"reporting_currency": "EUR"}).json()
+    position_after = overview_after["positions"][0]
+    assert position_after["cost_basis_reporting"] == pytest.approx(904.5)
+    assert position_after["market_value_reporting"] == pytest.approx(1104)
+    assert position_after["unrealized_pnl_reporting"] == pytest.approx(199.5)
+    assert position_after["price_effect_reporting"] == pytest.approx(179.4)
+    assert position_after["fx_effect_reporting"] == pytest.approx(20.1)
+    assert position_after["warnings"] == []
+    assert overview_after["summary"]["missing_fx_count"] == 0
+    assert overview_after["summary"]["missing_historical_fx_count"] == 0
+    assert overview_after["summary"]["missing_current_fx_count"] == 0
+
+
+def test_reporting_multiple_buys_and_partial_sell_api(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, ids = portfolio_context
+    account = make_account(client, "TRY Broker", "TRY")
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-01T10:00:00",
+        quantity=10,
+        unit_price=100,
+        fee=10,
+        currency="USD",
+        fx_rate=30,
+        instrument_id=ids["AAPL"],
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-02T10:00:00",
+        quantity=10,
+        unit_price=120,
+        fee=10,
+        currency="USD",
+        fx_rate=32,
+        instrument_id=ids["AAPL"],
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="SELL",
+        executed_at="2026-01-03T10:00:00",
+        quantity=5,
+        unit_price=130,
+        fee=5,
+        currency="USD",
+        fx_rate=31,
+        instrument_id=ids["AAPL"],
+    )
+    price_day = recent_day()
+    add_fx(client, "USD", "TRY", 33, price_day.isoformat())
+    insert_daily_bar(factory, ids["AAPL"], price_day, 125.0)
+
+    overview = get_overview(client, "TRY")
+    position = overview["positions"][0]
+    assert position["quantity"] == 15
+    assert position["avg_cost"] == 111
+    assert position["cost_basis_reporting"] == 51765
+    assert position["market_value_reporting"] == 61875
+    assert position["price_effect_reporting"] == 6930
+    assert position["fx_effect_reporting"] == 3180
+    assert position["unrealized_pnl_reporting"] == 10110
+    assert position["unrealized_pnl_reporting"] == pytest.approx(
+        position["price_effect_reporting"] + position["fx_effect_reporting"]
+    )
+    assert position["market_value_reporting"] - position["cost_basis_reporting"] == pytest.approx(
+        position["unrealized_pnl_reporting"]
+    )
+    summary = overview["summary"]
+    assert summary["total_cost_basis_reporting"] == 51765
+    assert summary["unrealized_pnl_reporting"] == 10110
+    assert summary["unrealized_price_effect_reporting"] == 6930
+    assert summary["unrealized_fx_effect_reporting"] == 3180
+    assert summary["realized_pnl_reporting"] == 2740
+    assert summary["realized_price_effect_reporting"] == 2790
+    assert summary["realized_fx_effect_reporting"] == -50
+    assert summary["unrealized_pnl_reporting"] == pytest.approx(
+        summary["unrealized_price_effect_reporting"] + summary["unrealized_fx_effect_reporting"]
+    )
+    assert summary["total_positions_value_reporting"] - summary[
+        "total_cost_basis_reporting"
+    ] == pytest.approx(summary["unrealized_pnl_reporting"])
+    assert position["warnings"] == []
+    assert summary["warnings"] == []
+    assert summary["realized_pnl_reporting"] == pytest.approx(
+        summary["realized_price_effect_reporting"] + summary["realized_fx_effect_reporting"]
+    )
+
+
+def test_used_fx_pairs_have_own_dates_and_stale_fx_price_are_explicit(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, ids = portfolio_context
+    account = make_account(client, "TRY Broker", "TRY")
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="DEPOSIT",
+        executed_at="2026-01-01T10:00:00",
+        quantity=100000,
+        currency="TRY",
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-10T10:00:00",
+        quantity=10,
+        unit_price=100,
+        fee=5,
+        currency="USD",
+        fx_rate=30,
+        instrument_id=ids["AAPL"],
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-10T10:05:00",
+        quantity=5,
+        unit_price=50,
+        fee=2,
+        currency="USD",
+        fx_rate=30,
+        instrument_id=ids["MSFT"],
+    )
+    fresh_day = recent_day(1)
+    stale_day = recent_day(10)
+    # USD/TRY is fresh, USD/EUR latest quote is stale. A historical USD/EUR
+    # quote on the trade date still makes reporting cost known.
+    add_fx(client, "USD", "TRY", 32, fresh_day.isoformat())
+    add_fx(client, "USD", "EUR", 0.9, "2026-01-10")
+    add_fx(client, "USD", "EUR", 0.92, stale_day.isoformat())
+    insert_daily_bar(factory, ids["AAPL"], fresh_day, 120.0)
+    insert_daily_bar(factory, ids["MSFT"], stale_day, 60.0)
+
+    overview = client.get(BASE, params={"reporting_currency": "EUR"}).json()
+    summary = overview["summary"]
+    assert "latest_fx_date" not in summary
+    assert "latest_price_date" not in summary
+    used = {(row["base_currency"], row["quote_currency"]): row for row in summary["used_fx_rates"]}
+    assert set(used) == {("USD", "TRY"), ("USD", "EUR")}
+    assert used[("USD", "TRY")]["as_of_date"] == fresh_day.isoformat()
+    assert used[("USD", "TRY")]["stale"] is False
+    assert used[("USD", "EUR")]["as_of_date"] == stale_day.isoformat()
+    assert used[("USD", "EUR")]["stale"] is True
+    assert used[("USD", "EUR")]["age_days"] == (utc_now_naive().date() - stale_day).days
+    assert summary["stale_fx_pair_count"] == 1
+    assert summary["stale_price_count"] == 1
+    assert "stale_fx" in summary["warnings"]
+    assert "stale_price" in summary["warnings"]
+
+    positions = {row["symbol"]: row for row in overview["positions"]}
+    assert positions["AAPL"]["price_date"] == fresh_day.isoformat()
+    assert "stale_price" not in positions["AAPL"]["warnings"]
+    assert "stale_fx" in positions["AAPL"]["warnings"]
+    assert positions["MSFT"]["price_date"] == stale_day.isoformat()
+    assert "stale_price" in positions["MSFT"]["warnings"]
+    assert "stale_fx" in positions["MSFT"]["warnings"]
+    assert any(
+        detail["code"] == "stale_price" and detail["observed_date"] == stale_day.isoformat()
+        for detail in positions["MSFT"]["warning_details"]
+    )
+    assert any(
+        detail["code"] == "stale_fx"
+        and detail["base_currency"] == "USD"
+        and detail["quote_currency"] == "EUR"
+        and detail["observed_date"] == stale_day.isoformat()
+        for detail in positions["AAPL"]["warning_details"]
+    )
+    assert "stale_fx" in overview["accounts"][0]["warnings"]
+
+
+def test_missing_current_fx_with_historical_cost_known(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, ids = portfolio_context
+    account = make_account(client, "TRY Broker", "TRY")
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="DEPOSIT",
+        executed_at="2026-01-01T10:00:00",
+        quantity=100000,
+        currency="TRY",
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-10T10:00:00",
+        quantity=10,
+        unit_price=100,
+        fee=5,
+        currency="USD",
+        fx_rate=30,
+        instrument_id=ids["AAPL"],
+    )
+    price_day = recent_day()
+    insert_daily_bar(factory, ids["AAPL"], price_day, 120.0)
+    # No stored USD/TRY: historical reporting cost is known from tx.fx_rate
+    # because the account currency equals the reporting currency, but current
+    # market valuation needs a current USD/TRY rate that is missing.
+    overview = get_overview(client, "TRY")
+    position = overview["positions"][0]
+    assert position["cost_basis_reporting"] == 30150
+    assert position["market_value_reporting"] is None
+    assert position["unrealized_pnl_reporting"] is None
+    assert position["price_effect_reporting"] is None
+    assert position["fx_effect_reporting"] is None
+    assert position["warnings"] == ["missing_current_fx", "missing_fx"]
+    detail = position["warning_details"][0]
+    assert detail == {
+        "code": "missing_current_fx",
+        "base_currency": "USD",
+        "quote_currency": "TRY",
+        "required_date": utc_now_naive().date().isoformat(),
+        "observed_date": None,
+        "context": "market_valuation",
+    }
+    summary = overview["summary"]
+    assert summary["missing_historical_fx_count"] == 0
+    assert summary["missing_current_fx_count"] == 1
+    assert summary["missing_fx_count"] == 1
+    assert "missing_historical_fx" not in summary["warnings"]
+
+
+def test_three_currency_trade_fx_cross_uses_tx_rate_direction(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, ids = portfolio_context
+    account = make_account(client, "USD Broker", "USD")
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="DEPOSIT",
+        executed_at="2026-01-01T10:00:00",
+        quantity=10000,
+        currency="USD",
+    )
+    # Asset EUR, account USD, reporting TRY. tx.fx_rate = 1.10 USD per 1 EUR.
+    # Historical stored rates: only USD/TRY=30 on trade date and EUR/USD only
+    # on the current date, so direct historical EUR->TRY is unavailable and
+    # the exact cross must be 1.10 * 30 = 33 TRY/EUR (not inverse).
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-10T10:00:00",
+        quantity=10,
+        unit_price=100,
+        fee=5,
+        currency="EUR",
+        fx_rate=1.1,
+        instrument_id=ids["VWCE"],
+    )
+    price_day = recent_day()
+    add_fx(client, "USD", "TRY", 30, "2026-01-10")
+    add_fx(client, "USD", "TRY", 32, price_day.isoformat())
+    add_fx(client, "EUR", "USD", 1.2, price_day.isoformat())
+    insert_daily_bar(factory, ids["VWCE"], price_day, 120.0)
+
+    overview = get_overview(client, "TRY")
+    position = overview["positions"][0]
+    # 1005 EUR * (1.10 USD/EUR * 30 TRY/USD) = 33165 TRY
+    assert position["cost_basis_reporting"] == 33165
+    # Current EUR->TRY = 1.2 * 32 = 38.4; MV = 1200 EUR * 38.4 = 46080 TRY
+    assert position["market_value_reporting"] == 46080
+    assert position["price_effect_reporting"] == 7488
+    assert position["fx_effect_reporting"] == 5427
+    assert position["unrealized_pnl_reporting"] == 12915
+    assert position["unrealized_pnl_reporting"] == (
+        position["price_effect_reporting"] + position["fx_effect_reporting"]
+    )
+    assert (
+        position["market_value_reporting"] - position["cost_basis_reporting"]
+        == (position["unrealized_pnl_reporting"])
+    )
+    used = {
+        (row["base_currency"], row["quote_currency"]): row
+        for row in overview["summary"]["used_fx_rates"]
+    }
+    assert set(used) == {("USD", "TRY"), ("EUR", "USD")}
+    assert all(row["as_of_date"] == price_day.isoformat() for row in used.values())
+
+
+def test_three_currency_cross_requires_both_real_rates(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, ids = portfolio_context
+    account = make_account(client, "USD Broker", "USD")
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-10T10:00:00",
+        quantity=10,
+        unit_price=100,
+        fee=5,
+        currency="EUR",
+        fx_rate=1.1,
+        instrument_id=ids["VWCE"],
+    )
+    price_day = recent_day()
+    # Current rates exist, but no historical USD->TRY on/before trade date and
+    # no historical EUR->TRY: cross cannot be produced.
+    add_fx(client, "USD", "TRY", 32, price_day.isoformat())
+    add_fx(client, "EUR", "USD", 1.2, price_day.isoformat())
+    insert_daily_bar(factory, ids["VWCE"], price_day, 120.0)
+
+    overview = get_overview(client, "TRY")
+    position = overview["positions"][0]
+    assert position["cost_basis_reporting"] is None
+    assert position["unrealized_pnl_reporting"] is None
+    assert "missing_historical_fx" in position["warnings"]
+    assert "missing_current_fx" not in position["warnings"]
+    details = {
+        (row["base_currency"], row["quote_currency"], row["required_date"])
+        for row in position["warning_details"]
+        if row["code"] == "missing_historical_fx"
+    }
+    assert ("EUR", "TRY", "2026-01-10") in details
+    assert ("USD", "TRY", "2026-01-10") in details
+    assert overview["summary"]["missing_historical_fx_count"] == 1
+    assert overview["summary"]["missing_current_fx_count"] == 0
+
+
+def test_inverse_historical_fx_and_rounding_identities_api(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, ids = portfolio_context
+    account = make_account(client, "USD Broker", "USD")
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-10T10:00:00",
+        quantity=3,
+        unit_price=100,
+        fee=1,
+        currency="USD",
+        instrument_id=ids["AAPL"],
+    )
+    price_day = recent_day()
+    # Stored pair is EUR/USD (1 EUR = 1.1 then 1.2 USD); USD->EUR must invert.
+    add_fx(client, "EUR", "USD", 1.1, "2026-01-10")
+    add_fx(client, "EUR", "USD", 1.2, price_day.isoformat())
+    insert_daily_bar(factory, ids["AAPL"], price_day, 120.0)
+
+    overview = client.get(BASE, params={"reporting_currency": "EUR"}).json()
+    position = overview["positions"][0]
+    assert position["cost_basis_reporting"] == pytest.approx(301 / 1.1, abs=1e-8)
+    assert position["market_value_reporting"] == pytest.approx(300, abs=1e-8)
+    assert position["price_effect_reporting"] == pytest.approx(49.16666667, abs=1e-8)
+    assert position["unrealized_pnl_reporting"] == pytest.approx(26.36363636, abs=1e-8)
+    price_plus_fx = position["price_effect_reporting"] + position["fx_effect_reporting"]
+    assert round(price_plus_fx - position["unrealized_pnl_reporting"], 8) == 0
+    mv_minus_cost = position["market_value_reporting"] - position["cost_basis_reporting"]
+    assert round(mv_minus_cost - position["unrealized_pnl_reporting"], 8) == 0
+    summary = overview["summary"]
+    assert (
+        round(
+            summary["unrealized_price_effect_reporting"]
+            + summary["unrealized_fx_effect_reporting"]
+            - summary["unrealized_pnl_reporting"],
+            8,
+        )
+        == 0
+    )
+    assert (
+        round(
+            summary["total_positions_value_reporting"]
+            - summary["total_cost_basis_reporting"]
+            - summary["unrealized_pnl_reporting"],
+            8,
+        )
+        == 0
+    )
+
+
+def test_cash_only_transactions_do_not_change_position_performance(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, ids = portfolio_context
+    account = make_account(client, "TRY Broker", "TRY")
+    usd_account = make_account(client, "USD Kasa", "USD")
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="DEPOSIT",
+        executed_at="2026-01-01T10:00:00",
+        quantity=100000,
+        currency="TRY",
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-10T10:00:00",
+        quantity=10,
+        unit_price=100,
+        fee=5,
+        currency="USD",
+        fx_rate=30,
+        instrument_id=ids["AAPL"],
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="SELL",
+        executed_at="2026-01-11T10:00:00",
+        quantity=2,
+        unit_price=110,
+        fee=2,
+        currency="USD",
+        fx_rate=31,
+        instrument_id=ids["AAPL"],
+    )
+    price_day = recent_day()
+    add_fx(client, "USD", "TRY", 32, price_day.isoformat())
+    insert_daily_bar(factory, ids["AAPL"], price_day, 120.0)
+    baseline = get_overview(client, "TRY")
+    base_position = baseline["positions"][0]
+    base_summary = baseline["summary"]
+
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="WITHDRAWAL",
+        executed_at="2026-01-12T10:00:00",
+        quantity=1000,
+        currency="TRY",
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="FEE",
+        executed_at="2026-01-13T10:00:00",
+        quantity=50,
+        currency="TRY",
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="DIVIDEND",
+        executed_at="2026-01-14T10:00:00",
+        quantity=20,
+        fee=2,
+        currency="USD",
+        fx_rate=32,
+        instrument_id=ids["AAPL"],
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="TRANSFER",
+        executed_at="2026-01-15T10:00:00",
+        quantity=500,
+        currency="TRY",
+        fx_rate=32,
+        transfer_account_id=usd_account["id"],
+    )
+    post_tx(
+        client,
+        account_id=usd_account["id"],
+        transaction_type="DEPOSIT",
+        executed_at="2026-01-16T10:00:00",
+        quantity=100,
+        currency="USD",
+    )
+    after = get_overview(client, "TRY")
+    after_position = after["positions"][0]
+    after_summary = after["summary"]
+    for field in (
+        "quantity",
+        "cost_basis_reporting",
+        "market_value_reporting",
+        "unrealized_pnl_reporting",
+        "price_effect_reporting",
+        "fx_effect_reporting",
+        "return_pct_reporting",
+    ):
+        assert after_position[field] == base_position[field]
+    for field in (
+        "total_cost_basis_reporting",
+        "total_positions_value_reporting",
+        "unrealized_pnl_reporting",
+        "unrealized_price_effect_reporting",
+        "unrealized_fx_effect_reporting",
+        "return_pct_reporting",
+        "realized_pnl_reporting",
+        "realized_price_effect_reporting",
+        "realized_fx_effect_reporting",
+    ):
+        assert after_summary[field] == base_summary[field]
+    assert after_summary["total_cash_value_reporting"] != base_summary["total_cash_value_reporting"]
+
+
+def test_realized_reporting_recomputes_when_missing_historical_fx_is_added(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, ids = portfolio_context
+    account = make_account(client, "USD Broker", "USD")
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-10T10:00:00",
+        quantity=10,
+        unit_price=100,
+        fee=5,
+        currency="USD",
+        instrument_id=ids["AAPL"],
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="SELL",
+        executed_at="2026-02-10T10:00:00",
+        quantity=4,
+        unit_price=130,
+        fee=2,
+        currency="USD",
+        instrument_id=ids["AAPL"],
+    )
+    price_day = recent_day()
+    add_fx(client, "USD", "TRY", 32, price_day.isoformat())
+    insert_daily_bar(factory, ids["AAPL"], price_day, 120.0)
+
+    overview = get_overview(client, "TRY")
+    assert overview["summary"]["realized_pnl_reporting"] is None
+    assert overview["positions"][0]["cost_basis_reporting"] is None
+    assert "missing_historical_fx" in overview["positions"][0]["warnings"]
+
+    # Reporting fields are recomputed from the ledger on every overview; adding
+    # the missing historical rates makes prior realized P/L known without any
+    # transaction rewrite or persisted-state migration.
+    add_fx(client, "USD", "TRY", 30, "2026-01-10")
+    add_fx(client, "USD", "TRY", 31, "2026-02-10")
+    healed = get_overview(client, "TRY")
+    position = healed["positions"][0]
+    summary = healed["summary"]
+    assert position["cost_basis_reporting"] == 18090
+    assert position["market_value_reporting"] == 23040
+    assert position["unrealized_pnl_reporting"] == 4950
+    assert position["price_effect_reporting"] == 3744
+    assert position["fx_effect_reporting"] == 1206
+    assert summary["realized_pnl_reporting"] == 3998
+    assert summary["realized_price_effect_reporting"] == 3596
+    assert summary["realized_fx_effect_reporting"] == 402
+    assert summary["realized_pnl_reporting"] == (
+        summary["realized_price_effect_reporting"] + summary["realized_fx_effect_reporting"]
+    )
+    assert position["warnings"] == []

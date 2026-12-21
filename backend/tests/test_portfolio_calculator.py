@@ -701,3 +701,396 @@ def test_account_fee_totals_and_dividend_summary_in_display_currency() -> None:
     assert view.summary.total_value == (
         D("100000") - D("30150") + D("540") - D("50") + D("10") * D("100") * D("32")
     )
+
+
+def _reporting_meta() -> dict[AssetKey, AssetMeta]:
+    return {
+        AAPL: AssetMeta(
+            key=AAPL, symbol="AAPL", name="Apple Inc.", asset_kind="instrument", currency="USD"
+        )
+    }
+
+
+def test_reporting_currency_try_example_matches_financial_identities() -> None:
+    fx = FxTable({("USD", "TRY"): D("32")})
+    ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            cash_tx(1, 1, 1, "DEPOSIT", "100000", currency="TRY"),
+            buy(2, 1, 2, "10", "100", fee="5", currency="USD", fx_rate="30"),
+        ],
+        {AAPL: "USD"},
+        reporting_currency="TRY",
+        reporting_fx=fx,
+    )
+    view = build_portfolio_view(
+        ledger,
+        display_currency="TRY",
+        asset_meta=_reporting_meta(),
+        quotes={AAPL: AssetQuote(D("120"), None, "yfinance")},
+        fx=fx,
+    )
+    position = view.positions[0]
+    assert position.avg_cost == D("100.5")
+    assert position.cost_basis == D("1005")
+    assert position.market_value == D("1200")
+    assert position.unrealized_pnl == D("195")
+    assert position.cost_basis_reporting == D("30150")
+    assert position.market_value_reporting == D("38400")
+    assert position.price_effect_reporting == D("6240")
+    assert position.fx_effect_reporting == D("2010")
+    assert position.unrealized_pnl_reporting == D("8250")
+    assert position.return_pct_reporting == quantize_output(D("8250") / D("30150") * D("100"))
+    assert position.unrealized_pnl_reporting == (
+        position.price_effect_reporting + position.fx_effect_reporting
+    )
+    assert position.market_value_reporting - position.cost_basis_reporting == (
+        position.unrealized_pnl_reporting
+    )
+    summary = view.summary
+    assert summary.reporting_currency == "TRY"
+    assert summary.total_cost_basis_reporting == D("30150")
+    assert summary.total_positions_value_reporting == D("38400")
+    assert summary.total_cash_value_reporting == D("69850")
+    assert summary.total_value_reporting == D("108250")
+    assert summary.unrealized_pnl_reporting == D("8250")
+    assert summary.unrealized_price_effect_reporting == D("6240")
+    assert summary.unrealized_fx_effect_reporting == D("2010")
+    assert summary.unrealized_pnl_reporting == (
+        summary.unrealized_price_effect_reporting + summary.unrealized_fx_effect_reporting
+    )
+    assert summary.total_positions_value_reporting - summary.total_cost_basis_reporting == (
+        summary.unrealized_pnl_reporting
+    )
+    assert summary.return_pct_reporting == quantize_output(D("8250") / D("30150") * D("100"))
+
+
+def test_reporting_currency_usd_and_eur_preserve_historical_cost() -> None:
+    usd_fx = FxTable({("USD", "TRY"): D("32")})
+    usd_ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            cash_tx(1, 1, 1, "DEPOSIT", "100000", currency="TRY"),
+            buy(2, 1, 2, "10", "100", fee="5", currency="USD", fx_rate="30"),
+        ],
+        {AAPL: "USD"},
+        reporting_currency="USD",
+        reporting_fx=usd_fx,
+    )
+    usd_view = build_portfolio_view(
+        usd_ledger,
+        display_currency="USD",
+        asset_meta=_reporting_meta(),
+        quotes={AAPL: AssetQuote(D("120"), None, "yfinance")},
+        fx=usd_fx,
+    )
+    usd_position = usd_view.positions[0]
+    # In USD reporting, a USD asset has no FX effect.
+    assert usd_position.cost_basis_reporting == D("1005")
+    assert usd_position.market_value_reporting == D("1200")
+    assert usd_position.price_effect_reporting == D("195")
+    assert usd_position.fx_effect_reporting == ZERO
+    assert usd_position.unrealized_pnl_reporting == D("195")
+    assert usd_position.return_pct_reporting == quantize_output(D("195") / D("1005") * D("100"))
+    assert usd_view.summary.total_cost_basis_reporting == D("1005")
+    assert usd_view.summary.total_cash_value_reporting == D("69850") / D("32")
+    assert usd_view.summary.total_value_reporting == D("1200") + D("69850") / D("32")
+    assert usd_view.summary.unrealized_fx_effect_reporting == ZERO
+    assert usd_view.summary.unrealized_pnl_reporting == D("195")
+
+    eur_fx = FxTable(
+        {("USD", "EUR"): D("0.92"), ("USD", "TRY"): D("32")},
+        historical={("USD", "EUR"): [(days(2).date(), D("0.9")), (days(10).date(), D("0.92"))]},
+    )
+    eur_ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            cash_tx(1, 1, 1, "DEPOSIT", "100000", currency="TRY"),
+            buy(2, 1, 2, "10", "100", fee="5", currency="USD", fx_rate="30"),
+        ],
+        {AAPL: "USD"},
+        reporting_currency="EUR",
+        reporting_fx=eur_fx,
+    )
+    eur_view = build_portfolio_view(
+        eur_ledger,
+        display_currency="EUR",
+        asset_meta=_reporting_meta(),
+        quotes={AAPL: AssetQuote(D("120"), None, "yfinance")},
+        fx=eur_fx,
+    )
+    eur_position = eur_view.positions[0]
+    assert eur_position.cost_basis_reporting == D("904.5")
+    assert eur_position.market_value_reporting == D("1104")
+    assert eur_position.price_effect_reporting == D("179.4")
+    assert eur_position.fx_effect_reporting == D("20.1")
+    assert eur_position.unrealized_pnl_reporting == D("199.5")
+    assert eur_position.unrealized_pnl_reporting == (
+        eur_position.price_effect_reporting + eur_position.fx_effect_reporting
+    )
+    assert eur_position.market_value_reporting - eur_position.cost_basis_reporting == (
+        eur_position.unrealized_pnl_reporting
+    )
+    assert eur_position.return_pct_reporting == quantize_output(D("199.5") / D("904.5") * D("100"))
+    assert eur_view.summary.unrealized_pnl_reporting == D("199.5")
+    assert eur_view.summary.total_cost_basis_reporting == D("904.5")
+    assert eur_view.summary.total_cash_value_reporting == D("69850") * D("0.92") / D("32")
+
+
+def test_reporting_multiple_buys_and_partial_sell_keep_identities() -> None:
+    fx = FxTable({("USD", "TRY"): D("33")})
+    ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            buy(1, 1, 1, "10", "100", fee="10", currency="USD", fx_rate="30"),
+            buy(2, 1, 2, "10", "120", fee="10", currency="USD", fx_rate="32"),
+            sell(3, 1, 3, "5", "130", fee="5", currency="USD", fx_rate="31"),
+        ],
+        {AAPL: "USD"},
+        reporting_currency="TRY",
+        reporting_fx=fx,
+    )
+    state = ledger.asset_states[(AAPL, 1)]
+    assert state.quantity == D("15")
+    assert state.avg_cost_asset == D("111")
+    assert state.cost_basis_asset == D("1665")
+    assert state.cost_basis_reporting == D("51765")
+    assert state.realized_pnl_reporting == D("2740")
+    assert state.realized_price_effect_reporting == D("2790")
+    assert state.realized_fx_effect_reporting == D("-50")
+    assert state.realized_pnl_reporting == (
+        state.realized_price_effect_reporting + state.realized_fx_effect_reporting
+    )
+    view = build_portfolio_view(
+        ledger,
+        display_currency="TRY",
+        asset_meta=_reporting_meta(),
+        quotes={AAPL: AssetQuote(D("125"), None, "yfinance")},
+        fx=fx,
+    )
+    position = view.positions[0]
+    assert position.cost_basis_reporting == D("51765")
+    assert position.market_value_reporting == D("61875")
+    assert position.price_effect_reporting == D("6930")
+    assert position.fx_effect_reporting == D("3180")
+    assert position.unrealized_pnl_reporting == D("10110")
+    assert position.unrealized_pnl_reporting == (
+        position.price_effect_reporting + position.fx_effect_reporting
+    )
+    assert position.market_value_reporting - position.cost_basis_reporting == (
+        position.unrealized_pnl_reporting
+    )
+    assert view.summary.realized_pnl_reporting == D("2740")
+    assert view.summary.total_cost_basis_reporting == D("51765")
+    assert view.summary.unrealized_pnl_reporting == D("10110")
+    assert view.summary.unrealized_price_effect_reporting == D("6930")
+    assert view.summary.unrealized_fx_effect_reporting == D("3180")
+
+
+def test_reporting_try_asset_has_zero_fx_effect_and_missing_fx_never_estimated() -> None:
+    try_ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            cash_tx(1, 1, 1, "DEPOSIT", "20000", currency="TRY"),
+            buy(
+                2,
+                1,
+                2,
+                "5",
+                "3000",
+                currency="TRY",
+                instrument_id=None,
+                manual_asset_id=7,
+            ),
+        ],
+        {GOLD: "TRY"},
+        reporting_currency="TRY",
+        reporting_fx=FxTable({}),
+    )
+    gold_meta = {
+        GOLD: AssetMeta(
+            key=GOLD,
+            symbol="GOLD",
+            name="Gram Altın",
+            asset_kind="manual_asset",
+            currency="TRY",
+            detail="gold",
+        )
+    }
+    try_view = build_portfolio_view(
+        try_ledger,
+        display_currency="TRY",
+        asset_meta=gold_meta,
+        quotes={GOLD: AssetQuote(D("3200"), None, "manual")},
+        fx=FxTable({}),
+    )
+    gold = try_view.positions[0]
+    assert gold.cost_basis_reporting == D("15000")
+    assert gold.market_value_reporting == D("16000")
+    assert gold.price_effect_reporting == D("1000")
+    assert gold.fx_effect_reporting == ZERO
+    assert gold.unrealized_pnl_reporting == D("1000")
+    assert gold.unrealized_pnl_reporting == (gold.price_effect_reporting + gold.fx_effect_reporting)
+
+    # Missing historical FX: current value can still be reported, but cost and
+    # P/L stay None with a warning rather than being estimated.
+    missing_hist_fx = FxTable({("USD", "EUR"): D("0.92")})
+    missing_hist_ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [buy(1, 1, 2, "10", "100", fee="5", currency="USD", fx_rate="30")],
+        {AAPL: "USD"},
+        reporting_currency="EUR",
+        reporting_fx=missing_hist_fx,
+    )
+    assert missing_hist_ledger.asset_states[(AAPL, 1)].cost_basis_reporting is None
+    missing_hist_view = build_portfolio_view(
+        missing_hist_ledger,
+        display_currency="EUR",
+        asset_meta=_reporting_meta(),
+        quotes={AAPL: AssetQuote(D("120"), None, "yfinance")},
+        fx=missing_hist_fx,
+    )
+    missing_hist = missing_hist_view.positions[0]
+    assert missing_hist.market_value_reporting == D("1104")
+    assert missing_hist.cost_basis_reporting is None
+    assert missing_hist.unrealized_pnl_reporting is None
+    assert missing_hist.price_effect_reporting is None
+    assert missing_hist.fx_effect_reporting is None
+    assert "missing_fx" in missing_hist.warnings
+    assert missing_hist_view.summary.unrealized_pnl_reporting is None
+    assert missing_hist_view.summary.total_cost_basis_reporting is None
+
+    # Missing current FX with historical cost known: cost stays visible, value None.
+    no_current_fx = FxTable(
+        {},
+        historical={("USD", "EUR"): [(days(2).date(), D("0.9"))]},
+    )
+    no_current_ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [buy(1, 1, 2, "10", "100", fee="5", currency="USD", fx_rate="30")],
+        {AAPL: "USD"},
+        reporting_currency="EUR",
+        reporting_fx=no_current_fx,
+    )
+    no_current_view = build_portfolio_view(
+        no_current_ledger,
+        display_currency="EUR",
+        asset_meta=_reporting_meta(),
+        quotes={AAPL: AssetQuote(D("120"), None, "yfinance")},
+        fx=no_current_fx,
+    )
+    no_current = no_current_view.positions[0]
+    assert no_current.cost_basis_reporting == D("904.5")
+    assert no_current.market_value_reporting is None
+    assert no_current.unrealized_pnl_reporting is None
+    assert "missing_fx" in no_current.warnings
+
+
+def test_reporting_third_currency_uses_exact_trade_fx_cross_direction() -> None:
+    eur_asset = AssetKey("instrument", 2)
+    fx = FxTable(
+        {("USD", "TRY"): D("32"), ("EUR", "USD"): D("1.2")},
+        historical={("USD", "TRY"): [(days(2).date(), D("30"))]},
+    )
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [buy(1, 1, 2, "10", "100", fee="5", currency="EUR", fx_rate="1.1", instrument_id=2)],
+        {eur_asset: "EUR"},
+        reporting_currency="TRY",
+        reporting_fx=fx,
+    )
+    state = ledger.asset_states[(eur_asset, 1)]
+    # tx.fx_rate is USD per 1 EUR (1.10); historical USD/TRY is 30 TRY/USD.
+    # asset->reporting = 1.10 * 30 = 33 TRY/EUR; cost = 1005 EUR * 33 = 33165.
+    assert state.cost_basis_reporting == D("33165")
+    meta = {
+        eur_asset: AssetMeta(
+            key=eur_asset,
+            symbol="VWCE",
+            name="VWCE",
+            asset_kind="instrument",
+            currency="EUR",
+        )
+    }
+    view = build_portfolio_view(
+        ledger,
+        display_currency="TRY",
+        asset_meta=meta,
+        quotes={eur_asset: AssetQuote(D("120"), None, "test")},
+        fx=fx,
+    )
+    position = view.positions[0]
+    # Current EUR->TRY = 1.2 * 32 = 38.4.
+    assert position.cost_basis_reporting == D("33165")
+    assert position.market_value_reporting == D("46080")
+    assert position.price_effect_reporting == D("7488")
+    assert position.fx_effect_reporting == D("5427")
+    assert position.unrealized_pnl_reporting == D("12915")
+    assert position.unrealized_pnl_reporting == (
+        position.price_effect_reporting + position.fx_effect_reporting
+    )
+    assert position.market_value_reporting - position.cost_basis_reporting == (
+        position.unrealized_pnl_reporting
+    )
+
+    missing_fx = FxTable({("USD", "TRY"): D("32"), ("EUR", "USD"): D("1.2")})
+    missing_ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [buy(1, 1, 2, "10", "100", fee="5", currency="EUR", fx_rate="1.1", instrument_id=2)],
+        {eur_asset: "EUR"},
+        reporting_currency="TRY",
+        reporting_fx=missing_fx,
+    )
+    missing_state = missing_ledger.asset_states[(eur_asset, 1)]
+    assert missing_state.cost_basis_reporting is None
+    assert set(missing_state.missing_historical_fx_details) == {
+        ("EUR", "TRY", days(2).date()),
+        ("USD", "TRY", days(2).date()),
+    }
+
+
+def test_reporting_rounding_residual_keeps_identities_exact_in_inverse_fx() -> None:
+    fx = FxTable(
+        {("EUR", "USD"): D("1.2")},
+        historical={
+            ("EUR", "USD"): [
+                (days(2).date(), D("1.1")),
+                (days(3).date(), D("1.1")),
+            ]
+        },
+    )
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            buy(1, 1, 2, "3", "100", fee="1", currency="USD", fx_rate="1"),
+            sell(2, 1, 3, "1", "130", fee="0", currency="USD", fx_rate="1"),
+        ],
+        {AAPL: "USD"},
+        reporting_currency="EUR",
+        reporting_fx=fx,
+    )
+    view = build_portfolio_view(
+        ledger,
+        display_currency="EUR",
+        asset_meta=_reporting_meta(),
+        quotes={AAPL: AssetQuote(D("120"), None, "test")},
+        fx=fx,
+    )
+    position = view.positions[0]
+    assert position.unrealized_pnl_reporting == (
+        position.price_effect_reporting + position.fx_effect_reporting
+    )
+    assert position.market_value_reporting - position.cost_basis_reporting == (
+        position.unrealized_pnl_reporting
+    )
+    summary = view.summary
+    assert summary.unrealized_pnl_reporting == (
+        summary.unrealized_price_effect_reporting + summary.unrealized_fx_effect_reporting
+    )
+    assert summary.total_positions_value_reporting - summary.total_cost_basis_reporting == (
+        summary.unrealized_pnl_reporting
+    )
+    if summary.realized_pnl_reporting is not None:
+        assert summary.realized_pnl_reporting == (
+            summary.realized_price_effect_reporting + summary.realized_fx_effect_reporting
+        )

@@ -44,6 +44,10 @@ export const ASSET_KIND_LABELS: Record<string, string> = {
 export const PORTFOLIO_WARNING_LABELS: Record<string, string> = {
   missing_price: "Fiyat verisi yok",
   missing_fx: "Döviz kuru yok",
+  missing_historical_fx: "Geçmiş işlem tarihi için kur yok",
+  missing_current_fx: "Güncel değerleme için kur yok",
+  stale_price: "Fiyat verisi güncel değil",
+  stale_fx: "Döviz kuru güncel değil",
 };
 
 export const TRANSACTION_TYPE_OPTIONS: {

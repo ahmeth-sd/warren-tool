@@ -29,8 +29,35 @@ export type ManualAssetType = (typeof MANUAL_ASSET_TYPES)[number];
 export const ACCOUNT_TYPES = ["broker", "bank", "crypto", "manual", "other"] as const;
 export type AccountType = (typeof ACCOUNT_TYPES)[number];
 
+export interface CashBalance {
+  currency: Currency;
+  cash_balance: number;
+  cash_balance_reporting: number | null;
+}
+
+export interface WarningDetail {
+  code: string;
+  base_currency: string | null;
+  quote_currency: string | null;
+  required_date: string | null;
+  observed_date: string | null;
+  context: string | null;
+}
+
+export interface UsedFxRate {
+  base_currency: Currency;
+  quote_currency: Currency;
+  rate: number;
+  as_of_date: string;
+  source: string;
+  fetched_at: string;
+  age_days: number;
+  stale: boolean;
+}
+
 export interface PortfolioSummary {
   display_currency: Currency;
+  reporting_currency: Currency | null;
   total_value: number | null;
   total_positions_value: number | null;
   total_cash_value: number | null;
@@ -43,11 +70,29 @@ export interface PortfolioSummary {
   realized_fx_effect: number | null;
   dividend_income: number | null;
   fees: number | null;
+  total_value_reporting: number | null;
+  total_positions_value_reporting: number | null;
+  total_cash_value_reporting: number | null;
+  total_cost_basis_reporting: number | null;
+  unrealized_pnl_reporting: number | null;
+  unrealized_price_effect_reporting: number | null;
+  unrealized_fx_effect_reporting: number | null;
+  realized_pnl_reporting: number | null;
+  realized_price_effect_reporting: number | null;
+  realized_fx_effect_reporting: number | null;
+  return_pct_reporting: number | null;
+  missing_historical_fx_count: number;
+  missing_current_fx_count: number;
+  stale_price_count: number;
+  stale_fx_pair_count: number;
+  used_fx_rates: UsedFxRate[];
+  cash_balances: CashBalance[];
   position_count: number;
   account_count: number;
   missing_price_count: number;
   missing_fx_count: number;
   warnings: string[];
+  warning_details: WarningDetail[];
 }
 
 export interface PortfolioAccountView {
@@ -60,6 +105,7 @@ export interface PortfolioAccountView {
   note: string | null;
   cash_balance: number;
   cash_balance_display: number | null;
+  cash_balance_reporting: number | null;
   fx_rate_to_display: number | null;
   deposits: number;
   withdrawals: number;
@@ -69,6 +115,7 @@ export interface PortfolioAccountView {
   transfer_out: number;
   transaction_count: number;
   warnings: string[];
+  warning_details: WarningDetail[];
 }
 
 export interface PortfolioPosition {
@@ -99,7 +146,14 @@ export interface PortfolioPosition {
   realized_pnl_display: number | null;
   dividends_display: number | null;
   fees_display: number | null;
+  market_value_reporting: number | null;
+  cost_basis_reporting: number | null;
+  unrealized_pnl_reporting: number | null;
+  price_effect_reporting: number | null;
+  fx_effect_reporting: number | null;
+  return_pct_reporting: number | null;
   warnings: string[];
+  warning_details: WarningDetail[];
 }
 
 export interface AllocationEntry {
@@ -122,6 +176,7 @@ export interface FxRate {
 
 export interface PortfolioOverview {
   display_currency: Currency;
+  reporting_currency: Currency | null;
   generated_at: string;
   summary: PortfolioSummary;
   accounts: PortfolioAccountView[];
@@ -286,10 +341,10 @@ export function portfolioErrorMessage(error: unknown): string {
 // ---------------------------------------------------------------------------
 
 export async function fetchPortfolioOverview(
-  displayCurrency: Currency,
+  reportingCurrency: Currency,
   signal?: AbortSignal,
 ): Promise<PortfolioOverview> {
-  const params = new URLSearchParams({ display_currency: displayCurrency });
+  const params = new URLSearchParams({ reporting_currency: reportingCurrency });
   const result = await apiGetRaw<PortfolioOverview>(`/portfolio?${params.toString()}`, {
     signal,
   });

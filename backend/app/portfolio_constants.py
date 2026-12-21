@@ -7,6 +7,12 @@ from typing import Final
 SUPPORTED_CURRENCIES: Final[tuple[str, ...]] = ("TRY", "USD", "EUR")
 DEFAULT_DISPLAY_CURRENCY: Final[str] = "TRY"
 
+# Portfolio prices and current FX rates come from daily (1d) bars.  Five
+# calendar days matches the existing M7 dashboard daily staleness rule and
+# tolerates a weekend plus one market holiday without hiding genuinely old
+# valuations.
+PORTFOLIO_STALE_AFTER_DAYS: Final[int] = 5
+
 TRANSACTION_TYPES: Final[tuple[str, ...]] = (
     "BUY",
     "SELL",

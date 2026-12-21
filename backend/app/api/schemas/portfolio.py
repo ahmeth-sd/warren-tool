@@ -204,8 +204,35 @@ class FxRefreshResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class CashBalanceRead(BaseModel):
+    currency: str
+    cash_balance: DecimalJSON
+    cash_balance_reporting: DecimalJSON | None
+
+
+class WarningDetailRead(BaseModel):
+    code: str
+    base_currency: str | None = None
+    quote_currency: str | None = None
+    required_date: date | None = None
+    observed_date: date | None = None
+    context: str | None = None
+
+
+class UsedFxRateRead(BaseModel):
+    base_currency: str
+    quote_currency: str
+    rate: DecimalJSON
+    as_of_date: date
+    source: str
+    fetched_at: datetime
+    age_days: int
+    stale: bool
+
+
 class PortfolioSummaryRead(BaseModel):
     display_currency: str
+    reporting_currency: str | None = None
     total_value: DecimalJSON | None
     total_positions_value: DecimalJSON | None
     total_cash_value: DecimalJSON | None
@@ -218,11 +245,29 @@ class PortfolioSummaryRead(BaseModel):
     realized_fx_effect: DecimalJSON | None
     dividend_income: DecimalJSON | None
     fees: DecimalJSON | None
+    total_value_reporting: DecimalJSON | None = None
+    total_positions_value_reporting: DecimalJSON | None = None
+    total_cash_value_reporting: DecimalJSON | None = None
+    total_cost_basis_reporting: DecimalJSON | None = None
+    unrealized_pnl_reporting: DecimalJSON | None = None
+    unrealized_price_effect_reporting: DecimalJSON | None = None
+    unrealized_fx_effect_reporting: DecimalJSON | None = None
+    realized_pnl_reporting: DecimalJSON | None = None
+    realized_price_effect_reporting: DecimalJSON | None = None
+    realized_fx_effect_reporting: DecimalJSON | None = None
+    return_pct_reporting: DecimalJSON | None = None
+    missing_historical_fx_count: int = 0
+    missing_current_fx_count: int = 0
+    stale_price_count: int = 0
+    stale_fx_pair_count: int = 0
+    used_fx_rates: list[UsedFxRateRead] = Field(default_factory=list)
+    cash_balances: list[CashBalanceRead] = Field(default_factory=list)
     position_count: int
     account_count: int
     missing_price_count: int
     missing_fx_count: int
     warnings: list[str] = Field(default_factory=list)
+    warning_details: list[WarningDetailRead] = Field(default_factory=list)
 
 
 class PortfolioAccountRead(BaseModel):
@@ -235,6 +280,7 @@ class PortfolioAccountRead(BaseModel):
     note: str | None
     cash_balance: DecimalJSON
     cash_balance_display: DecimalJSON | None
+    cash_balance_reporting: DecimalJSON | None = None
     fx_rate_to_display: DecimalJSON | None
     deposits: DecimalJSON
     withdrawals: DecimalJSON
@@ -244,6 +290,7 @@ class PortfolioAccountRead(BaseModel):
     transfer_out: DecimalJSON
     transaction_count: int
     warnings: list[str] = Field(default_factory=list)
+    warning_details: list[WarningDetailRead] = Field(default_factory=list)
 
 
 class PortfolioPositionRead(BaseModel):
@@ -274,7 +321,14 @@ class PortfolioPositionRead(BaseModel):
     realized_pnl_display: DecimalJSON | None
     dividends_display: DecimalJSON | None
     fees_display: DecimalJSON | None
+    market_value_reporting: DecimalJSON | None = None
+    cost_basis_reporting: DecimalJSON | None = None
+    unrealized_pnl_reporting: DecimalJSON | None = None
+    price_effect_reporting: DecimalJSON | None = None
+    fx_effect_reporting: DecimalJSON | None = None
+    return_pct_reporting: DecimalJSON | None = None
     warnings: list[str] = Field(default_factory=list)
+    warning_details: list[WarningDetailRead] = Field(default_factory=list)
 
 
 class AllocationEntryRead(BaseModel):
@@ -288,6 +342,7 @@ class AllocationEntryRead(BaseModel):
 
 class PortfolioOverviewResponse(BaseModel):
     display_currency: str
+    reporting_currency: str | None = None
     generated_at: datetime
     summary: PortfolioSummaryRead
     accounts: list[PortfolioAccountRead]

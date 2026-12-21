@@ -2,6 +2,7 @@ import type { PortfolioPosition } from "../../api/portfolio";
 import {
   assetKindLabel,
   formatMoney,
+  formatPercent,
   formatPortfolioDate,
   formatQuantity,
   formatSignedMoney,
@@ -38,15 +39,13 @@ function ValueWithDisplay({
         {formatter(original, currency)}
       </div>
       <div className="text-xs text-slate-500">
-        {display == null
-          ? "Görüntüleme kuru yok"
-          : formatter(display, displayCurrency)}
+        {display == null ? "Raporlama kuru yok" : formatter(display, displayCurrency)}
       </div>
     </div>
   );
 }
 
-function DisplayOnlySigned({
+function ReportingSigned({
   value,
   currency,
 }: {
@@ -65,12 +64,16 @@ function DisplayOnlySigned({
 
 export function PositionsTable({ positions, displayCurrency }: PositionsTableProps) {
   return (
-    <section aria-label="Pozisyonlar" className="rounded-xl border border-slate-200 bg-white shadow-sm">
+    <section
+      aria-label="Pozisyonlar"
+      className="rounded-xl border border-slate-200 bg-white shadow-sm"
+    >
       <div className="border-b border-slate-200 px-4 py-3">
         <h3 className="text-base font-semibold text-slate-900">Pozisyonlar</h3>
         <p className="mt-0.5 text-xs text-slate-500">
-          Orijinal para birimi tutarları ve {displayCurrency} karşılıkları birlikte gösterilir.
-          Gerçekleşmemiş K/Z fiyat ve kur etkisi olarak ayrıştırılır; eksik veriler tahmin edilmez.
+          Piyasa değeri, maliyet ve gerçekleşmemiş K/Z {displayCurrency} raporlama para biriminde
+          gösterilir. Varlık para birimi tutarları, fiyat etkisi ve kur etkisi satır detayındadır;
+          eksik veriler tahmin edilmez.
         </p>
       </div>
       {positions.length === 0 ? (
@@ -89,11 +92,13 @@ export function PositionsTable({ positions, displayCurrency }: PositionsTablePro
                 <th className="px-4 py-2 text-right font-medium">Piyasa Değeri</th>
                 <th className="px-4 py-2 text-right font-medium">Maliyet Tabanı</th>
                 <th className="px-4 py-2 text-right font-medium">Gerçekleşmemiş K/Z</th>
-                <th className="px-4 py-2 text-right font-medium">Fiyat Etkisi</th>
-                <th className="px-4 py-2 text-right font-medium">Kur Etkisi</th>
+                <th className="px-4 py-2 text-right font-medium">
+                  Gerçekleşmemiş Pozisyon Getirisi
+                </th>
                 <th className="px-4 py-2 text-right font-medium">Gerçekleşmiş K/Z</th>
                 <th className="px-4 py-2 text-right font-medium">Temettü</th>
                 <th className="px-4 py-2 text-right font-medium">Ücret</th>
+                <th className="px-4 py-2 font-medium">Detay</th>
                 <th className="px-4 py-2 font-medium">Uyarılar</th>
               </tr>
             </thead>
@@ -137,56 +142,45 @@ export function PositionsTable({ positions, displayCurrency }: PositionsTablePro
                             {formatMoney(position.current_price, position.currency)}
                           </div>
                           <div className="text-xs text-slate-500">
-                            {formatPortfolioDate(position.price_date)}
+                            Fiyat tarihi: {formatPortfolioDate(position.price_date)}
                             {position.price_source ? ` · ${position.price_source}` : ""}
                           </div>
                         </>
                       )}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      {position.market_value == null ? (
+                      {position.market_value_reporting == null ? (
                         <span className="text-amber-700">Hesaplanamıyor</span>
                       ) : (
-                        <ValueWithDisplay
-                          original={position.market_value}
-                          display={position.market_value_display}
-                          currency={position.currency}
-                          displayCurrency={displayCurrency}
-                        />
+                        <span className="font-medium text-slate-800">
+                          {formatMoney(position.market_value_reporting, displayCurrency)}
+                        </span>
                       )}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <ValueWithDisplay
-                        original={position.cost_basis}
-                        display={position.cost_basis_display}
-                        currency={position.currency}
-                        displayCurrency={displayCurrency}
-                      />
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      {position.unrealized_pnl == null ? (
-                        <span className="text-amber-700">Fiyat eksik</span>
+                      {position.cost_basis_reporting == null ? (
+                        <span className="text-slate-500">—</span>
                       ) : (
-                        <ValueWithDisplay
-                          original={position.unrealized_pnl}
-                          display={position.unrealized_pnl_display}
-                          currency={position.currency}
-                          displayCurrency={displayCurrency}
-                          signed
-                        />
+                        <span className="font-medium text-slate-800">
+                          {formatMoney(position.cost_basis_reporting, displayCurrency)}
+                        </span>
                       )}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <DisplayOnlySigned
-                        value={position.price_effect_display}
-                        currency={displayCurrency}
-                      />
+                      {position.unrealized_pnl_reporting == null ? (
+                        <span className="text-amber-700">
+                          {missingPrice ? "Fiyat eksik" : "Hesaplanamıyor"}
+                        </span>
+                      ) : (
+                        <span
+                          className={`font-medium ${pnlToneClass(position.unrealized_pnl_reporting)}`}
+                        >
+                          {formatSignedMoney(position.unrealized_pnl_reporting, displayCurrency)}
+                        </span>
+                      )}
                     </td>
-                    <td className="px-4 py-3 text-right">
-                      <DisplayOnlySigned
-                        value={position.fx_effect_display}
-                        currency={displayCurrency}
-                      />
+                    <td className="px-4 py-3 text-right font-medium">
+                      {formatPercent(position.return_pct_reporting)}
                     </td>
                     <td className="px-4 py-3 text-right">
                       <ValueWithDisplay
@@ -214,18 +208,99 @@ export function PositionsTable({ positions, displayCurrency }: PositionsTablePro
                       />
                     </td>
                     <td className="px-4 py-3">
+                      <details className="min-w-44 text-xs">
+                        <summary className="cursor-pointer font-medium text-slate-700">
+                          Detay
+                        </summary>
+                        <div className="mt-2 space-y-2 rounded-md border border-slate-200 bg-slate-50 p-2">
+                          <div className="flex justify-between gap-3">
+                            <span className="text-slate-500">Fiyat etkisi</span>
+                            <ReportingSigned
+                              value={position.price_effect_reporting}
+                              currency={displayCurrency}
+                            />
+                          </div>
+                          <div className="flex justify-between gap-3">
+                            <span className="text-slate-500">Kur etkisi</span>
+                            <ReportingSigned
+                              value={position.fx_effect_reporting}
+                              currency={displayCurrency}
+                            />
+                          </div>
+                          <dl className="space-y-1 border-t border-slate-200 pt-2">
+                            <div className="flex justify-between gap-3">
+                              <dt className="text-slate-500">
+                                Varlık maliyeti ({position.currency})
+                              </dt>
+                              <dd className="font-medium text-slate-800">
+                                {formatMoney(position.cost_basis, position.currency)}
+                              </dd>
+                            </div>
+                            <div className="flex justify-between gap-3">
+                              <dt className="text-slate-500">
+                                Varlık piyasa değeri ({position.currency})
+                              </dt>
+                              <dd className="font-medium text-slate-800">
+                                {position.market_value == null
+                                  ? "—"
+                                  : formatMoney(position.market_value, position.currency)}
+                              </dd>
+                            </div>
+                            <div className="flex justify-between gap-3">
+                              <dt className="text-slate-500">Varlık K/Z ({position.currency})</dt>
+                              <dd
+                                className={`font-medium ${
+                                  position.unrealized_pnl == null
+                                    ? "text-slate-500"
+                                    : pnlToneClass(position.unrealized_pnl)
+                                }`}
+                              >
+                                {position.unrealized_pnl == null
+                                  ? "—"
+                                  : formatSignedMoney(position.unrealized_pnl, position.currency)}
+                              </dd>
+                            </div>
+                          </dl>
+                          <p className="text-slate-500">
+                            Fiyat etkisi fiyat değişiminin, kur etkisi işlem anındaki kur ile güncel
+                            kur farkının raporlama para birimindeki katkısıdır.
+                          </p>
+                        </div>
+                      </details>
+                    </td>
+                    <td className="px-4 py-3">
                       {position.warnings.length === 0 ? (
                         <span className="text-xs text-slate-500">—</span>
                       ) : (
                         <div className="flex flex-wrap gap-1">
-                          {position.warnings.map((warning) => (
-                            <span
-                              key={warning}
-                              className="inline-flex rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800"
-                            >
-                              {portfolioWarningLabel(warning)}
-                            </span>
-                          ))}
+                          {position.warnings.map((warning) => {
+                            const detail = (position.warning_details ?? []).find(
+                              (item) => item.code === warning,
+                            );
+                            const pairLabel =
+                              detail?.base_currency && detail?.quote_currency
+                                ? ` ${detail.base_currency}/${detail.quote_currency}`
+                                : "";
+                            const dateLabel = detail?.required_date
+                              ? ` (${formatPortfolioDate(detail.required_date)})`
+                              : "";
+                            const staleSuffix =
+                              warning === "stale_fx" && detail?.observed_date
+                                ? ` · kur tarihi ${formatPortfolioDate(detail.observed_date)}`
+                                : "";
+                            return (
+                              <span
+                                key={warning}
+                                title={`${portfolioWarningLabel(warning)}${pairLabel}${dateLabel}${staleSuffix}`}
+                                className="inline-flex rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800"
+                              >
+                                {portfolioWarningLabel(warning)}
+                                {warning === "missing_historical_fx" || warning === "missing_current_fx"
+                                  ? `${pairLabel}${dateLabel}`
+                                  : ""}
+                              </span>
+                            );
+                          })}
                         </div>
                       )}
                     </td>

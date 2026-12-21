@@ -138,6 +138,22 @@ Her milestone kendi içinde test edilebilir ve bağımsızdır. Kullanıcı onay
 
 ---
 
+## M8.2 – Raporlama Para Birimi ve Veri Kalitesi Entegrasyonu ✅ Tamamlandı
+- **Amaç:** M8/M8.1 portföy defteri üzerinde TRY/USD/EUR raporlama para birimi, tarihsel maliyet korumalı fiyat/kur etkisi ayrıştırması, ayrıntılı veri kalitesi uyarıları ve frontend entegrasyonunu tamamlamak; mevcut API davranışını ve IBKR import sözleşmesini korumak.
+- **Kapsam ve Görevler:**
+  - `calculate_ledger` raporlama para birimi izi (`cost_basis_reporting`, `avg_cost_reporting`, gerçekleşmiş raporlama K/Z, fiyat/kur etkileri); `FxTable.rate_at` ile tarihsel doğrudan/ters/çapraz kur ve `resolve` ile kullanılan saklı FX çifti izleme — [D-023](DECISIONS.md#d-023-m82-raporlama-para-birimi-tryusdeur-ve-tarihsel-maliyet-entegrasyonu), [D-024](DECISIONS.md#d-024-m82-denetim-düzeltmeleri--veri-tazeliği-ayrıntılı-fx-uyarıları-üçlü-kur-ve-yuvarlama-politikası).
+  - `build_portfolio_overview(session, display_currency, reporting_currency=None)` ve `GET /api/portfolio`: `reporting_currency` (varsayılan TRY) + legacy `display_currency`; eski `_display` alanları korunurken `_reporting` alanları, `return_pct_reporting`, `cash_balances`, `used_fx_rates`, `warning_details` ve ayrıştırılmış uyarı/sayaçlar.
+  - Veri kalitesi: `missing_historical_fx` / `missing_current_fx` ayrımı (legacy `missing_fx` korunur), eksik kur çifti/tarih detayı; `PORTFOLIO_STALE_AFTER_DAYS = 5` ile `stale_fx`/`stale_price`; eski veri güncelmiş gibi gösterilmez.
+  - Üçlü para birimi: doğrudan tarihsel varlık→raporlama kuru yoksa işlemdeki `tx.fx_rate` (hesap/varlık) × tarihsel hesap→raporlama kuru ile kesin çapraz; iki gerçek kur yoksa `None`.
+  - Yuvarlama: 8 ondalık API çıktısında `unrealized = mv−cost`, `fx_effect = unrealized−price_effect`, `realized_fx = realized_pnl−realized_price` residual politikasıyla eşitlikler tam korunur.
+  - Frontend: raporlama para birimi seçici (TRY varsayılan/USD/EUR), “Gerçekleşmemiş Pozisyon Getirisi” etiketi, kullanılan FX kurları kartı (çift bazlı tarih/eski veri), pozisyon bazlı fiyat tarihi, eksik/eski FX uyarıları; fiyat/kur etkisi açılabilir `Detay` alanında.
+  - Denetim incelemesi: IBKR CSV'de timezone metadata'sı olmadığı doğrulandı, parser duvar saatini dönüştürmeden koruyor; eksik tarihsel FX sonrası `realized_*_reporting=None` kalıcı değil, kur eklenince sonraki istekte yeniden hesaplanıyor.
+- **Kapsam/kabul sapmaları:** İlk M8.2 taslağındaki global `latest_fx_date`/`latest_price_date` alanları denetim sonrası kaldırıldı; yerine `used_fx_rates` + pozisyon bazlı `price_date` getirildi. 5 günlük staleness eşiği, ayrıştırılmış FX uyarı kodları/detayları ve üçlü para birimi çapraz fallback'i denetim düzeltmesi olarak kapsama eklendi. `missing_fx` geriye dönük uyumluluk için korunuyor. Legacy `_display` maliyet semantiği değiştirilmedi.
+- **Kabul Kriterleri:** Backend `ruff check app tests`/`ruff format --check app tests` ve `pytest` (444 passed, 1 skipped; gerçek IBKR CSV testi env ile 1 passed) yeşil; frontend `typecheck`/`lint`/`vitest` (82 test)/`build` yeşil; eşitlikler TRY/USD/EUR, çoklu alım/kısmi satış, ters kur, üçlü para birimi ve eksik/eski FX senaryolarında doğrulanmış; gerçek kullanıcı DB'si değişmemiş; migration/seed/import çalıştırılmamış; commit/push yapılmamıştır.
+- **Test Gereksinimleri:** Hesaplayıcı birim testleri (WAC, kısmi satış, tarihsel raporlama maliyeti, fiyat/kur etkisi, üçlü kur, ters kur/yuvarlama, eksik FX, manuel varlık), API entegrasyon testleri (raporlama para birimleri, eski/yeni FX tarihleri, stale fiyat/kur, ayrıntılı uyarılar, nakit işlemlerinin performansı etkilememesi, kendi kendini onaran gerçekleşmiş K/Z), IBKR import/gerçek CSV kabul testi ve frontend raporlama/tarih/uyarı testleri.
+
+---
+
 ## M7 – Watchlist ve Yatırımcı Paneli ✅ Tamamlandı
 - **Amaç:** Tek enstrümanlık grafik çalışma alanını, tüm izleme listesini tek toplu istekle yatırımcı bakışıyla sunan, güvenli senkronizasyon ve manuel AI raporu erişimi sağlayan bir panele dönüştürmek; mevcut M1–M6/M4.1 sözleşmelerini korumak.
 - **Kapsam ve Görevler:**
