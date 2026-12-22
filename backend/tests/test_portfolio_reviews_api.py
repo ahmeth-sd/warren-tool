@@ -12,6 +12,15 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.ai.errors import (
+    LLMAuthError,
+    LLMConfigurationError,
+    LLMInvalidOutputError,
+    LLMProviderError,
+    LLMRateLimitError,
+    LLMTimeoutError,
+    LLMUnavailableError,
+)
 from app.ai.portfolio_review_validation import PortfolioReviewOutputValidationError
 from app.ai.providers.mock import MockLLMProvider, build_mock_portfolio_review
 from app.core.config import Settings
@@ -535,6 +544,111 @@ def test_semantic_validation_rejects_advice_invented_numbers_and_scores(
 
     with factory() as session:
         assert session.scalar(select(func.count()).select_from(PortfolioReviewReport)) == 0
+
+
+def test_semantic_validation_accepts_rounded_values_and_negated_disclaimer(
+    review_context,
+) -> None:
+    client, _llm, factory, url, ids = review_context
+    seed_review_data(client, factory, ids)
+    preview = client.post(f"{BASE}/preview", json={"reporting_currency": "USD"}).json()
+    content = build_mock_portfolio_review(preview["payload"])
+    content["portfolio_observations"] = (
+        "Portföy ağırlığı yaklaşık %27 AAPL ve %73 nakitten oluşuyor; "
+        "dağılım yalnızca onaylanan oranlarla sınırlı."
+    )
+    content["limitations"] = (
+        "Bu değerlendirme yatırım tavsiyesi, uygunluk puanı, hedef getiri veya "
+        "getiri garantisi içermez."
+    )
+    accepting_llm = MockLLMProvider(content_override=content)
+    with _make_client(url, accepting_llm) as accepting_client:
+        response = accepting_client.post(
+            f"{BASE}",
+            json={
+                "reporting_currency": "USD",
+                "payload_hash": preview["payload_hash"],
+                "consent": True,
+            },
+        )
+    assert response.status_code == 201, response.text
+    assert accepting_llm.calls == 1
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(PortfolioReviewReport)) == 1
+
+
+def test_provider_error_categories_are_distinct_and_failures_not_persisted(
+    review_context,
+) -> None:
+    client, _llm, factory, url, ids = review_context
+    seed_review_data(client, factory, ids)
+    preview = client.post(f"{BASE}/preview", json={"reporting_currency": "USD"}).json()
+    request_body = {
+        "reporting_currency": "USD",
+        "payload_hash": preview["payload_hash"],
+        "consent": True,
+    }
+    cases = [
+        (
+            LLMConfigurationError("AI sağlayıcısı yapılandırılmamış."),
+            503,
+            "GEMINI_API_KEY",
+        ),
+        (
+            LLMAuthError("AI sağlayıcı kimlik doğrulaması başarısız."),
+            502,
+            "kimlik doğrulaması",
+        ),
+        (
+            LLMRateLimitError(
+                "AI sağlayıcı istek limiti aşıldı; lütfen biraz sonra tekrar deneyin."
+            ),
+            503,
+            "istek limiti",
+        ),
+        (
+            LLMTimeoutError("AI sağlayıcı zaman aşımına uğradı."),
+            504,
+            "zaman aşımı",
+        ),
+        (
+            LLMUnavailableError(
+                "AI sağlayıcısı geçici olarak kullanılamıyor (HTTP 503); "
+                "lütfen biraz sonra tekrar deneyin."
+            ),
+            502,
+            "geçici olarak kullanılamıyor",
+        ),
+        (
+            LLMProviderError("gizli sağlayıcı detayı 123"),
+            502,
+            "ulaşılamadı",
+        ),
+        (
+            LLMInvalidOutputError("gizli model detayı 123"),
+            502,
+            "boş, kesik veya geçersiz",
+        ),
+    ]
+    for failure, expected_status, expected_detail in cases:
+        failing_llm = MockLLMProvider(failure=failure)
+        with _make_client(url, failing_llm) as failing_client:
+            response = failing_client.post(f"{BASE}", json=request_body)
+            assert response.status_code == expected_status, response.text
+            assert expected_detail in response.json()["detail"]
+            assert "gizli" not in response.text
+            assert failing_llm.calls == 1
+        with factory() as session:
+            assert session.scalar(select(func.count()).select_from(PortfolioReviewReport)) == 0
+
+    success_llm = MockLLMProvider()
+    with _make_client(url, success_llm) as success_client:
+        success = success_client.post(f"{BASE}", json=request_body)
+    assert success.status_code == 201, success.text
+    assert success.json()["reused"] is False
+    assert success_llm.calls == 1
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(PortfolioReviewReport)) == 1
 
 
 def test_build_context_is_pure_and_validates_selections(migrated_database) -> None:

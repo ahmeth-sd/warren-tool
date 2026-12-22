@@ -285,6 +285,7 @@ interface FetchOptions {
   listStatus?: number;
   detail?: AIReportDetail;
   postStatus?: number;
+  postDetail?: string;
   postReused?: boolean;
   postPending?: boolean;
   postBody?: unknown;
@@ -303,7 +304,9 @@ function stubFetch(options: FetchOptions = {}) {
       }
       const status = options.postStatus ?? 201;
       if (status >= 400) {
-        return Promise.resolve(jsonResponse({ detail: "AI sağlayıcı hatası" }, status));
+        return Promise.resolve(
+          jsonResponse({ detail: options.postDetail ?? "AI sağlayıcı hatası" }, status),
+        );
       }
       return Promise.resolve(
         jsonResponse(
@@ -536,14 +539,17 @@ describe("AIReportPanel", () => {
     expect(JSON.parse(postCall?.body ?? "{}")).toEqual({ timeframe: "1d", force: true });
   });
 
-  it("shows a Turkish error message on provider failure", async () => {
-    stubFetch({ postStatus: 503 });
+  it("shows the backend provider failure category on 503", async () => {
+    stubFetch({
+      postStatus: 503,
+      postDetail: "AI sağlayıcı istek limiti aşıldı; lütfen biraz sonra tekrar deneyin.",
+    });
     renderPanel();
 
     fireEvent.click(screen.getByRole("button", { name: "AI Raporu Üret" }));
 
     await waitFor(() => {
-      expect(screen.getByText(/AI raporu şu anda kullanılamıyor/)).toBeTruthy();
+      expect(screen.getByText(/istek limiti aşıldı/)).toBeTruthy();
     });
     expect(screen.getByRole("alert")).toBeTruthy();
   });

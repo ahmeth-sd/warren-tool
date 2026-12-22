@@ -117,19 +117,18 @@ def validate_portfolio_review_content(
         _check_dates(path, text, known_dates, problems)
         _check_numbers(path, text, allowed_numbers, problems)
 
-    all_text = " ".join(text for _, text in texts).casefold()
-    for phrase in (*PROHIBITED_PHRASES, *EXTRA_PROHIBITED_PHRASES):
-        if phrase.casefold() in all_text:
-            problems.append(
-                ValidationProblem(
-                    code="prohibited_advice",
-                    message=(
-                        "Değerlendirme tavsiye, uygunluk puanı, hedef getiri veya "
-                        f"doğrulanamayan bir iddia içeremez: '{phrase}'."
-                    ),
-                )
+    phrase_match = _first_unnegated_prohibited_phrase(texts)
+    if phrase_match is not None:
+        path, phrase = phrase_match
+        problems.append(
+            ValidationProblem(
+                code="prohibited_advice",
+                message=(
+                    f"{path}: değerlendirme tavsiye, uygunluk puanı, hedef getiri veya "
+                    f"doğrulanamayan bir iddia içeremez: '{phrase}'."
+                ),
             )
-            break
+        )
 
     if problems:
         raise PortfolioReviewOutputValidationError(problems)
@@ -264,11 +263,77 @@ def _check_numbers(
         )
 
 
+_NEGATION_MARKERS = (
+    "değil",
+    "içermez",
+    "içermiyor",
+    "vermez",
+    "vermiyor",
+    "sunmaz",
+    "yapmaz",
+    "yapılmaz",
+    "yapılmamıştır",
+    "bulunmaz",
+    "bulunmuyor",
+    "yer almaz",
+    "yer almıyor",
+    "söz konusu değil",
+    "amaçlamaz",
+    "taahhüt etmez",
+    "iddia etmez",
+    "kullanılmaz",
+    "kullanılmamıştır",
+    "hesaplanmaz",
+    "hesaplanmamıştır",
+    "önerilmez",
+    "tavsiye edilmez",
+    "yoktur",
+    "yok",
+)
+
+
+def _first_unnegated_prohibited_phrase(
+    texts: list[tuple[str, str]],
+) -> tuple[str, str] | None:
+    """Find a prohibited phrase that is not part of a negated disclaimer."""
+    for path, text in texts:
+        lowered = text.casefold()
+        for phrase in (*PROHIBITED_PHRASES, *EXTRA_PROHIBITED_PHRASES):
+            needle = phrase.casefold()
+            start = 0
+            while True:
+                index = lowered.find(needle, start)
+                if index < 0:
+                    break
+                if not _phrase_is_negated(lowered, index + len(needle)):
+                    return path, phrase
+                start = index + len(needle)
+    return None
+
+
+def _phrase_is_negated(lowered_text: str, phrase_end: int) -> bool:
+    suffix = lowered_text[phrase_end:]
+    for terminator in (".", "!", "?", ";", "\n"):
+        cut = suffix.find(terminator)
+        if cut >= 0:
+            suffix = suffix[:cut]
+    suffix = suffix[:160]
+    return any(marker in suffix for marker in _NEGATION_MARKERS)
+
+
 def _number_matches(value: float, candidate: float, *, is_percentage: bool) -> bool:
     if is_percentage:
-        return abs(abs(value) - abs(candidate)) <= 0.051
+        target_value = abs(value)
+        target_candidate = abs(candidate)
+        if abs(target_value - target_candidate) <= 0.051:
+            return True
+        return any(
+            abs(target_value - round(target_candidate, digits)) <= 0.051 for digits in range(5)
+        )
     tolerance = max(0.051, abs(candidate) * 1e-6)
-    return abs(value - candidate) <= tolerance
+    if abs(value - candidate) <= tolerance:
+        return True
+    return any(abs(value - round(candidate, digits)) <= tolerance for digits in range(5))
 
 
 def _strip_dates(text: str) -> str:

@@ -98,11 +98,13 @@ export function portfolioReviewErrorMessage(error: unknown): string {
       case 422:
         return error.detail ?? "Seçimler veya onay bilgisi doğrulanamadı.";
       case 502:
-        return error.detail ?? "AI yanıtı doğrulanamadı; lütfen yeniden deneyin.";
+        return error.detail ?? "AI yanıtı doğrulanamadı veya sağlayıcı isteği tamamlanamadı; lütfen yeniden deneyin.";
       case 503:
         return error.detail ?? "AI sağlayıcısı yapılandırılmamış veya geçici olarak kullanılamıyor.";
       case 504:
         return error.detail ?? "AI sağlayıcı zaman aşımına uğradı; lütfen tekrar deneyin.";
+      case 500:
+        return error.detail ?? "Portföy değerlendirmesi kaydedilemedi veya sunucuda beklenmedik bir hata oluştu.";
       default:
         return error.detail ?? `Sunucu ${error.status} hata kodu döndürdü.`;
     }

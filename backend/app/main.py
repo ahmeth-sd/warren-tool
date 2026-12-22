@@ -25,6 +25,7 @@ from app.db.session import create_db_engine, create_session_factory
 from app.providers import create_market_data_provider
 from app.providers.base import MarketDataProvider
 from app.services.ai_reports import AIReportService
+from app.services.auto_sync import AutoSyncService
 from app.services.portfolio_reviews import PortfolioReviewService
 from app.services.sync import MarketDataSyncService
 
@@ -70,11 +71,25 @@ def create_app(
         app.state.llm_provider = ai_provider
         app.state.ai_report_service = AIReportService(ai_provider)
         app.state.portfolio_review_service = PortfolioReviewService(ai_provider)
+        auto_sync_service = AutoSyncService(
+            session_factory,
+            sync_service,
+            interval_seconds=resolved_settings.auto_sync_interval_seconds,
+            logger=logger,
+        )
+        app.state.auto_sync_service = auto_sync_service
 
         logger.info("MarketScope AI backend started (env=%s)", resolved_settings.app_env)
+        if resolved_settings.auto_sync_enabled:
+            auto_sync_service.start()
+            logger.info(
+                "Auto market data sync started interval_seconds=%s",
+                resolved_settings.auto_sync_interval_seconds,
+            )
         try:
             yield
         finally:
+            auto_sync_service.stop()
             engine.dispose()
             logger.info("MarketScope AI backend stopped")
 

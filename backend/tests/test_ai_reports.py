@@ -1306,6 +1306,57 @@ def test_gemini_provider_translates_auth_error() -> None:
         asyncio.run(provider_with(FakeClient(error=error)).generate(make_request()))
 
 
+@pytest.mark.parametrize(
+    ("status", "provider_status", "expected"),
+    [
+        (503, "UNAVAILABLE", "geçici olarak kullanılamıyor"),
+        (400, "INVALID_ARGUMENT", "geçersiz buldu"),
+        (404, "NOT_FOUND", "bulunamadı"),
+    ],
+)
+def test_gemini_provider_error_messages_reflect_category(
+    status: int,
+    provider_status: str,
+    expected: str,
+) -> None:
+    from app.ai.errors import LLMProviderError
+
+    error = genai_errors.APIError(
+        status,
+        {"error": {"message": provider_status, "status": provider_status}},
+    )
+    with pytest.raises(LLMProviderError) as excinfo:
+        asyncio.run(provider_with(FakeClient(error=error)).generate(make_request()))
+    assert expected in str(excinfo.value)
+
+
+def test_gemini_provider_translates_interactions_api_error_category_safely(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from google.genai._interactions.core import error as interactions_errors
+
+    from app.ai.errors import LLMUnavailableError
+
+    response = SimpleNamespace(status_code=503, request=SimpleNamespace(), headers={})
+    error = interactions_errors.APIError.generate(
+        503,
+        {"error": {"status": "UNAVAILABLE", "message": "high demand"}},
+        None,
+        response,
+    )
+    with (
+        caplog.at_level(logging.WARNING, logger="app.ai.providers.gemini"),
+        pytest.raises(LLMUnavailableError) as excinfo,
+    ):
+        asyncio.run(provider_with(FakeClient(error=error)).generate(make_request()))
+    assert "HTTP 503" in str(excinfo.value)
+    logged = _logged(caplog)
+    assert "error_class=InternalServerError" in logged
+    assert "http_code=503" in logged
+    assert "provider_status=UNAVAILABLE" in logged
+    assert "high demand" not in logged
+
+
 def test_gemini_provider_translates_generic_failure_without_leaking() -> None:
     from app.ai.errors import LLMProviderError
 

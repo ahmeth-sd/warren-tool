@@ -163,6 +163,7 @@ class ExchangeSession:
 
     name: str
     timezone_name: str
+    open_time: time
     close_time: time
     holiday_kind: str
 
@@ -175,13 +176,27 @@ class ExchangeSession:
             return False
         return day not in _holidays(self.holiday_kind, day.year)
 
+    def open_utc(self, day: date) -> datetime:
+        return datetime.combine(day, self.open_time, tzinfo=self.zone).astimezone(UTC)
+
     def close_utc(self, day: date) -> datetime:
         return datetime.combine(day, self.close_time, tzinfo=self.zone).astimezone(UTC)
 
+    def is_open(self, now: datetime) -> bool:
+        """Return whether ``now`` falls inside a regular trading session."""
+        local_now = _to_utc(now).astimezone(self.zone)
+        if not self.is_trading_day(local_now.date()):
+            return False
+        return self.open_time <= local_now.time() < self.close_time
 
-_US_SESSION = ExchangeSession("US equities", "America/New_York", time(16, 0), _HolidayKind.US)
-_LSE_SESSION = ExchangeSession("LSE", "Europe/London", time(16, 30), _HolidayKind.UK)
-_XETRA_SESSION = ExchangeSession("XETRA", "Europe/Berlin", time(17, 30), _HolidayKind.DE)
+
+_US_SESSION = ExchangeSession(
+    "US equities", "America/New_York", time(9, 30), time(16, 0), _HolidayKind.US
+)
+_LSE_SESSION = ExchangeSession("LSE", "Europe/London", time(8, 0), time(16, 30), _HolidayKind.UK)
+_XETRA_SESSION = ExchangeSession(
+    "XETRA", "Europe/Berlin", time(9, 0), time(17, 30), _HolidayKind.DE
+)
 
 
 def _normalize_exchange(value: str) -> str:

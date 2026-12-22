@@ -219,6 +219,7 @@ export function useDashboard() {
   return useQuery({
     queryKey: DASHBOARD_QUERY_KEY,
     queryFn: ({ signal }) => fetchDashboard(signal),
+    refetchInterval: 60_000,
   });
 }
 

@@ -16,9 +16,12 @@ from app.ai.errors import (
     LLMAuthError,
     LLMConfigurationError,
     LLMInvalidOutputError,
+    LLMInvalidRequestError,
+    LLMModelNotFoundError,
     LLMProviderError,
     LLMRateLimitError,
     LLMTimeoutError,
+    LLMUnavailableError,
 )
 from app.ai.validation import ReportValidationError
 from app.api.deps import get_db
@@ -192,12 +195,38 @@ def _ai_report_http_error(exc: Exception) -> HTTPException:
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="AI sağlayıcı kimlik doğrulaması başarısız.",
         )
+    if isinstance(exc, LLMUnavailableError):
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "AI sağlayıcısı geçici olarak kullanılamıyor; lütfen biraz sonra tekrar deneyin."
+            ),
+        )
+    if isinstance(exc, LLMInvalidRequestError):
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI sağlayıcısı isteği geçersiz buldu; istek şeması veya içeriği reddedildi.",
+        )
+    if isinstance(exc, LLMModelNotFoundError):
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI modeli bulunamadı veya desteklenmiyor; GEMINI_MODEL ayarını kontrol edin.",
+        )
     if isinstance(exc, LLMProviderError):
+        logger.warning("AI report provider failed: %s", type(exc).__name__)
         return HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="AI sağlayıcısına ulaşılamadı veya isteği tamamlayamadı.",
         )
-    if isinstance(exc, (LLMInvalidOutputError, ReportValidationError)):
+    if isinstance(exc, LLMInvalidOutputError):
+        logger.warning("AI report output invalid: %s", type(exc).__name__)
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "AI yanıtı boş, kesik veya geçersiz biçimde döndü; lütfen raporu yeniden üretin."
+            ),
+        )
+    if isinstance(exc, ReportValidationError):
         logger.warning("AI report output rejected: %s", exc)
         return HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

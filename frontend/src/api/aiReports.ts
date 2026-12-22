@@ -220,9 +220,12 @@ export function aiReportErrorMessage(error: unknown): string {
       case 502:
         return "AI yanıtı doğrulanamadı veya sağlayıcı isteği tamamlayamadı. Lütfen raporu yeniden üretin.";
       case 503:
-        return "AI raporu şu anda kullanılamıyor (yapılandırma veya sağlayıcı limiti). Biraz sonra tekrar deneyin.";
+        return (
+          error.detail ??
+          "AI raporu şu anda kullanılamıyor (yapılandırma veya sağlayıcı limiti). Biraz sonra tekrar deneyin."
+        );
       case 504:
-        return "AI sağlayıcı zaman aşımına uğradı. Lütfen tekrar deneyin.";
+        return error.detail ?? "AI sağlayıcı zaman aşımına uğradı. Lütfen tekrar deneyin.";
       case 0:
         return "Backend sunucusuna bağlanılamadı. Sunucunun çalıştığından emin olun.";
       default:

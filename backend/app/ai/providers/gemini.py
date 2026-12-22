@@ -29,13 +29,21 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel
 
+try:
+    from google.genai._interactions.core import error as interactions_errors
+except Exception:  # pragma: no cover - SDK layout guard
+    interactions_errors = None  # type: ignore[assignment]
+
 from app.ai.errors import (
     LLMAuthError,
     LLMConfigurationError,
     LLMInvalidOutputError,
+    LLMInvalidRequestError,
+    LLMModelNotFoundError,
     LLMProviderError,
     LLMRateLimitError,
     LLMTimeoutError,
+    LLMUnavailableError,
 )
 from app.ai.providers.base import LLMRequest, LLMResult
 
@@ -147,14 +155,19 @@ class GeminiProvider:
         except TimeoutError as exc:
             _log_provider_error(exc)
             raise LLMTimeoutError("AI sağlayıcı zaman aşımına uğradı.") from exc
-        except errors.APIError as exc:
+        except _api_error_types() as exc:
             _log_provider_error(exc)
             raise _translate_api_error(exc) from exc
         except Exception as exc:  # noqa: BLE001 - provider boundary translates all
             _log_provider_error(exc)
-            if "timeout" in type(exc).__name__.lower():
+            type_name = type(exc).__name__.lower()
+            if "timeout" in type_name:
                 raise LLMTimeoutError("AI sağlayıcı zaman aşımına uğradı.") from exc
-            raise LLMProviderError("AI sağlayıcısına ulaşılamadı.") from exc
+            if "connection" in type_name or "network" in type_name:
+                raise LLMProviderError(
+                    "AI sağlayıcısına ulaşılamadı veya bağlantı kurulamadı."
+                ) from exc
+            raise LLMProviderError("AI sağlayıcısı isteği tamamlayamadı.") from exc
         finally:
             _close_client(client)
 
@@ -184,16 +197,69 @@ def _user_text(request: LLMRequest) -> str:
     return f"{request.user_instruction}\n\n```json\n{payload_json}\n```"
 
 
-def _translate_api_error(exc: errors.APIError) -> Exception:
-    code = getattr(exc, "code", None)
-    message = str(getattr(exc, "message", "") or "").lower()
+def _api_error_types() -> tuple[type[BaseException], ...]:
+    """Return both public and Interactions SDK API error base classes."""
+    types_found: tuple[type[BaseException], ...] = (errors.APIError,)
+    if interactions_errors is not None:
+        interaction_base = getattr(interactions_errors, "APIError", None)
+        if isinstance(interaction_base, type) and issubclass(interaction_base, BaseException):
+            types_found = (*types_found, interaction_base)
+    return types_found
+
+
+def _error_status_code(exc: BaseException) -> int | None:
+    for attribute in ("code", "status_code"):
+        value = getattr(exc, attribute, None)
+        if isinstance(value, int):
+            return value
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code
+    return None
+
+
+def _translate_api_error(exc: BaseException) -> Exception:
+    code = _error_status_code(exc)
+    raw_message = getattr(exc, "message", None)
+    if raw_message is None:
+        raw_message = getattr(exc, "body", None) or ""
+    message = str(raw_message).lower()
+    type_name = type(exc).__name__.lower()
+    if "timeout" in type_name or "timed out" in message:
+        return LLMTimeoutError("AI sağlayıcı zaman aşımına uğradı.")
+    if "connection" in type_name or "no response" in message:
+        return LLMProviderError("AI sağlayıcısına ulaşılamadı veya bağlantı kurulamadı.")
     if code in (401, 403) or "api key" in message or "unauthenticated" in message:
         return LLMAuthError("AI sağlayıcı kimlik doğrulaması başarısız.")
     if code == 429 or "quota" in message or "rate limit" in message:
-        return LLMRateLimitError("AI sağlayıcı istek limiti aşıldı.")
+        return LLMRateLimitError(
+            "AI sağlayıcı istek limiti aşıldı; lütfen biraz sonra tekrar deneyin."
+        )
     if code in (408, 504) or "timeout" in message or "deadline" in message:
         return LLMTimeoutError("AI sağlayıcı zaman aşımına uğradı.")
-    return LLMProviderError("AI sağlayıcısı isteği tamamlayamadı.")
+    if code == 404 or "not found" in message or "unsupported model" in message:
+        return LLMModelNotFoundError(
+            "AI modeli bulunamadı veya bu model desteklenmiyor (HTTP 404); "
+            "GEMINI_MODEL ayarını kontrol edin."
+        )
+    if code == 400 or "invalid argument" in message or "invalid_argument" in message:
+        return LLMInvalidRequestError(
+            "AI sağlayıcısı isteği geçersiz buldu (HTTP 400); "
+            "istek şeması veya içeriği sağlayıcı tarafından reddedildi."
+        )
+    if (
+        (isinstance(code, int) and code >= 500)
+        or "unavailable" in message
+        or "overloaded" in message
+    ):
+        status = code if isinstance(code, int) else "bilinmiyor"
+        return LLMUnavailableError(
+            f"AI sağlayıcısı geçici olarak kullanılamıyor (HTTP {status}); "
+            "lütfen biraz sonra tekrar deneyin."
+        )
+    status = code if isinstance(code, int) else "bilinmiyor"
+    return LLMProviderError(f"AI sağlayıcısı isteği tamamlayamadı (HTTP {status}).")
 
 
 def _interaction_status(interaction: Any) -> str:
@@ -247,6 +313,8 @@ def _log_provider_error(exc: BaseException) -> None:
             status_code = getattr(response, "status_code", None)
             code = status_code if isinstance(status_code, int) else "unknown"
         provider_status = _sanitize_token(getattr(exc, "status", None)) or "unknown"
+        if provider_status == "unknown":
+            provider_status = _status_from_error_body(getattr(exc, "body", None))
         request_id = "unknown"
         headers = getattr(response, "headers", None)
         if headers is not None:
@@ -272,6 +340,28 @@ def _sanitize_token(value: Any) -> str:
         return ""
     cleaned = "".join(char if (char.isalnum() or char in "._-") else "_" for char in str(value))
     return cleaned[:128]
+
+
+def _status_from_error_body(body: Any) -> str:
+    """Extract only a short provider status token from a structured error body."""
+    if isinstance(body, str):
+        try:
+            parsed = json.loads(body)
+        except (ValueError, TypeError):
+            return "unknown"
+        body = parsed
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            status = error.get("status")
+            token = _sanitize_token(status)
+            if token:
+                return token
+        status = body.get("status")
+        token = _sanitize_token(status)
+        if token:
+            return token
+    return "unknown"
 
 
 def _close_client(client: Any) -> None:

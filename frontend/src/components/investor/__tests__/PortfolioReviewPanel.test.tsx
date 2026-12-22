@@ -1,10 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type {
-  PortfolioReviewDetail,
-  PortfolioReviewPreview,
-  PortfolioReviewReportContent,
+import { ApiError } from "../../../api/client";
+import {
+  portfolioReviewErrorMessage,
+  type PortfolioReviewDetail,
+  type PortfolioReviewPreview,
+  type PortfolioReviewReportContent,
 } from "../../../api/portfolioReviews";
 import { PortfolioReviewPanel } from "../PortfolioReviewPanel";
 
@@ -323,5 +325,30 @@ describe("PortfolioReviewPanel", () => {
     );
     expect(screen.queryByTestId("portfolio-review-preview")).not.toBeInTheDocument();
     expect(state.reports).toHaveLength(0);
+  });
+
+  it("surfaces backend error categories without losing the detail", () => {
+    expect(
+      portfolioReviewErrorMessage(
+        new ApiError(
+          "hata",
+          503,
+          "AI sağlayıcı istek limiti aşıldı; lütfen biraz sonra tekrar deneyin.",
+        ),
+      ),
+    ).toContain("istek limiti aşıldı");
+    expect(
+      portfolioReviewErrorMessage(
+        new ApiError("hata", 504, "AI sağlayıcı zaman aşımına uğradı."),
+      ),
+    ).toContain("zaman aşımı");
+    expect(
+      portfolioReviewErrorMessage(
+        new ApiError("hata", 502, "AI sağlayıcısı geçici olarak kullanılamıyor (HTTP 503)."),
+      ),
+    ).toContain("geçici olarak kullanılamıyor");
+    expect(
+      portfolioReviewErrorMessage(new ApiError("hata", 500, "Portföy değerlendirmesi kaydedilemedi.")),
+    ).toContain("kaydedilemedi");
   });
 });

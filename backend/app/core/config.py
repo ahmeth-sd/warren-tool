@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ThinkingLevel = Literal["minimal", "low", "medium", "high", "xhigh"]
@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     database_url: str = "sqlite:///./data/marketscope.db"
     market_data_cache_ttl_hours: int = Field(default=6, ge=1)
+    auto_sync_enabled: bool = True
+    auto_sync_interval_seconds: int = Field(default=60, ge=1, le=3600)
 
     # M4 asamasinda kullanilacak; M0-M3 boyunca zorunlu degildir.
     gemini_api_key: SecretStr | None = None
@@ -51,6 +53,14 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @model_validator(mode="after")
+    def _default_auto_sync_for_test(self) -> "Settings":
+        # Existing tests use app_env="test" without passing the new setting;
+        # keep their behavior deterministic unless auto sync is explicitly opted in.
+        if self.app_env == "test" and "auto_sync_enabled" not in self.model_fields_set:
+            self.auto_sync_enabled = False
+        return self
 
     def get_secret_values(self) -> tuple[str, ...]:
         """Return non-empty secret strings for log redaction."""
