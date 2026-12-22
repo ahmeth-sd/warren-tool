@@ -316,6 +316,9 @@ function installFetch(state: MockState) {
       state.promptsEnabled = Boolean(body.contextual_prompts_enabled);
       return jsonResponse({ contextual_prompts_enabled: state.promptsEnabled });
     }
+    if (path === "/api/portfolio/reviews" && method === "GET") {
+      return jsonResponse({ items: [], total: 0 });
+    }
     return jsonResponse({ detail: "Bulunamadı" }, 404);
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -350,6 +353,10 @@ describe("InvestorPage", () => {
     );
     expect(await screen.findByTestId("decisions-empty-state")).toHaveTextContent(
       "Henüz karar kaydı yok",
+    );
+    expect(await screen.findByTestId("portfolio-review-panel")).toBeInTheDocument();
+    expect(await screen.findByTestId("portfolio-review-empty-state")).toHaveTextContent(
+      "Henüz onaylı bir AI değerlendirmesi yok",
     );
     expect(screen.queryByTestId("contextual-prompt-card")).not.toBeInTheDocument();
   });

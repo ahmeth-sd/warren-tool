@@ -274,8 +274,8 @@ Onaylanmış kararlar burada kayıtlıdır. Gerçek bir teknik çelişki veya ye
 
 ---
 
-## D-026: M9.2 Onaylı, Veri-Minimizasyonlu Portföy + Profil AI Değerlendirmesi (Onaylandı; uygulanmadı)
-- **Durum:** Planlama onayı (2026-12-21); uygulama M9.2 kapsamında yapılacak. M4.1 `ai_reports` ve M8 tabloları değişmeyecek.
+## D-026: M9.2 Onaylı, Veri-Minimizasyonlu Portföy + Profil AI Değerlendirmesi (Uygulandı)
+- **Durum:** Planlama onayı (2026-12-21); M9.2 kapsamında uygulandı (2026-12-21; commit bekliyor; kullanıcı DB'sine migration uygulanmadı). M4.1 `ai_reports` ve M8 tabloları değişmedi.
 - **Karar:**
   - **PRODUCT_BRIEF kişisel veri sınırına açık istisna:** Varsayılan olarak hiçbir kişisel veri AI'ya gönderilmez. Tek istisna, kullanıcının her istekte tam payload'ı görüp açıkça onayladığı minimize edilmiş portföy + yatırımcı profili değerlendirmesidir.
   - **Veri minimizasyonu:** Varsayılan payload yalnızca raporlama para birimi dağılım oranları/getiri yüzdeleri, yapılandırılmış profil enum'ları ve açık kararların yapılandırılmış özetidir. Mutlak portföy tutarları (`include_absolute_amounts`) ve serbest metinler (`objectives`, `constraints`, `thesis`, `expectation`, `change_reason`) varsayılan hariç olup kullanıcı tarafından tek tek seçilebilir. Hesap adları, broker adları, işlem notları, ham işlem defteri ve hesap bazlı nakit detayları her zaman hariçtir. Çok sayıda açık karar deterministik sınırla (25; `review_date` → `id`) kırpılır ve `decisions_truncated` preview'da gösterilir.
@@ -283,6 +283,7 @@ Onaylanmış kararlar burada kayıtlıdır. Gerçek bir teknik çelişki veya ye
   - **Veri modeli ve silme:** `0007_portfolio_reviews` migration'ı `portfolio_review_reports` tablosunu ekler (`reporting_currency`, `profile_revision_id`, `decision_revision_ids`, `included_optional_fields`, `include_absolute_amounts`, `payload_hash`, provider/model/prompt/schema sürümleri, `input_snapshot_json`, `report_json`, `report_markdown`, `consent_confirmed_at`). `DELETE /api/portfolio/reviews/{id}` kaydı, onaylı payload'ı ve raporu kalıcı siler; silinen rapor reuse edilemez. Mevcut `ai_reports` silme davranışı değişmez.
   - **Doğrulama ve tetikleme:** Yeni ayrı şema/prompt sürümleri; payload'da olmayan sayı, alım/satım tavsiyesi, uygunluk puanı/hedef getiri yasağı; Markdown backend'de deterministik render edilir. AI yalnızca manuel ve onaylı tetiklenir; portföy/profil/karar işlemleri AI çağrısı yapmaz. Tüm değerlendirme akışı `/investor` sayfasında; `/portfolio` yalnızca bağlantı verir.
 - **Açık riskler:** Canonical JSON kararlılığı; preview ile generate arasında veri değişimi (hash uyuşmazlığı); kullanıcı serbest metninin hassasiyeti (loglara yazılmamalı); silme sonrası reuse'un ücretli sağlayıcı çağrısı gerektirmesi.
+- **Uygulama notu (2026-12-21):** `0007_portfolio_reviews` ve `portfolio_review_reports` (provider/model/prompt/schema sütunlarıyla) eklendi; `services/portfolio_reviews.py` önizleme/onay/üretim/reuse/silme akışını yönetir. Payload `payload_version` + `options` (`include_absolute_amounts`, normalize/sıralı `included_optional_fields`) + portföy/profil/karar bloklarını içerir; seçimler hash'i değiştirir. `accounts.*`, `transactions.*`, `positions.absolute_amounts` ve `profile.change_note` her zaman hariçtir. Ayrı sözleşme: `portfolio_review_schema.py` (`1.0.0`), `portfolio_review_prompt.py` (`m9.2-portfolio-review-v1`), `portfolio_review_validation.py` (payload dışı sayı/tarih ve yasaklı tavsiye/uygunluk puanı/hedef getiri reddi), `portfolio_review_markdown.py`. Frontend paneli yalnızca `/investor` içindedir; `/portfolio` değişmedi. Backend `pytest` 462 passed, 1 skipped; frontend `vitest` 92 passed; `0006→0007→0006→0007` disposable DB turu geçti.
 
 ---
 

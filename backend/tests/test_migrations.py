@@ -70,6 +70,7 @@ def test_full_schema_upgrade_and_downgrade(
             "manual_assets",
             "ohlcv_bars",
             "portfolio_accounts",
+            "portfolio_review_reports",
             "portfolio_transactions",
             "prompt_dismissals",
             "sync_states",
@@ -79,7 +80,7 @@ def test_full_schema_upgrade_and_downgrade(
             version = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert version == "0006_investor_memory"
+        assert version == "0007_portfolio_reviews"
     finally:
         engine.dispose()
 
@@ -365,8 +366,117 @@ def test_0006_investor_migration_round_trip_preserves_m8_data(
             count = connection.execute(
                 text("SELECT COUNT(*) FROM portfolio_transactions")
             ).scalar_one()
-        assert version == "0006_investor_memory"
+        assert version == "0007_portfolio_reviews"
         assert count == 1
+    finally:
+        engine.dispose()
+
+
+def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0006_investor_memory")
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO instruments "
+                    "(id, symbol, exchange, currency, asset_type, name, timezone, is_active) "
+                    "VALUES (1, 'AAPL', 'NASDAQ', 'USD', 'equity', 'Apple Inc.', "
+                    "'America/New_York', 1)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_accounts "
+                    "(id, name, broker, currency, account_type, is_active) "
+                    "VALUES (1, 'Ana Hesap', NULL, 'USD', 'broker', 1)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO investor_profile_revisions "
+                    "(id, version_no, risk_tolerance, investment_horizon, liquidity_need, "
+                    "objectives, constraints, change_source, change_note) "
+                    "VALUES (1, 1, 'moderate', 'long', 'low', NULL, NULL, 'manual_edit', NULL)"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = _create_engine(url)
+    try:
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
+        assert "portfolio_review_reports" in tables
+        columns = {column["name"] for column in inspector.get_columns("portfolio_review_reports")}
+        assert {
+            "reporting_currency",
+            "profile_revision_id",
+            "decision_revision_ids",
+            "included_optional_fields",
+            "include_absolute_amounts",
+            "payload_hash",
+            "provider_name",
+            "model_name",
+            "prompt_version",
+            "schema_version",
+            "input_snapshot_json",
+            "report_json",
+            "report_markdown",
+            "consent_confirmed_at",
+        }.issubset(columns)
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            accounts = connection.execute(
+                text("SELECT COUNT(*) FROM portfolio_accounts")
+            ).scalar_one()
+            profiles = connection.execute(
+                text("SELECT COUNT(*) FROM investor_profile_revisions")
+            ).scalar_one()
+        assert version == "0007_portfolio_reviews"
+        assert accounts == 1
+        assert profiles == 1
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, "0006_investor_memory")
+    engine = _create_engine(url)
+    try:
+        tables = set(inspect(engine).get_table_names())
+        assert "portfolio_review_reports" not in tables
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            accounts = connection.execute(
+                text("SELECT COUNT(*) FROM portfolio_accounts")
+            ).scalar_one()
+            profiles = connection.execute(
+                text("SELECT COUNT(*) FROM investor_profile_revisions")
+            ).scalar_one()
+        assert version == "0006_investor_memory"
+        assert accounts == 1
+        assert profiles == 1
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            symbols = connection.execute(text("SELECT symbol FROM instruments")).all()
+        assert version == "0007_portfolio_reviews"
+        assert symbols == [("AAPL",)]
     finally:
         engine.dispose()
 

@@ -11,6 +11,7 @@ import {
 import { ChartStatus } from "../chart/ChartStatus";
 import { ContextualPromptCard } from "./ContextualPromptCard";
 import { DecisionsPanel } from "./DecisionsPanel";
+import { PortfolioReviewPanel } from "./PortfolioReviewPanel";
 import { ProfilePanel } from "./ProfilePanel";
 
 export function InvestorPage() {
@@ -92,6 +93,7 @@ export function InvestorPage() {
             revisions={revisionsQuery.data ?? []}
           />
           <DecisionsPanel decisions={decisionsQuery.data ?? []} />
+          <PortfolioReviewPanel />
         </>
       )}
     </div>

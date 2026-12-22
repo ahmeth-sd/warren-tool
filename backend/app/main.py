@@ -17,6 +17,7 @@ from app.api.routes.health import router as health_router
 from app.api.routes.instruments import router as instruments_router
 from app.api.routes.investor import router as investor_router
 from app.api.routes.portfolio import router as portfolio_router
+from app.api.routes.portfolio_reviews import router as portfolio_reviews_router
 from app.api.routes.watchlist import router as watchlist_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
@@ -24,6 +25,7 @@ from app.db.session import create_db_engine, create_session_factory
 from app.providers import create_market_data_provider
 from app.providers.base import MarketDataProvider
 from app.services.ai_reports import AIReportService
+from app.services.portfolio_reviews import PortfolioReviewService
 from app.services.sync import MarketDataSyncService
 
 
@@ -67,6 +69,7 @@ def create_app(
         app.state.sync_service = sync_service
         app.state.llm_provider = ai_provider
         app.state.ai_report_service = AIReportService(ai_provider)
+        app.state.portfolio_review_service = PortfolioReviewService(ai_provider)
 
         logger.info("MarketScope AI backend started (env=%s)", resolved_settings.app_env)
         try:
@@ -90,6 +93,7 @@ def create_app(
     application.include_router(watchlist_router, prefix="/api")
     application.include_router(dashboard_router, prefix="/api")
     application.include_router(portfolio_router, prefix="/api")
+    application.include_router(portfolio_reviews_router, prefix="/api")
     application.include_router(investor_router, prefix="/api")
     return application
 

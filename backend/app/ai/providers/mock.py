@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from app.ai.portfolio_review_schema import PortfolioReviewDraft
 from app.ai.providers.base import LLMRequest, LLMResult
 
 INDICATOR_PATHS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -77,15 +78,22 @@ class MockLLMProvider:
         self._failure = failure
         self._gate = gate
         self.calls = 0
+        self.requests: list[LLMRequest] = []
 
     async def generate(self, request: LLMRequest) -> LLMResult:
         """Return a canned report or raise the configured failure."""
         self.calls += 1
+        self.requests.append(request)
         if self._gate is not None:
             await self._gate.wait()
         if self._failure is not None:
             raise self._failure
-        content = self._content_override or build_mock_report(request.payload)
+        if self._content_override is not None:
+            content = self._content_override
+        elif request.response_schema is PortfolioReviewDraft:
+            content = build_mock_portfolio_review(request.payload)
+        else:
+            content = build_mock_report(request.payload)
         return LLMResult(
             content=dict(content),
             model_name=self.model_name,
@@ -815,3 +823,118 @@ def _executive_summary(
         )
     )
     return " ".join((first, second, third, fourth))
+
+
+# --- M9.2 approved portfolio review mock ----------------------------------
+
+_PORTFOLIO_RISK_LABELS = {"low": "düşük", "moderate": "orta", "high": "yüksek"}
+_PORTFOLIO_HORIZON_LABELS = {"short": "kısa", "medium": "orta", "long": "uzun"}
+_PORTFOLIO_LIQUIDITY_LABELS = {"low": "düşük", "moderate": "orta", "high": "yüksek"}
+_PORTFOLIO_FREE_TEXT_FIELDS = ("thesis", "expectation", "change_reason")
+
+
+def build_mock_portfolio_review(payload: dict[str, Any]) -> dict[str, Any]:
+    """Build a deterministic review using only values and counts in the payload."""
+    currency = str(payload.get("reporting_currency") or "TRY")
+    portfolio = payload.get("portfolio") or {}
+    profile = payload.get("profile")
+    decisions = payload.get("decisions") or []
+    options = payload.get("options") or {}
+    included_optional = set(options.get("included_optional_fields") or [])
+    include_absolute = bool(options.get("include_absolute_amounts"))
+    position_count = int(portfolio.get("position_count") or 0)
+    account_count = int(portfolio.get("account_count") or 0)
+    total_open = int(payload.get("decisions_total_open") or 0)
+    truncated = bool(payload.get("decisions_truncated"))
+
+    headline = f"{currency} portföy ve yatırımcı bağlamı değerlendirmesi"
+    executive_summary = (
+        f"Onaylanan {currency} bağlamında {position_count} pozisyon ve {account_count} hesap "
+        "özeti yer alıyor. Açık karar kayıtlarının toplam sayısı "
+        f"{total_open} olarak paylaşıldı. Bu değerlendirme yalnızca onaylanan oranları, "
+        "yapılandırılmış profili ve açık karar özetlerini yorumlar; yatırım tavsiyesi değildir."
+    )
+    portfolio_observations = (
+        "Portföy dağılımı yalnızca raporlama para birimi bazındaki oranlar ve getiri yüzdesiyle "
+        "sınırlı olarak değerlendirildi. Veri kalitesi bölümündeki kodlu uyarılar, eksik fiyat "
+        "veya kur bilgisi bulunan kalemlerde yorumun sınırlı kalması gerektiğini gösteriyor."
+    )
+    if include_absolute:
+        portfolio_observations += (
+            " Mutlak portföy tutarları kullanıcı onayıyla bağlama dahil edilmiştir."
+        )
+
+    if profile is None:
+        profile_considerations = (
+            "Yatırımcı profili kayıtlı olmadığı için risk toleransı, yatırım ufku ve likidite "
+            "ihtiyacı değerlendirmesi yapılamıyor; yorum yalnızca portföy dağılımı ve karar "
+            "bağlamıyla sınırlıdır."
+        )
+    else:
+        risk = _PORTFOLIO_RISK_LABELS.get(
+            str(profile.get("risk_tolerance")), str(profile.get("risk_tolerance"))
+        )
+        horizon = _PORTFOLIO_HORIZON_LABELS.get(
+            str(profile.get("investment_horizon")), str(profile.get("investment_horizon"))
+        )
+        liquidity = _PORTFOLIO_LIQUIDITY_LABELS.get(
+            str(profile.get("liquidity_need")), str(profile.get("liquidity_need"))
+        )
+        profile_considerations = (
+            f"Kayıtlı profilde risk toleransı {risk}, yatırım ufku {horizon} ve likidite "
+            f"ihtiyacı {liquidity} düzeyinde tanımlı. Değerlendirme bu yapılandırılmış alanlarla "
+            "sınırlı tutuldu ve profilde yer almayan kişisel bilgiler kullanılmadı."
+        )
+        if {"objectives", "constraints"} & included_optional:
+            profile_considerations += (
+                " Seçilen profil serbest metinleri kullanıcı onayıyla bağlama dahil edilmiştir."
+            )
+
+    if not decisions:
+        decision_context = (
+            "Açık karar kaydı bulunmuyor; bu nedenle karar gerekçeleri ve değişiklik nedenleri "
+            "değerlendirmeye dahil edilmedi."
+        )
+    else:
+        decision_context = (
+            "Bağlamdaki açık karar özetleri hedef türü, hedef etiketi ve gözden geçirme tarihiyle "
+            f"sınırlı olarak yorumlandı; toplam açık karar sayısı {total_open}."
+        )
+        if truncated:
+            decision_context += (
+                " Deterministik kayıt sınırı nedeniyle açık kararların tamamı bağlama dahil "
+                "edilmedi."
+            )
+        if set(_PORTFOLIO_FREE_TEXT_FIELDS) & included_optional:
+            decision_context += (
+                " Seçilen karar metinleri kullanıcı onayıyla bağlama dahil edilmiştir."
+            )
+
+    information_gaps: list[str] = []
+    if profile is None:
+        information_gaps.append("Yatırımcı profili kayıtlı değil.")
+    if not include_absolute:
+        information_gaps.append("Mutlak portföy tutarları bağlama dahil edilmedi.")
+    if not decisions:
+        information_gaps.append("Açık karar kaydı bulunmuyor.")
+    elif truncated:
+        information_gaps.append("Açık kararların bir kısmı kayıt sınırıyla kırpıldı.")
+    if decisions and not (set(_PORTFOLIO_FREE_TEXT_FIELDS) & included_optional):
+        information_gaps.append("Karar gerekçe ve beklenti metinleri bağlama dahil edilmedi.")
+    if not information_gaps:
+        information_gaps.append(
+            "Piyasa verisi tazeliği yalnızca kodlu uyarı özetleriyle sınırlıdır."
+        )
+
+    return {
+        "headline": headline,
+        "executive_summary": executive_summary,
+        "portfolio_observations": portfolio_observations,
+        "profile_considerations": profile_considerations,
+        "decision_context": decision_context,
+        "information_gaps": information_gaps[:5],
+        "limitations": (
+            "Bu değerlendirme yalnızca kullanıcının onayladığı minimize edilmiş bağlamla "
+            "sınırlıdır; yatırım tavsiyesi veya kesin sonuç vaadi içermez."
+        ),
+    }
