@@ -48,6 +48,7 @@ export const PORTFOLIO_WARNING_LABELS: Record<string, string> = {
   missing_current_fx: "Güncel değerleme için kur yok",
   stale_price: "Fiyat verisi güncel değil",
   stale_fx: "Döviz kuru güncel değil",
+  unknown_cost_basis: "Maliyet tabanı bilinmiyor (açılış)",
 };
 
 export const TRANSACTION_TYPE_OPTIONS: {

@@ -69,13 +69,38 @@ class TransactionCreate(BaseModel):
     transaction_type: Annotated[str, Field(min_length=1, max_length=20)]
     executed_at: datetime
     quantity: PositiveDecimal
-    unit_price: PositiveDecimal = Decimal("1")
+    unit_price: NonNegativeDecimal = Decimal("1")
     fee: NonNegativeDecimal = Decimal("0")
     currency: Annotated[str, Field(min_length=3, max_length=3)]
     fx_rate: PositiveDecimal | None = None
     instrument_id: Annotated[int | None, Field(ge=1)] = None
     manual_asset_id: Annotated[int | None, Field(ge=1)] = None
     transfer_account_id: Annotated[int | None, Field(ge=1)] = None
+    secondary_instrument_id: Annotated[int | None, Field(ge=1)] = None
+    secondary_manual_asset_id: Annotated[int | None, Field(ge=1)] = None
+    secondary_quantity: PositiveDecimal | None = None
+    fee_instrument_id: Annotated[int | None, Field(ge=1)] = None
+    fee_manual_asset_id: Annotated[int | None, Field(ge=1)] = None
+    fee_quantity: PositiveDecimal | None = None
+    total_value: NonNegativeDecimal | None = None
+    valuation_method: Annotated[str | None, Field(max_length=20)] = None
+    transfer_group_id: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    note: str | None = None
+
+
+class AssetTransferCreate(BaseModel):
+    account_id: Annotated[int, Field(ge=1)]
+    out_instrument_id: Annotated[int | None, Field(ge=1)] = None
+    out_manual_asset_id: Annotated[int | None, Field(ge=1)] = None
+    out_quantity: PositiveDecimal
+    in_instrument_id: Annotated[int | None, Field(ge=1)] = None
+    in_manual_asset_id: Annotated[int | None, Field(ge=1)] = None
+    in_quantity: PositiveDecimal
+    out_executed_at: datetime
+    in_executed_at: datetime
+    currency: Annotated[str, Field(min_length=3, max_length=3)]
+    fx_rate: PositiveDecimal | None = None
+    transfer_group_id: Annotated[str, Field(min_length=1, max_length=64)]
     note: str | None = None
 
 
@@ -98,9 +123,23 @@ class TransactionRead(BaseModel):
     asset_name: str | None
     transfer_account_id: int | None
     transfer_account_name: str | None
+    secondary_instrument_id: int | None = None
+    secondary_manual_asset_id: int | None = None
+    secondary_quantity: DecimalJSON | None = None
+    fee_instrument_id: int | None = None
+    fee_manual_asset_id: int | None = None
+    fee_quantity: DecimalJSON | None = None
+    total_value: DecimalJSON | None = None
+    valuation_method: str | None = None
+    transfer_group_id: str | None = None
     note: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class AssetTransferRead(BaseModel):
+    out_transaction: TransactionRead
+    in_transaction: TransactionRead
 
 
 # ---------------------------------------------------------------------------
@@ -303,11 +342,11 @@ class PortfolioPositionRead(BaseModel):
     currency: str
     quantity: DecimalJSON
     total_bought_quantity: DecimalJSON
-    avg_cost: DecimalJSON
-    cost_basis: DecimalJSON
+    avg_cost: DecimalJSON | None
+    cost_basis: DecimalJSON | None
     market_value: DecimalJSON | None
     unrealized_pnl: DecimalJSON | None
-    realized_pnl: DecimalJSON
+    realized_pnl: DecimalJSON | None
     dividends: DecimalJSON
     fees: DecimalJSON
     current_price: DecimalJSON | None

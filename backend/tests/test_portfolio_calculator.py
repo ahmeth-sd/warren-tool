@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -1094,3 +1094,1119 @@ def test_reporting_rounding_residual_keeps_identities_exact_in_inverse_fx() -> N
         assert summary.realized_pnl_reporting == (
             summary.realized_price_effect_reporting + summary.realized_fx_effect_reporting
         )
+
+
+# ---------------------------------------------------------------------------
+# M10 Stage 2: crypto instruments, dual-asset trades and audit semantics
+# ---------------------------------------------------------------------------
+
+BTC = AssetKey("instrument", 1)
+ETH = AssetKey("instrument", 2)
+USDT = AssetKey("instrument", 3)
+BNB = AssetKey("instrument", 4)
+OLD_TOKEN = AssetKey("instrument", 5)
+NEW_TOKEN = AssetKey("instrument", 6)
+CRYPTO_USD = {
+    BTC: "USD",
+    ETH: "USD",
+    USDT: "USD",
+    BNB: "USD",
+    OLD_TOKEN: "USD",
+    NEW_TOKEN: "USD",
+}
+
+
+def crypto_tx(
+    tx_id: int,
+    tx_type: str,
+    day: int,
+    quantity: str,
+    price: str = "0",
+    *,
+    fee: str = "0",
+    instrument_id: int | None = None,
+    manual_asset_id: int | None = None,
+    secondary_instrument_id: int | None = None,
+    secondary_quantity: str | None = None,
+    fee_instrument_id: int | None = None,
+    fee_quantity: str | None = None,
+    total_value: str | None = None,
+    valuation_method: str | None = None,
+    transfer_group_id: str | None = None,
+    currency: str = "USD",
+    fx_rate: str = "1",
+    account_id: int = 1,
+    hour: int = 10,
+) -> LedgerTransaction:
+    return LedgerTransaction(
+        id=tx_id,
+        account_id=account_id,
+        transaction_type=tx_type,
+        executed_at=days(day, hour),
+        quantity=D(quantity),
+        unit_price=D(price),
+        fee=D(fee),
+        currency=currency,
+        fx_rate=D(fx_rate),
+        instrument_id=instrument_id,
+        manual_asset_id=manual_asset_id,
+        secondary_instrument_id=secondary_instrument_id,
+        secondary_quantity=D(secondary_quantity) if secondary_quantity is not None else None,
+        fee_instrument_id=fee_instrument_id,
+        fee_quantity=D(fee_quantity) if fee_quantity is not None else None,
+        total_value=D(total_value) if total_value is not None else None,
+        valuation_method=valuation_method,
+        transfer_group_id=transfer_group_id,
+    )
+
+
+def test_crypto_pair_wac_quote_realized_pnl_and_separate_stablecoin_cost() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "30000",
+                instrument_id=3,
+                total_value="29700",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                2,
+                "BUY",
+                2,
+                "1",
+                "30000",
+                instrument_id=1,
+                secondary_instrument_id=3,
+                secondary_quantity="30000",
+            ),
+            crypto_tx(
+                3,
+                "SELL",
+                3,
+                "0.5",
+                "40000",
+                instrument_id=1,
+                secondary_instrument_id=3,
+                secondary_quantity="20000",
+            ),
+        ],
+        CRYPTO_USD,
+    )
+    btc = ledger.asset_states[(BTC, 1)]
+    usdt = ledger.asset_states[(USDT, 1)]
+    assert btc.quantity == D("0.5")
+    assert btc.cost_basis_asset == D("15000")
+    assert btc.avg_cost_asset == D("30000")
+    assert btc.realized_pnl_asset == D("5000")
+    assert btc.realized_pnl_account == D("5000")
+    assert btc.fees_asset == ZERO
+    # Stablecoin is not assumed 1:1 USD at acquisition; disposing 30,000 units
+    # with 29,700 cost basis at 30,000 trade value realizes the 300 difference.
+    assert usdt.realized_pnl_asset == D("300")
+    assert usdt.quantity == D("20000")
+    assert usdt.cost_basis_asset == D("20000")
+    assert usdt.avg_cost_asset == D("1")
+    assert ledger.accounts[1].cash_balance == ZERO
+    assert ledger.accounts[1].fees_total == ZERO
+    assert ledger.accounts[1].transaction_count == 3
+
+
+def test_differing_asset_fee_reported_once_and_fee_asset_tracked_separately() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=4,
+                total_value="300",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                2,
+                "OPENING_BALANCE",
+                1,
+                "1000",
+                instrument_id=3,
+                total_value="1000",
+                valuation_method="cost_basis",
+                hour=11,
+            ),
+            crypto_tx(
+                3,
+                "BUY",
+                2,
+                "1",
+                "100",
+                instrument_id=1,
+                secondary_instrument_id=3,
+                secondary_quantity="100",
+                fee_instrument_id=4,
+                fee_quantity="1",
+            ),
+            crypto_tx(
+                4,
+                "SELL",
+                3,
+                "0.5",
+                "200",
+                instrument_id=1,
+                secondary_instrument_id=3,
+                secondary_quantity="100",
+                fee_instrument_id=4,
+                fee_quantity="2",
+            ),
+        ],
+        CRYPTO_USD,
+    )
+    btc = ledger.asset_states[(BTC, 1)]
+    usdt = ledger.asset_states[(USDT, 1)]
+    bnb = ledger.asset_states[(BNB, 1)]
+    # BUY: primary cost 100 + fee value 30; USDT disposed at gross 100;
+    # BNB fee asset disposed at its 30 WAC.
+    # SELL: gross 100 - fee value 60 = primary proceeds 40, cost 65 -> -25.
+    assert btc.quantity == D("0.5")
+    assert btc.cost_basis_asset == D("65")
+    assert btc.realized_pnl_asset == D("-25")
+    assert btc.fees_asset == D("90")
+    assert btc.fees_account == D("90")
+    # Fee asset keeps its own WAC; separate fee-asset disposal moves cost at WAC
+    # so trade fee is not double-counted in secondary cost.
+    assert bnb.quantity == D("7")
+    assert bnb.cost_basis_asset == D("210")
+    assert bnb.avg_cost_asset == D("30")
+    assert bnb.realized_pnl_asset == ZERO
+    assert bnb.fees_asset == ZERO
+    assert usdt.quantity == D("1000")
+    assert usdt.cost_basis_asset == D("1000")
+    assert usdt.realized_pnl_asset == ZERO
+    assert ledger.accounts[1].fees_total == D("90")
+    assert ledger.accounts[1].cash_balance == ZERO
+
+
+def test_differing_asset_fee_fx_effect_is_kept_in_fee_asset_and_reporting() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=4,
+                total_value="300",
+                valuation_method="cost_basis",
+                fx_rate="10",
+            ),
+            crypto_tx(
+                2,
+                "OPENING_BALANCE",
+                1,
+                "1000",
+                instrument_id=3,
+                total_value="990",
+                valuation_method="cost_basis",
+                fx_rate="10",
+                hour=11,
+            ),
+            crypto_tx(
+                3,
+                "BUY",
+                2,
+                "1",
+                "100",
+                instrument_id=1,
+                secondary_instrument_id=3,
+                secondary_quantity="100",
+                fee_instrument_id=4,
+                fee_quantity="1",
+                fx_rate="12",
+            ),
+        ],
+        CRYPTO_USD,
+        reporting_currency="TRY",
+    )
+    btc = ledger.asset_states[(BTC, 1)]
+    usdt = ledger.asset_states[(USDT, 1)]
+    bnb = ledger.asset_states[(BNB, 1)]
+    assert btc.cost_basis_asset == D("130")
+    assert btc.avg_cost_fx == D("12")
+    assert btc.cost_basis_reporting == D("1560")
+    assert btc.fees_asset == D("30")
+    assert btc.fees_account == D("360")
+    assert ledger.accounts[1].fees_total == D("360")
+    # Sold 30,000 USDT units at 0.99 WAC for gross 100: price +1, FX +198 TRY.
+    assert usdt.cost_basis_asset == D("891")
+    assert usdt.realized_pnl_asset == D("1")
+    assert usdt.realized_pnl_account == D("210")
+    assert usdt.realized_pnl_reporting == D("210")
+    assert usdt.realized_price_effect_reporting == D("12")
+    assert usdt.realized_fx_effect_reporting == D("198")
+    # Fee asset is disposed at its own cost value (zero price P&L); its FX
+    # movement from 10 to 12 produces its own separate realized result.
+    assert bnb.quantity == D("9")
+    assert bnb.cost_basis_asset == D("270")
+    assert bnb.realized_pnl_asset == ZERO
+    assert bnb.realized_pnl_account == D("60")
+    assert bnb.realized_pnl_reporting == D("60")
+    assert bnb.realized_price_effect_reporting == ZERO
+    assert bnb.realized_fx_effect_reporting == D("60")
+    assert ledger.accounts[1].cash_balance == ZERO
+
+
+def test_swap_disposes_primary_and_acquires_secondary_at_net_proceeds() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "2",
+                instrument_id=1,
+                total_value="200",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                2,
+                "SWAP",
+                2,
+                "1",
+                "150",
+                fee="5",
+                instrument_id=1,
+                secondary_instrument_id=2,
+                secondary_quantity="10",
+            ),
+        ],
+        {BTC: "USD", ETH: "USD"},
+    )
+    btc = ledger.asset_states[(BTC, 1)]
+    eth = ledger.asset_states[(ETH, 1)]
+    assert btc.quantity == D("1")
+    assert btc.cost_basis_asset == D("100")
+    assert btc.realized_pnl_asset == D("45")
+    assert btc.fees_asset == D("5")
+    assert eth.quantity == D("10")
+    assert eth.cost_basis_asset == D("145")
+    assert eth.avg_cost_asset == D("14.5")
+    assert eth.realized_pnl_asset == ZERO
+    assert ledger.accounts[1].cash_balance == ZERO
+    assert ledger.accounts[1].fees_total == D("5")
+    assert ledger.accounts[1].transaction_count == 2
+
+
+def test_reward_tracks_asset_account_and_reporting_income() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            crypto_tx(
+                1,
+                "REWARD",
+                1,
+                "5",
+                "50",
+                instrument_id=1,
+                total_value="250",
+                valuation_method="verified_price",
+                fx_rate="10",
+            ),
+            crypto_tx(
+                2,
+                "REWARD",
+                2,
+                "2",
+                instrument_id=2,
+                total_value="120",
+                valuation_method="manual_value",
+                fx_rate="11",
+            ),
+            crypto_tx(
+                3,
+                "REWARD",
+                3,
+                "10",
+                instrument_id=3,
+                total_value="0",
+                valuation_method="zero_cost",
+                fx_rate="12",
+            ),
+        ],
+        CRYPTO_USD,
+        reporting_currency="TRY",
+    )
+    btc = ledger.asset_states[(BTC, 1)]
+    eth = ledger.asset_states[(ETH, 1)]
+    usdt = ledger.asset_states[(USDT, 1)]
+    assert btc.cost_basis_asset == D("250")
+    assert btc.avg_cost_asset == D("50")
+    assert btc.reward_income_asset == D("250")
+    assert btc.reward_income_account == D("2500")
+    assert btc.reward_income_reporting == D("2500")
+    assert btc.cost_basis_reporting == D("2500")
+    assert eth.reward_income_asset == D("120")
+    assert eth.reward_income_account == D("1320")
+    assert eth.reward_income_reporting == D("1320")
+    assert eth.cost_basis_reporting == D("1320")
+    assert usdt.cost_basis_asset == ZERO
+    assert usdt.avg_cost_asset == ZERO
+    assert usdt.reward_income_asset == ZERO
+    assert usdt.reward_income_account == ZERO
+    assert usdt.reward_income_reporting == ZERO
+    assert usdt.cost_basis_reporting == ZERO
+    assert ledger.accounts[1].reward_income == D("3820")
+    assert ledger.accounts[1].reward_income_reporting == D("3820")
+    assert ledger.accounts[1].cash_balance == ZERO
+    assert ledger.accounts[1].fees_total == ZERO
+    assert ledger.accounts[1].transaction_count == 3
+
+
+def test_zero_cost_reward_does_not_become_unknown_without_historical_fx() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "REWARD",
+                1,
+                "10",
+                instrument_id=1,
+                total_value="0",
+                valuation_method="zero_cost",
+            )
+        ],
+        {BTC: "USD"},
+        reporting_currency="TRY",
+    )
+    state = ledger.asset_states[(BTC, 1)]
+    assert state.cost_basis_asset == ZERO
+    assert state.cost_basis_reporting == ZERO
+    assert state.reward_income_reporting == ZERO
+    assert state.missing_historical_fx_details == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"valuation_method": None}, "Ödül için geçerli değerleme yöntemi"),
+        ({"valuation_method": "verified_price", "total_value": "0"}, "pozitif olmalıdır"),
+        ({"valuation_method": "zero_cost", "total_value": "100"}, "toplam değer 0 olmalıdır"),
+        (
+            {
+                "transaction_type": "OPENING_BALANCE",
+                "valuation_method": "cost_basis",
+                "total_value": None,
+            },
+            "Maliyet tabanı bilinmeyen açılış bakiyesinde değerleme yöntemi",
+        ),
+        (
+            {
+                "transaction_type": "REWARD",
+                "valuation_method": "manual_value",
+                "total_value": None,
+            },
+            "negatif olmayan toplam değer",
+        ),
+    ],
+)
+def test_reward_and_opening_require_explicit_cost_valuation(
+    overrides: dict[str, str | None], match: str
+) -> None:
+    fields: dict[str, object] = {
+        "transaction_type": "REWARD",
+        "instrument_id": 1,
+        "total_value": "100",
+        "valuation_method": "manual_value",
+    }
+    fields.update(overrides)
+    with pytest.raises(InvalidLedgerEntryError, match=match):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                crypto_tx(
+                    1,
+                    str(fields["transaction_type"]),
+                    1,
+                    "2",
+                    instrument_id=1,
+                    total_value=fields["total_value"]
+                    if fields["total_value"] is not None
+                    else None,
+                    valuation_method=fields["valuation_method"]
+                    if fields["valuation_method"] is not None
+                    else None,
+                )
+            ],
+            {BTC: "USD"},
+        )
+
+
+def test_token_migration_transfer_preserves_cost_basis_without_income_or_pnl() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=5,
+                total_value="100",
+                valuation_method="cost_basis",
+                fx_rate="10",
+            ),
+            crypto_tx(
+                2,
+                "ASSET_TRANSFER_IN",
+                2,
+                "20",
+                "1",
+                instrument_id=6,
+                transfer_group_id="mig-1",
+                fx_rate="12",
+            ),
+            crypto_tx(
+                3,
+                "ASSET_TRANSFER_OUT",
+                2,
+                "10",
+                "1",
+                instrument_id=5,
+                transfer_group_id="mig-1",
+                fx_rate="12",
+            ),
+        ],
+        {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+        reporting_currency="TRY",
+    )
+    old = ledger.asset_states[(OLD_TOKEN, 1)]
+    new = ledger.asset_states[(NEW_TOKEN, 1)]
+    assert old.quantity == ZERO
+    assert old.cost_basis_asset == ZERO
+    assert old.realized_pnl_asset == ZERO
+    assert old.reward_income_asset == ZERO
+    assert new.quantity == D("20")
+    assert new.cost_basis_asset == D("100")
+    assert new.avg_cost_asset == D("5")
+    assert new.avg_cost_fx == D("10")
+    assert new.cost_basis_reporting == D("1000")
+    assert new.avg_cost_reporting == D("50")
+    assert new.realized_pnl_asset == ZERO
+    assert new.reward_income_asset == ZERO
+    assert ledger.accounts[1].cash_balance == ZERO
+    assert ledger.accounts[1].fees_total == ZERO
+    assert ledger.accounts[1].reward_income == ZERO
+    assert ledger.accounts[1].transaction_count == 3
+
+
+def test_partial_asset_transfer_moves_proportional_cost_basis_without_pnl() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=5,
+                total_value="100",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                2,
+                "ASSET_TRANSFER_OUT",
+                2,
+                "4",
+                "1",
+                instrument_id=5,
+                transfer_group_id="g-1",
+            ),
+            crypto_tx(
+                3,
+                "ASSET_TRANSFER_IN",
+                3,
+                "4",
+                "1",
+                instrument_id=6,
+                transfer_group_id="g-1",
+            ),
+        ],
+        {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+    )
+    old = ledger.asset_states[(OLD_TOKEN, 1)]
+    new = ledger.asset_states[(NEW_TOKEN, 1)]
+    assert old.quantity == D("6")
+    assert old.cost_basis_asset == D("60")
+    assert old.realized_pnl_asset == ZERO
+    assert new.quantity == D("4")
+    assert new.cost_basis_asset == D("40")
+    assert new.avg_cost_asset == D("10")
+    assert new.realized_pnl_asset == ZERO
+    assert ledger.accounts[1].transaction_count == 3
+
+
+def test_asset_transfer_errors_are_explicit() -> None:
+    opening = crypto_tx(
+        1,
+        "OPENING_BALANCE",
+        1,
+        "2",
+        instrument_id=5,
+        total_value="20",
+        valuation_method="cost_basis",
+    )
+    with pytest.raises(InsufficientPositionError):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "ASSET_TRANSFER_OUT",
+                    2,
+                    "3",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="g",
+                ),
+                crypto_tx(
+                    3,
+                    "ASSET_TRANSFER_IN",
+                    3,
+                    "3",
+                    "1",
+                    instrument_id=6,
+                    transfer_group_id="g",
+                ),
+            ],
+            {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="çifti eksik veya çoklu"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "ASSET_TRANSFER_OUT",
+                    2,
+                    "1",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="g",
+                ),
+            ],
+            {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="çıkışı girişinden sonra"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "ASSET_TRANSFER_OUT",
+                    3,
+                    "1",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="g",
+                ),
+                crypto_tx(
+                    3,
+                    "ASSET_TRANSFER_IN",
+                    2,
+                    "1",
+                    "1",
+                    instrument_id=6,
+                    transfer_group_id="g",
+                ),
+            ],
+            {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="varlıkta ücret alanında fee 0"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "BUY",
+                    2,
+                    "1",
+                    "10",
+                    fee="5",
+                    instrument_id=1,
+                    fee_instrument_id=4,
+                    fee_quantity="1",
+                ),
+            ],
+            {OLD_TOKEN: "USD", BTC: "USD", BNB: "USD"},
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="Takas birincil ve ikincil"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                opening,
+                crypto_tx(2, "SWAP", 2, "1", "10", instrument_id=5),
+            ],
+            {OLD_TOKEN: "USD"},
+        )
+
+
+def test_ledger_replays_5484_rows_in_single_chronological_pass() -> None:
+    """Bulk-import planning benchmark: full replay is linear, not per-row O(n^2)."""
+    assets = [AssetKey("instrument", instrument_id) for instrument_id in range(1, 101)]
+    asset_currencies = {asset: "USD" for asset in assets}
+    t0 = datetime(2023, 1, 1, 10, 0, 0)
+    transactions: list[LedgerTransaction] = []
+    for idx, asset in enumerate(assets, start=1):
+        transactions.append(
+            LedgerTransaction(
+                id=idx,
+                account_id=1,
+                transaction_type="OPENING_BALANCE",
+                executed_at=t0 + timedelta(minutes=idx),
+                quantity=D("1000000"),
+                unit_price=D("1"),
+                fee=ZERO,
+                currency="USD",
+                fx_rate=D("10"),
+                instrument_id=asset.id,
+                total_value=D("1000000"),
+                valuation_method="cost_basis",
+            )
+        )
+    seq = 101
+    tstart = t0 + timedelta(days=1)
+    for i in range(5384):
+        asset = assets[i % 100]
+        is_buy = i % 2 == 0
+        transactions.append(
+            LedgerTransaction(
+                id=seq,
+                account_id=1,
+                transaction_type="BUY" if is_buy else "SELL",
+                executed_at=tstart + timedelta(seconds=seq),
+                quantity=D("0.5"),
+                unit_price=D("2") if is_buy else D("3"),
+                fee=D("0.01"),
+                currency="USD",
+                fx_rate=D("10"),
+                instrument_id=asset.id,
+            )
+        )
+        seq += 1
+    assert len(transactions) == 5484
+    ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        transactions,
+        asset_currencies,
+        reporting_currency="TRY",
+        reporting_fx=FxTable({("USD", "TRY"): D("10")}),
+    )
+    assert ledger.accounts[1].transaction_count == 5484
+    assert len(ledger.asset_states) == 100
+    assert all(state.quantity > ZERO for state in ledger.asset_states.values())
+    assert all(state.realized_pnl_reporting is not None for state in ledger.asset_states.values())
+
+
+def test_unknown_cost_opening_is_distinct_from_known_zero_cost() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=1,
+                total_value=None,
+                valuation_method=None,
+                fx_rate="10",
+            ),
+            crypto_tx(
+                2,
+                "OPENING_BALANCE",
+                2,
+                "5",
+                instrument_id=2,
+                total_value="0",
+                valuation_method="cost_basis",
+                fx_rate="10",
+            ),
+        ],
+        {BTC: "USD", ETH: "USD"},
+        reporting_currency="TRY",
+    )
+    unknown = ledger.asset_states[(BTC, 1)]
+    known_zero = ledger.asset_states[(ETH, 1)]
+    assert unknown.quantity == D("10")
+    assert unknown.cost_basis_asset is None
+    assert unknown.avg_cost_asset is None
+    assert unknown.avg_cost_fx is None
+    assert unknown.cost_basis_reporting is None
+    assert unknown.avg_cost_reporting is None
+    assert unknown.reward_income_asset == ZERO
+    assert unknown.realized_pnl_asset == ZERO
+    assert unknown.realized_pnl_account == ZERO
+    assert unknown.realized_pnl_reporting == ZERO
+    # Known zero cost remains a known numeric zero (not None/unknown).
+    assert known_zero.quantity == D("5")
+    assert known_zero.cost_basis_asset == ZERO
+    assert known_zero.avg_cost_asset == ZERO
+    assert known_zero.cost_basis_reporting == ZERO
+    assert known_zero.reward_income_asset == ZERO
+    assert known_zero.realized_pnl_asset == ZERO
+    assert ledger.accounts[1].cash_balance == ZERO
+    assert ledger.accounts[1].reward_income == ZERO
+    assert ledger.accounts[1].transaction_count == 2
+
+
+def test_unknown_cost_sale_keeps_quantity_and_cash_known_but_realized_unknown() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=1,
+                total_value=None,
+                valuation_method=None,
+                fx_rate="10",
+            ),
+            crypto_tx(2, "SELL", 2, "4", "100", instrument_id=1, fx_rate="12"),
+            crypto_tx(3, "SELL", 3, "6", "110", instrument_id=1, fx_rate="13"),
+            crypto_tx(4, "BUY", 4, "2", "50", instrument_id=1, fx_rate="13"),
+        ],
+        {BTC: "USD"},
+        reporting_currency="TRY",
+    )
+    btc = ledger.asset_states[(BTC, 1)]
+    # Unknown-cost lots were fully disposed; a later known buy restores known
+    # position WAC, but cumulative realized P&L remains unknown historically.
+    assert btc.quantity == D("2")
+    assert btc.cost_basis_asset == D("100")
+    assert btc.avg_cost_asset == D("50")
+    assert btc.avg_cost_fx == D("13")
+    assert btc.cost_basis_reporting == D("1300")
+    assert btc.avg_cost_reporting == D("650")
+    assert btc.realized_pnl_asset is None
+    assert btc.realized_pnl_account is None
+    assert btc.realized_pnl_reporting is None
+    assert btc.realized_price_effect_account is None
+    assert btc.realized_fx_effect_account is None
+    # Proceeds/cash are known: 4*100*12 + 6*110*13 - 2*50*13 = 12080 TRY.
+    assert ledger.accounts[1].cash_balance == D("12080")
+    assert ledger.accounts[1].fees_total == ZERO
+    assert ledger.accounts[1].transaction_count == 4
+
+
+def test_unknown_cost_partial_sale_stays_unknown_and_mixing_buy_keeps_wac_unknown() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=1,
+                total_value=None,
+                valuation_method=None,
+            ),
+            crypto_tx(2, "SELL", 2, "4", "100", instrument_id=1),
+            crypto_tx(3, "BUY", 3, "5", "80", instrument_id=1),
+        ],
+        {BTC: "USD"},
+    )
+    btc = ledger.asset_states[(BTC, 1)]
+    assert btc.quantity == D("11")
+    assert btc.cost_basis_asset is None
+    assert btc.avg_cost_asset is None
+    assert btc.total_bought_quantity == D("5")
+    assert btc.realized_pnl_asset is None
+    assert btc.realized_pnl_account is None
+    assert ledger.accounts[1].cash_balance == D("400") - D("400")
+    assert ledger.accounts[1].transaction_count == 3
+
+
+def test_unknown_cost_transfer_and_token_migration_preserve_unknown_without_pnl() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=5,
+                total_value=None,
+                valuation_method=None,
+                fx_rate="10",
+            ),
+            crypto_tx(
+                2,
+                "ASSET_TRANSFER_OUT",
+                2,
+                "10",
+                "1",
+                instrument_id=5,
+                transfer_group_id="unknown-mig",
+                fx_rate="12",
+            ),
+            crypto_tx(
+                3,
+                "ASSET_TRANSFER_IN",
+                3,
+                "20",
+                "1",
+                instrument_id=6,
+                transfer_group_id="unknown-mig",
+                fx_rate="12",
+            ),
+        ],
+        {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+        reporting_currency="TRY",
+    )
+    old = ledger.asset_states[(OLD_TOKEN, 1)]
+    new = ledger.asset_states[(NEW_TOKEN, 1)]
+    assert old.quantity == ZERO
+    assert old.cost_basis_asset is None
+    assert old.cost_basis_reporting is None
+    assert old.realized_pnl_asset == ZERO
+    assert old.realized_pnl_account == ZERO
+    assert old.realized_pnl_reporting == ZERO
+    assert new.quantity == D("20")
+    assert new.cost_basis_asset is None
+    assert new.avg_cost_asset is None
+    assert new.avg_cost_fx is None
+    assert new.cost_basis_reporting is None
+    assert new.avg_cost_reporting is None
+    assert new.realized_pnl_asset == ZERO
+    assert new.realized_pnl_account == ZERO
+    assert new.realized_pnl_reporting == ZERO
+    assert new.reward_income_asset == ZERO
+    assert ledger.accounts[1].cash_balance == ZERO
+    assert ledger.accounts[1].fees_total == ZERO
+    assert ledger.accounts[1].transaction_count == 3
+
+
+def test_unknown_cost_sale_with_known_fee_acquires_secondary_with_known_cost() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=1,
+                total_value=None,
+                valuation_method=None,
+            ),
+            crypto_tx(
+                2,
+                "SELL",
+                2,
+                "2",
+                "100",
+                fee="10",
+                instrument_id=1,
+                secondary_instrument_id=2,
+                secondary_quantity="5",
+            ),
+        ],
+        {BTC: "USD", ETH: "USD"},
+    )
+    btc = ledger.asset_states[(BTC, 1)]
+    eth = ledger.asset_states[(ETH, 1)]
+    assert btc.quantity == D("8")
+    assert btc.cost_basis_asset is None
+    assert btc.realized_pnl_asset is None
+    assert btc.fees_asset == D("10")
+    assert eth.quantity == D("5")
+    assert eth.cost_basis_asset == D("190")
+    assert eth.avg_cost_asset == D("38")
+    assert eth.realized_pnl_asset == ZERO
+    assert ledger.accounts[1].fees_total == D("10")
+    assert ledger.accounts[1].cash_balance == ZERO
+
+
+def test_unknown_cost_asset_cannot_silently_value_fee() -> None:
+    with pytest.raises(InvalidLedgerEntryError, match="Ücret varlığının maliyet tabanı bilinmiyor"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                crypto_tx(
+                    1,
+                    "OPENING_BALANCE",
+                    1,
+                    "10",
+                    instrument_id=4,
+                    total_value=None,
+                    valuation_method=None,
+                ),
+                crypto_tx(
+                    2,
+                    "BUY",
+                    2,
+                    "1",
+                    "10",
+                    instrument_id=1,
+                    fee_instrument_id=4,
+                    fee_quantity="1",
+                ),
+            ],
+            {BTC: "USD", BNB: "USD"},
+        )
+
+
+def test_unknown_cost_view_keeps_market_value_known_and_cost_metrics_null() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=1,
+                total_value=None,
+                valuation_method=None,
+            )
+        ],
+        {BTC: "USD"},
+        reporting_currency="USD",
+    )
+    view = build_portfolio_view(
+        ledger,
+        display_currency="USD",
+        asset_meta={
+            BTC: AssetMeta(
+                key=BTC,
+                symbol="BTC",
+                name="Bitcoin",
+                asset_kind="instrument",
+                currency="USD",
+                detail="CRYPTO",
+            )
+        },
+        quotes={BTC: AssetQuote(price=D("100"), price_date=days(1).date(), source="test")},
+        fx=FxTable({}),
+        as_of_date=days(1).date(),
+    )
+    position = view.positions[0]
+    assert position.quantity == D("10")
+    assert position.market_value == D("1000")
+    assert position.market_value_display == D("1000")
+    assert position.cost_basis is None
+    assert position.avg_cost is None
+    assert position.unrealized_pnl is None
+    assert position.cost_basis_display is None
+    assert position.cost_basis_reporting is None
+    assert position.unrealized_pnl_reporting is None
+    assert position.realized_pnl == ZERO
+    assert "unknown_cost_basis" in position.warnings
+    assert view.summary.total_value == D("1000")
+    assert view.summary.total_cost_basis is None
+    assert view.summary.unrealized_pnl is None
+    assert view.summary.realized_pnl == ZERO
+
+    zero_ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=1,
+                total_value="0",
+                valuation_method="cost_basis",
+            )
+        ],
+        {BTC: "USD"},
+        reporting_currency="USD",
+    )
+    zero_view = build_portfolio_view(
+        zero_ledger,
+        display_currency="USD",
+        asset_meta={
+            BTC: AssetMeta(
+                key=BTC,
+                symbol="BTC",
+                name="Bitcoin",
+                asset_kind="instrument",
+                currency="USD",
+                detail="CRYPTO",
+            )
+        },
+        quotes={BTC: AssetQuote(price=D("100"), price_date=days(1).date(), source="test")},
+        fx=FxTable({}),
+        as_of_date=days(1).date(),
+    )
+    zero_position = zero_view.positions[0]
+    assert zero_position.cost_basis == ZERO
+    assert zero_position.avg_cost == ZERO
+    assert zero_position.unrealized_pnl == D("1000")
+    assert zero_position.cost_basis_display == ZERO
+    assert zero_position.cost_basis_reporting == ZERO
+    assert "unknown_cost_basis" not in zero_position.warnings
+    assert zero_view.summary.total_cost_basis == ZERO
+    assert zero_view.summary.unrealized_pnl == D("1000")
+
+
+def test_unknown_cost_sale_view_returns_null_realized_pnl_in_all_currencies() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=1,
+                total_value=None,
+                valuation_method=None,
+            ),
+            crypto_tx(2, "SELL", 2, "4", "100", instrument_id=1),
+        ],
+        {BTC: "USD"},
+        reporting_currency="USD",
+    )
+    view = build_portfolio_view(
+        ledger,
+        display_currency="USD",
+        asset_meta={
+            BTC: AssetMeta(
+                key=BTC,
+                symbol="BTC",
+                name="Bitcoin",
+                asset_kind="instrument",
+                currency="USD",
+                detail="CRYPTO",
+            )
+        },
+        quotes={BTC: AssetQuote(price=D("120"), price_date=days(2).date(), source="test")},
+        fx=FxTable({}),
+        as_of_date=days(2).date(),
+    )
+    position = view.positions[0]
+    assert position.quantity == D("6")
+    assert position.cost_basis is None
+    assert position.realized_pnl is None
+    assert position.realized_pnl_display is None
+    assert position.market_value == D("720")
+    assert view.summary.realized_pnl is None
+    assert view.summary.realized_pnl_reporting is None
+    assert view.summary.realized_price_effect is None
+    assert view.summary.realized_fx_effect is None

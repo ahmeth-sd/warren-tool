@@ -25,8 +25,12 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from app.portfolio_constants import (
     ASSET_REQUIRED_TRANSACTION_TYPES,
+    ASSET_TRANSFER_TYPES,
     CASH_ONLY_TRANSACTION_TYPES,
+    DUAL_ASSET_TRANSACTION_TYPES,
+    FEE_ASSET_TRANSACTION_TYPES,
     PORTFOLIO_STALE_AFTER_DAYS,
+    REWARD_VALUATION_METHODS,
     SUPPORTED_CURRENCIES,
     TRANSACTION_TYPES,
 )
@@ -34,6 +38,7 @@ from app.portfolio_constants import (
 ZERO = Decimal("0")
 ONE = Decimal("1")
 _OUTPUT_QUANT = Decimal("0.00000001")
+_MISSING = object()
 
 
 def quantize_output(value: Decimal) -> Decimal:
@@ -105,6 +110,15 @@ class LedgerTransaction:
     instrument_id: int | None = None
     manual_asset_id: int | None = None
     transfer_account_id: int | None = None
+    secondary_instrument_id: int | None = None
+    secondary_manual_asset_id: int | None = None
+    secondary_quantity: Decimal | None = None
+    fee_instrument_id: int | None = None
+    fee_manual_asset_id: int | None = None
+    fee_quantity: Decimal | None = None
+    total_value: Decimal | None = None
+    valuation_method: str | None = None
+    transfer_group_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,11 +274,13 @@ class AccountState:
     withdrawals: Decimal = ZERO
     fees_total: Decimal = ZERO
     dividends_net: Decimal = ZERO
+    reward_income: Decimal = ZERO
     transfer_in: Decimal = ZERO
     transfer_out: Decimal = ZERO
     transaction_count: int = 0
     # Historical cash value in the reporting currency (None = unknown rate).
     cash_reporting_balance: Decimal | None = ZERO
+    reward_income_reporting: Decimal | None = ZERO
 
 
 @dataclass
@@ -275,17 +291,22 @@ class AssetAccountState:
     asset_currency: str
     quantity: Decimal = ZERO
     total_bought_quantity: Decimal = ZERO
-    cost_basis_asset: Decimal = ZERO
-    avg_cost_asset: Decimal = ZERO
-    avg_cost_fx: Decimal = ZERO
-    realized_pnl_asset: Decimal = ZERO
-    realized_pnl_account: Decimal = ZERO
-    realized_price_effect_account: Decimal = ZERO
-    realized_fx_effect_account: Decimal = ZERO
+    # None means the cost basis is genuinely unknown (e.g. an opening balance
+    # entered with only quantity/date). Known zero cost is represented as ZERO.
+    cost_basis_asset: Decimal | None = ZERO
+    avg_cost_asset: Decimal | None = ZERO
+    avg_cost_fx: Decimal | None = ZERO
+    realized_pnl_asset: Decimal | None = ZERO
+    realized_pnl_account: Decimal | None = ZERO
+    realized_price_effect_account: Decimal | None = ZERO
+    realized_fx_effect_account: Decimal | None = ZERO
     dividends_asset: Decimal = ZERO
     dividends_account: Decimal = ZERO
     fees_asset: Decimal = ZERO
     fees_account: Decimal = ZERO
+    reward_income_asset: Decimal = ZERO
+    reward_income_account: Decimal = ZERO
+    reward_income_reporting: Decimal | None = ZERO
     # Reporting-currency cost tracking (None = a needed historical rate is missing).
     cost_basis_reporting: Decimal | None = ZERO
     avg_cost_reporting: Decimal | None = None
@@ -308,22 +329,49 @@ def _require(condition: bool, message: str) -> None:
         raise InvalidLedgerEntryError(message)
 
 
-def _tx_asset_key(transaction: LedgerTransaction) -> AssetKey | None:
+def _asset_key_from_fields(
+    instrument_id: int | None,
+    manual_asset_id: int | None,
+    *,
+    label: str,
+) -> AssetKey | None:
     _require(
-        not (transaction.instrument_id is not None and transaction.manual_asset_id is not None),
-        "İşlem aynı anda hem enstrüman hem manuel varlık referansı taşıyamaz.",
+        not (instrument_id is not None and manual_asset_id is not None),
+        f"{label} aynı anda hem enstrüman hem manuel varlık referansı taşıyamaz.",
     )
-    if transaction.instrument_id is not None:
-        return AssetKey("instrument", transaction.instrument_id)
-    if transaction.manual_asset_id is not None:
-        return AssetKey("manual_asset", transaction.manual_asset_id)
+    if instrument_id is not None:
+        return AssetKey("instrument", instrument_id)
+    if manual_asset_id is not None:
+        return AssetKey("manual_asset", manual_asset_id)
     return None
 
 
-def _sort_key(transaction: LedgerTransaction) -> tuple[datetime, int, int]:
+def _tx_asset_key(transaction: LedgerTransaction) -> AssetKey | None:
+    return _asset_key_from_fields(
+        transaction.instrument_id, transaction.manual_asset_id, label="İşlem"
+    )
+
+
+def _secondary_asset_key(transaction: LedgerTransaction) -> AssetKey | None:
+    return _asset_key_from_fields(
+        transaction.secondary_instrument_id,
+        transaction.secondary_manual_asset_id,
+        label="İkincil varlık",
+    )
+
+
+def _fee_asset_key(transaction: LedgerTransaction) -> AssetKey | None:
+    return _asset_key_from_fields(
+        transaction.fee_instrument_id, transaction.fee_manual_asset_id, label="Ücret varlığı"
+    )
+
+
+def _sort_key(transaction: LedgerTransaction) -> tuple[datetime, int, int, int]:
+    transfer_in_rank = 1 if transaction.transaction_type == "ASSET_TRANSFER_IN" else 0
     return (
         transaction.executed_at,
         0 if transaction.id is not None else 1,
+        transfer_in_rank,
         transaction.id if transaction.id is not None else 0,
     )
 
@@ -414,6 +462,651 @@ def calculate_ledger(
         else:
             state.cash_reporting_balance += delta_reporting
 
+    def _apply_reward_reporting(
+        state: AccountState | AssetAccountState, delta_reporting: Decimal | None
+    ) -> None:
+        if reporting is None:
+            return
+        if state.reward_income_reporting is None or delta_reporting is None:
+            state.reward_income_reporting = None
+        else:
+            state.reward_income_reporting += delta_reporting
+
+    def _get_state(asset_key: AssetKey, account: AccountState) -> AssetAccountState:
+        asset_currency = asset_currencies.get(asset_key)
+        _require(asset_currency is not None, f"Varlık bulunamadı: {asset_key.label}")
+        assert asset_currency is not None
+        state_key = (asset_key, account.account_id)
+        state = result.asset_states.get(state_key)
+        if state is None:
+            state = AssetAccountState(
+                asset=asset_key,
+                account_id=account.account_id,
+                account_currency=account.currency,
+                asset_currency=asset_currency,
+            )
+            result.asset_states[state_key] = state
+        return state
+
+    def _resolve_extra_state(
+        instrument_id: int | None,
+        manual_asset_id: int | None,
+        tx: LedgerTransaction,
+        account: AccountState,
+        *,
+        label: str,
+    ) -> tuple[AssetKey, AssetAccountState] | None:
+        key = _asset_key_from_fields(instrument_id, manual_asset_id, label=label)
+        if key is None:
+            return None
+        asset_currency = asset_currencies.get(key)
+        _require(asset_currency is not None, f"{label} bulunamadı: {key.label}")
+        assert asset_currency is not None
+        _require(
+            asset_currency == tx.currency,
+            f"{label} para birimi işlem para birimiyle aynı olmalıdır.",
+        )
+        return key, _get_state(key, account)
+
+    def _acquire_state(
+        tx: LedgerTransaction,
+        account: AccountState,
+        state: AssetAccountState,
+        add_quantity: Decimal,
+        cost_added_asset: Decimal | None,
+        fx_add: Decimal,
+        *,
+        reporting_rate: Decimal | None | object = _MISSING,
+        reporting_cost_added: Decimal | None | object = _MISSING,
+        count_bought: bool = False,
+    ) -> None:
+        _require(add_quantity > ZERO, "Varlık ekleme miktarı pozitif olmalıdır.")
+        if cost_added_asset is not None:
+            _require(cost_added_asset >= ZERO, "Varlık maliyeti negatif olamaz.")
+        previous_quantity = state.quantity
+        unknown_cost = cost_added_asset is None or (
+            previous_quantity > ZERO and state.cost_basis_asset is None
+        )
+        if unknown_cost:
+            # Once an unknown-cost lot enters a position, WAC remains unknown
+            # until the position is fully closed; known lots never silently
+            # complete/fabricate the unknown cost basis.
+            state.quantity += add_quantity
+            state.cost_basis_asset = None
+            state.avg_cost_asset = None
+            state.avg_cost_fx = None
+            if reporting is not None:
+                state.cost_basis_reporting = None
+                state.avg_cost_reporting = None
+            if count_bought:
+                state.total_bought_quantity += add_quantity
+            del tx, account
+            return
+        assert cost_added_asset is not None
+        if previous_quantity == ZERO:
+            previous_cost = ZERO
+            previous_avg_fx = ZERO
+        else:
+            previous_cost = state.cost_basis_asset if state.cost_basis_asset is not None else ZERO
+            previous_avg_fx = state.avg_cost_fx if state.avg_cost_fx is not None else ZERO
+        state.quantity += add_quantity
+        previous_cost_basis = previous_cost
+        state.cost_basis_asset = previous_cost_basis + cost_added_asset
+        state.avg_cost_asset = (
+            state.cost_basis_asset / state.quantity if state.quantity > ZERO else ZERO
+        )
+        if previous_cost_basis == ZERO:
+            state.avg_cost_fx = fx_add
+        else:
+            state.avg_cost_fx = (
+                previous_cost_basis * previous_avg_fx + cost_added_asset * fx_add
+            ) / (previous_cost_basis + cost_added_asset)
+        if reporting is not None:
+            if reporting_cost_added is not _MISSING:
+                added_reporting = reporting_cost_added
+            elif reporting_rate is _MISSING or reporting_rate is None:
+                added_reporting = None
+            else:
+                added_reporting = cost_added_asset * reporting_rate
+            if previous_quantity == ZERO:
+                state.cost_basis_reporting = added_reporting
+                state.avg_cost_reporting = (
+                    added_reporting / state.quantity
+                    if added_reporting is not None and state.quantity > ZERO
+                    else None
+                )
+            elif state.cost_basis_reporting is None or added_reporting is None:
+                state.cost_basis_reporting = None
+                state.avg_cost_reporting = None
+            else:
+                state.cost_basis_reporting += added_reporting
+                state.avg_cost_reporting = (
+                    state.cost_basis_reporting / state.quantity if state.quantity > ZERO else None
+                )
+        if count_bought:
+            state.total_bought_quantity += add_quantity
+        del tx, account
+
+    def _dispose_state(
+        tx: LedgerTransaction,
+        account: AccountState,
+        state: AssetAccountState,
+        quantity: Decimal,
+        net_proceeds_asset: Decimal,
+    ) -> dict[str, Decimal | bool | None]:
+        _require(quantity > ZERO, "Varlık çıkış miktarı pozitif olmalıdır.")
+        if state.quantity < quantity:
+            raise InsufficientPositionError(
+                account_id=account.account_id,
+                asset=state.asset,
+                available=state.quantity,
+                requested=quantity,
+                executed_at=tx.executed_at,
+            )
+        cost_basis_known = (
+            state.cost_basis_asset is not None
+            and state.avg_cost_asset is not None
+            and state.avg_cost_fx is not None
+        )
+        avg_cost = state.cost_basis_asset / state.quantity if cost_basis_known else None
+        avg_fx = state.avg_cost_fx if cost_basis_known else None
+        cost_removed = quantity * avg_cost if avg_cost is not None else None
+        realized_price_asset = (
+            net_proceeds_asset - cost_removed if cost_removed is not None else None
+        )
+        realized_price_account = (
+            realized_price_asset * tx.fx_rate if realized_price_asset is not None else None
+        )
+        realized_fx_account = (
+            cost_removed * (tx.fx_rate - avg_fx)
+            if cost_removed is not None and avg_fx is not None
+            else None
+        )
+        realized_account = (
+            realized_price_account + realized_fx_account
+            if realized_price_account is not None and realized_fx_account is not None
+            else None
+        )
+        unknown_realized = not cost_basis_known
+        sell_rate: Decimal | None = None
+        cost_removed_reporting: Decimal | None = None
+        proceeds_reporting: Decimal | None = None
+        price_effect_reporting: Decimal | None = None
+        fx_effect_reporting: Decimal | None = None
+        realized_reporting: Decimal | None = None
+        if reporting is not None:
+            sell_rate = _rate_asset_to_reporting(
+                tx, state.asset_currency, account.currency, state=state
+            )
+            if not cost_basis_known:
+                if sell_rate is not None:
+                    proceeds_reporting = net_proceeds_asset * sell_rate
+                unknown_realized = True
+            else:
+                cost_known = state.cost_basis_reporting is not None
+                if cost_known:
+                    assert state.cost_basis_reporting is not None
+                    cost_removed_reporting = quantity * (
+                        state.cost_basis_reporting / state.quantity
+                    )
+                if sell_rate is None or not cost_known:
+                    unknown_realized = True
+                else:
+                    assert cost_removed_reporting is not None
+                    assert realized_price_asset is not None
+                    proceeds_reporting = net_proceeds_asset * sell_rate
+                    price_effect_reporting = realized_price_asset * sell_rate
+                    realized_reporting = proceeds_reporting - cost_removed_reporting
+                    fx_effect_reporting = realized_reporting - price_effect_reporting
+
+        state.quantity -= quantity
+        if state.quantity == ZERO:
+            if cost_basis_known:
+                state.cost_basis_asset = ZERO
+                state.avg_cost_asset = ZERO
+                state.avg_cost_fx = ZERO
+            else:
+                state.cost_basis_asset = None
+                state.avg_cost_asset = None
+                state.avg_cost_fx = None
+            if reporting is not None:
+                state.cost_basis_reporting = ZERO if cost_basis_known else None
+                state.avg_cost_reporting = None
+        else:
+            if cost_basis_known:
+                assert cost_removed is not None
+                assert state.cost_basis_asset is not None
+                state.cost_basis_asset -= cost_removed
+                state.avg_cost_asset = state.cost_basis_asset / state.quantity
+                if reporting is not None and state.cost_basis_reporting is not None:
+                    assert cost_removed_reporting is not None
+                    state.cost_basis_reporting -= cost_removed_reporting
+                    state.avg_cost_reporting = state.cost_basis_reporting / state.quantity
+            else:
+                state.cost_basis_asset = None
+                state.avg_cost_asset = None
+                state.avg_cost_fx = None
+                if reporting is not None:
+                    state.cost_basis_reporting = None
+                    state.avg_cost_reporting = None
+
+        if reporting is not None:
+            if unknown_realized:
+                state.realized_pnl_reporting = None
+                state.realized_price_effect_reporting = None
+                state.realized_fx_effect_reporting = None
+            else:
+                if state.realized_pnl_reporting is not None:
+                    assert realized_reporting is not None
+                    state.realized_pnl_reporting += realized_reporting
+                if state.realized_price_effect_reporting is not None:
+                    assert price_effect_reporting is not None
+                    state.realized_price_effect_reporting += price_effect_reporting
+                if state.realized_fx_effect_reporting is not None:
+                    assert fx_effect_reporting is not None
+                    state.realized_fx_effect_reporting += fx_effect_reporting
+        if (
+            realized_price_asset is None
+            or realized_price_account is None
+            or realized_fx_account is None
+            or realized_account is None
+        ):
+            state.realized_pnl_asset = None
+            state.realized_pnl_account = None
+            state.realized_price_effect_account = None
+            state.realized_fx_effect_account = None
+        else:
+            state.realized_pnl_asset = (
+                None
+                if state.realized_pnl_asset is None
+                else state.realized_pnl_asset + realized_price_asset
+            )
+            state.realized_pnl_account = (
+                None
+                if state.realized_pnl_account is None
+                else state.realized_pnl_account + realized_account
+            )
+            state.realized_price_effect_account = (
+                None
+                if state.realized_price_effect_account is None
+                else state.realized_price_effect_account + realized_price_account
+            )
+            state.realized_fx_effect_account = (
+                None
+                if state.realized_fx_effect_account is None
+                else state.realized_fx_effect_account + realized_fx_account
+            )
+        return {
+            "cost_removed": cost_removed,
+            "avg_fx": avg_fx,
+            "cost_removed_reporting": cost_removed_reporting,
+            "realized_price_asset": realized_price_asset,
+            "realized_account": realized_account,
+            "realized_reporting": realized_reporting,
+            "proceeds_reporting": proceeds_reporting,
+            "price_effect_reporting": price_effect_reporting,
+            "fx_effect_reporting": fx_effect_reporting,
+            "sell_rate": sell_rate,
+            "unknown_realized": unknown_realized,
+        }
+
+    def _remove_cost_basis(
+        tx: LedgerTransaction,
+        account: AccountState,
+        state: AssetAccountState,
+        quantity: Decimal,
+    ) -> dict[str, Decimal | None]:
+        """Remove quantity/cost for a transfer without any realized P&L."""
+        _require(quantity > ZERO, "Varlık transfer miktarı pozitif olmalıdır.")
+        if state.quantity < quantity:
+            raise InsufficientPositionError(
+                account_id=account.account_id,
+                asset=state.asset,
+                available=state.quantity,
+                requested=quantity,
+                executed_at=tx.executed_at,
+            )
+        if state.cost_basis_asset is None or state.avg_cost_fx is None:
+            state.quantity -= quantity
+            state.cost_basis_asset = None
+            state.avg_cost_asset = None
+            state.avg_cost_fx = None
+            if reporting is not None:
+                state.cost_basis_reporting = None
+                state.avg_cost_reporting = None
+            return {
+                "cost_removed": None,
+                "cost_removed_reporting": None,
+                "avg_fx": None,
+            }
+        full = quantity == state.quantity
+        avg_fx = state.avg_cost_fx
+        if full:
+            cost_removed = state.cost_basis_asset
+            cost_removed_reporting = state.cost_basis_reporting if reporting is not None else None
+        else:
+            avg_cost = state.cost_basis_asset / state.quantity
+            cost_removed = quantity * avg_cost
+            cost_removed_reporting = None
+            if reporting is not None and state.cost_basis_reporting is not None:
+                cost_removed_reporting = quantity * (state.cost_basis_reporting / state.quantity)
+        state.quantity -= quantity
+        if state.quantity == ZERO:
+            state.cost_basis_asset = ZERO
+            state.avg_cost_asset = ZERO
+            state.avg_cost_fx = ZERO
+            if reporting is not None:
+                state.cost_basis_reporting = ZERO
+                state.avg_cost_reporting = None
+        else:
+            state.cost_basis_asset -= cost_removed
+            state.avg_cost_asset = state.cost_basis_asset / state.quantity
+            if reporting is not None and state.cost_basis_reporting is not None:
+                assert cost_removed_reporting is not None
+                state.cost_basis_reporting -= cost_removed_reporting
+                state.avg_cost_reporting = state.cost_basis_reporting / state.quantity
+        return {
+            "cost_removed": cost_removed,
+            "cost_removed_reporting": cost_removed_reporting,
+            "avg_fx": avg_fx,
+        }
+
+    transfer_groups: dict[str, dict[str, list[LedgerTransaction]]] = {}
+    for candidate in transactions:
+        if candidate.transaction_type in ASSET_TRANSFER_TYPES:
+            group_id = candidate.transfer_group_id
+            _require(
+                group_id is not None and bool(group_id.strip()),
+                "Varlık transferi transfer_group_id gerektirir.",
+            )
+            assert group_id is not None
+            side = "IN" if candidate.transaction_type == "ASSET_TRANSFER_IN" else "OUT"
+            transfer_groups.setdefault(group_id, {"IN": [], "OUT": []})[side].append(candidate)
+    for group_id, pair in transfer_groups.items():
+        _require(
+            len(pair["OUT"]) == 1 and len(pair["IN"]) == 1,
+            f"Varlık transferi çifti eksik veya çoklu (transfer_group_id={group_id}).",
+        )
+        out_tx = pair["OUT"][0]
+        in_tx = pair["IN"][0]
+        _require(
+            out_tx.executed_at <= in_tx.executed_at,
+            "Varlık transferi çıkışı girişinden sonra olamaz.",
+        )
+    pending_transfers: dict[str, dict[str, object]] = {}
+
+    def _validate_optional_fields(tx: LedgerTransaction, tx_type: str) -> None:
+        secondary_refs = (
+            tx.secondary_instrument_id,
+            tx.secondary_manual_asset_id,
+            tx.secondary_quantity,
+        )
+        if tx_type in DUAL_ASSET_TRANSACTION_TYPES:
+            _require(
+                not (
+                    tx.secondary_instrument_id is not None
+                    and tx.secondary_manual_asset_id is not None
+                ),
+                "İkincil varlık aynı anda hem enstrüman hem manuel varlık olamaz.",
+            )
+            if tx.secondary_instrument_id is not None or tx.secondary_manual_asset_id is not None:
+                _require(
+                    tx.secondary_quantity is not None and tx.secondary_quantity > ZERO,
+                    "İkincil varlık miktarı pozitif olmalıdır.",
+                )
+            else:
+                _require(
+                    tx.secondary_quantity is None,
+                    "İkincil varlık referansı olmadan ikincil miktar girilemez.",
+                )
+        else:
+            _require(
+                secondary_refs == (None, None, None),
+                "İkincil varlık alanları yalnız BUY/SELL/SWAP işlemlerinde kullanılabilir.",
+            )
+
+        fee_refs = (tx.fee_instrument_id, tx.fee_manual_asset_id, tx.fee_quantity)
+        if tx_type in FEE_ASSET_TRANSACTION_TYPES:
+            _require(
+                not (tx.fee_instrument_id is not None and tx.fee_manual_asset_id is not None),
+                "Ücret varlığı aynı anda hem enstrüman hem manuel varlık olamaz.",
+            )
+            if tx.fee_instrument_id is not None or tx.fee_manual_asset_id is not None:
+                _require(
+                    tx.fee_quantity is not None and tx.fee_quantity > ZERO,
+                    "Ücret varlığı miktarı pozitif olmalıdır.",
+                )
+                _require(tx.fee == ZERO, "Farklı varlıkta ücret alanında fee 0 olmalıdır.")
+            else:
+                _require(
+                    tx.fee_quantity is None,
+                    "Ücret varlığı referansı olmadan ücret miktarı girilemez.",
+                )
+        else:
+            _require(
+                fee_refs == (None, None, None),
+                "Ücret varlığı alanları yalnız BUY/SELL/SWAP işlemlerinde kullanılabilir.",
+            )
+
+        if tx_type in ("OPENING_BALANCE", "REWARD"):
+            if tx_type == "REWARD":
+                _require(
+                    tx.total_value is not None and tx.total_value >= ZERO,
+                    "Ödül işlemi negatif olmayan toplam değer gerektirir.",
+                )
+                _require(tx.fee == ZERO, "Açılış/ödül işleminde ücret alanı 0 olmalıdır.")
+                _require(
+                    tx.valuation_method in REWARD_VALUATION_METHODS,
+                    "Ödül için geçerli değerleme yöntemi gereklidir.",
+                )
+                assert tx.total_value is not None
+                if tx.valuation_method == "zero_cost":
+                    _require(
+                        tx.total_value == ZERO,
+                        "Sıfır maliyetli ödülde toplam değer 0 olmalıdır.",
+                    )
+                else:
+                    _require(
+                        tx.total_value > ZERO,
+                        "Değerlenmiş ödülde toplam değer pozitif olmalıdır.",
+                    )
+            else:
+                _require(tx.fee == ZERO, "Açılış/ödül işleminde ücret alanı 0 olmalıdır.")
+                _require(
+                    tx.total_value is None or tx.total_value >= ZERO,
+                    "Açılış bakiyesi negatif olmayan toplam değer gerektirir.",
+                )
+                _require(
+                    tx.valuation_method in (None, "cost_basis"),
+                    "Açılış bakiyesi değerleme yöntemi cost_basis olmalıdır.",
+                )
+                _require(
+                    tx.total_value is not None or tx.valuation_method is None,
+                    "Maliyet tabanı bilinmeyen açılış bakiyesinde değerleme yöntemi belirtilemez.",
+                )
+        else:
+            _require(
+                tx.total_value is None and tx.valuation_method is None,
+                "Toplam değer/değerleme yöntemi yalnız OPENING_BALANCE/REWARD içindir.",
+            )
+
+        if tx_type in ASSET_TRANSFER_TYPES:
+            _require(
+                tx.transfer_group_id is not None and bool(tx.transfer_group_id.strip()),
+                "Varlık transferi transfer_group_id gerektirir.",
+            )
+            _require(tx.fee == ZERO, "Varlık transferinde ücret alanı 0 olmalıdır.")
+        else:
+            _require(
+                tx.transfer_group_id is None,
+                "transfer_group_id yalnız varlık transferlerinde kullanılabilir.",
+            )
+
+    def _handle_enhanced_trade(
+        tx: LedgerTransaction,
+        account: AccountState,
+        state: AssetAccountState,
+        asset_key: AssetKey,
+        *,
+        tx_type: str,
+    ) -> None:
+        secondary_key = _secondary_asset_key(tx)
+        fee_key = _fee_asset_key(tx)
+        require_secondary = tx_type in ("SWAP",)
+        if secondary_key is None:
+            _require(
+                not require_secondary,
+                "Takas birincil ve ikincil varlık birlikte gerektirir.",
+            )
+        else:
+            _require(
+                secondary_key != asset_key,
+                "İkincil varlık birincil varlıkla aynı olamaz.",
+            )
+        fee_is_asset = False
+        fee_state: AssetAccountState | None = None
+        fee_value = ZERO
+        if fee_key is not None:
+            _require(
+                fee_key != asset_key and fee_key != secondary_key,
+                "Ücret varlığı işlem varlıklarıyla aynı olamaz.",
+            )
+            _require(tx.fee == ZERO, "Farklı varlıkta ücret alanında fee 0 olmalıdır.")
+            assert tx.fee_quantity is not None
+            fee_resolved = _resolve_extra_state(
+                tx.fee_instrument_id,
+                tx.fee_manual_asset_id,
+                tx,
+                account,
+                label="Ücret varlığı",
+            )
+            assert fee_resolved is not None
+            _, fee_state = fee_resolved
+            if fee_state.quantity < tx.fee_quantity:
+                raise InsufficientPositionError(
+                    account_id=account.account_id,
+                    asset=fee_state.asset,
+                    available=fee_state.quantity,
+                    requested=tx.fee_quantity,
+                    executed_at=tx.executed_at,
+                )
+            if fee_state.cost_basis_asset is None or fee_state.avg_cost_asset is None:
+                raise InvalidLedgerEntryError(
+                    "Ücret varlığının maliyet tabanı bilinmiyor; ücret değeri hesaplanamaz."
+                )
+            fee_avg_cost = fee_state.cost_basis_asset / fee_state.quantity
+            fee_value = tx.fee_quantity * fee_avg_cost
+            _dispose_state(tx, account, fee_state, tx.fee_quantity, fee_value)
+            fee_is_asset = True
+        else:
+            _require(
+                tx.fee_quantity is None,
+                "Ücret varlığı olmadan ücret miktarı girilemez.",
+            )
+            fee_value = tx.fee
+
+        gross_asset = tx.quantity * tx.unit_price
+        secondary_state: AssetAccountState | None = None
+        secondary_qty: Decimal | None = None
+        if secondary_key is not None:
+            secondary_resolved = _resolve_extra_state(
+                tx.secondary_instrument_id,
+                tx.secondary_manual_asset_id,
+                tx,
+                account,
+                label="İkincil varlık",
+            )
+            assert secondary_resolved is not None
+            _, secondary_state = secondary_resolved
+            assert tx.secondary_quantity is not None
+            secondary_qty = tx.secondary_quantity
+
+        fee_account = fee_value * tx.fx_rate
+
+        if tx_type == "BUY":
+            primary_reporting_rate: Decimal | None | object = _MISSING
+            if reporting is not None:
+                primary_reporting_rate = _rate_asset_to_reporting(
+                    tx, state.asset_currency, account.currency, state=state
+                )
+            buy_cost_asset = gross_asset + fee_value
+            _acquire_state(
+                tx,
+                account,
+                state,
+                tx.quantity,
+                buy_cost_asset,
+                tx.fx_rate,
+                reporting_rate=primary_reporting_rate,
+                count_bought=True,
+            )
+            if secondary_state is not None:
+                assert secondary_qty is not None
+                _dispose_state(tx, account, secondary_state, secondary_qty, gross_asset)
+                if fee_value > ZERO and not fee_is_asset:
+                    account.cash_balance -= fee_account
+                    if reporting is not None:
+                        if primary_reporting_rate is _MISSING or primary_reporting_rate is None:
+                            _apply_cash_reporting(account, None)
+                        else:
+                            _apply_cash_reporting(account, -fee_value * primary_reporting_rate)
+            else:
+                cash_out_asset = gross_asset + (ZERO if fee_is_asset else fee_value)
+                account.cash_balance -= cash_out_asset * tx.fx_rate
+                if reporting is not None:
+                    if primary_reporting_rate is _MISSING or primary_reporting_rate is None:
+                        _apply_cash_reporting(account, None)
+                    else:
+                        _apply_cash_reporting(account, -cash_out_asset * primary_reporting_rate)
+            account.fees_total += fee_account
+            state.fees_asset += fee_value
+            state.fees_account += fee_account
+            account.transaction_count += 1
+            return
+
+        # SELL / SWAP: fee reduces primary realized proceeds exactly once.
+        net_proceeds_asset = gross_asset - fee_value
+        disposal = _dispose_state(tx, account, state, tx.quantity, net_proceeds_asset)
+        if secondary_state is not None:
+            assert secondary_qty is not None
+            secondary_cost = gross_asset if fee_is_asset else net_proceeds_asset
+            secondary_reporting_rate: Decimal | None | object = _MISSING
+            if reporting is not None:
+                secondary_reporting_rate = _rate_asset_to_reporting(
+                    tx,
+                    secondary_state.asset_currency,
+                    account.currency,
+                    state=secondary_state,
+                )
+            _acquire_state(
+                tx,
+                account,
+                secondary_state,
+                secondary_qty,
+                secondary_cost,
+                tx.fx_rate,
+                reporting_rate=secondary_reporting_rate,
+            )
+        else:
+            cash_received_asset = gross_asset if fee_is_asset else net_proceeds_asset
+            account.cash_balance += cash_received_asset * tx.fx_rate
+            if reporting is not None:
+                if fee_is_asset:
+                    sell_rate = disposal["sell_rate"]
+                    if sell_rate is None:
+                        _apply_cash_reporting(account, None)
+                    else:
+                        assert isinstance(sell_rate, Decimal)
+                        _apply_cash_reporting(account, cash_received_asset * sell_rate)
+                else:
+                    proceeds_reporting = disposal["proceeds_reporting"]
+                    assert proceeds_reporting is None or isinstance(proceeds_reporting, Decimal)
+                    _apply_cash_reporting(account, proceeds_reporting)
+        account.fees_total += fee_account
+        state.fees_asset += fee_value
+        state.fees_account += fee_account
+        account.transaction_count += 1
+
     for account in accounts.values():
         result.accounts[account.id] = AccountState(account_id=account.id, currency=account.currency)
 
@@ -425,10 +1118,14 @@ def calculate_ledger(
         assert account is not None
 
         _require(tx.quantity > ZERO, "İşlem miktarı sıfır veya negatif olamaz.")
-        _require(tx.unit_price > ZERO, "Birim fiyat sıfır veya negatif olamaz.")
+        if tx_type in ("OPENING_BALANCE", "REWARD"):
+            _require(tx.unit_price >= ZERO, "Birim fiyat negatif olamaz.")
+        else:
+            _require(tx.unit_price > ZERO, "Birim fiyat sıfır veya negatif olamaz.")
         _require(tx.fee >= ZERO, "Komisyon/ücret negatif olamaz.")
         _require(tx.fx_rate is not None and tx.fx_rate > ZERO, "Döviz kuru pozitif olmalıdır.")
         _require(tx.currency in SUPPORTED_CURRENCIES, f"Desteklenmeyen para birimi: {tx.currency}")
+        _validate_optional_fields(tx, tx_type)
 
         asset_key = _tx_asset_key(tx)
 
@@ -506,14 +1203,19 @@ def calculate_ledger(
                 )
             continue
 
-        # Asset-linked transaction types: BUY / SELL / DIVIDEND
+        # Asset-linked transaction types.
         if tx_type in ASSET_REQUIRED_TRANSACTION_TYPES:
-            _require(asset_key is not None, "Alış/satış işlemleri bir varlık referansı gerektirir.")
+            _require(
+                asset_key is not None,
+                "Varlık gerektiren işlemler bir varlık referansı gerektirir.",
+            )
             _require(tx.transfer_account_id is None, "Varlık işlemleri transfer hesabı taşıyamaz.")
         elif tx_type == "DIVIDEND":
             _require(tx.transfer_account_id is None, "Temettü işlemi transfer hesabı taşıyamaz.")
             _require(tx.unit_price == ONE, "Temettü işlemlerinde birim fiyat 1 olmalıdır.")
 
+        state: AssetAccountState | None = None
+        asset_currency: str | None = None
         if asset_key is not None:
             asset_currency = asset_currencies.get(asset_key)
             _require(asset_currency is not None, f"Varlık bulunamadı: {asset_key.label}")
@@ -522,8 +1224,8 @@ def calculate_ledger(
                 tx.currency == asset_currency,
                 "İşlem para birimi varlığın para birimiyle aynı olmalıdır.",
             )
+            state = _get_state(asset_key, account)
         else:
-            asset_currency = None
             _require(
                 tx_type == "DIVIDEND",
                 "Bu işlem türü varlık referansı gerektirir.",
@@ -534,19 +1236,101 @@ def calculate_ledger(
             )
             _require(tx.unit_price == ONE, "Temettü işlemlerinde birim fiyat 1 olmalıdır.")
 
-        state: AssetAccountState | None = None
-        if asset_key is not None:
-            assert asset_currency is not None
-            state_key = (asset_key, account.account_id)
-            state = result.asset_states.get(state_key)
-            if state is None:
-                state = AssetAccountState(
-                    asset=asset_key,
-                    account_id=account.account_id,
-                    account_currency=account.currency,
-                    asset_currency=asset_currency,
+        if tx_type in ("BUY", "SELL", "SWAP"):
+            assert state is not None and asset_key is not None
+            _handle_enhanced_trade(tx, account, state, asset_key, tx_type=tx_type)
+            continue
+
+        if tx_type in ASSET_TRANSFER_TYPES:
+            assert state is not None
+            _require(tx.fee == ZERO, "Varlık transferinde ücret alanı 0 olmalıdır.")
+            assert tx.transfer_group_id is not None
+            group_id = tx.transfer_group_id
+            if tx_type == "ASSET_TRANSFER_OUT":
+                _require(
+                    group_id not in pending_transfers,
+                    f"Varlık transferi çıkışı birden fazla kez görüldü ({group_id}).",
                 )
-                result.asset_states[state_key] = state
+                removal = _remove_cost_basis(tx, account, state, tx.quantity)
+                pending_transfers[group_id] = {
+                    "quantity": tx.quantity,
+                    "cost": removal["cost_removed"],
+                    "reporting": removal["cost_removed_reporting"],
+                    "avg_fx": removal["avg_fx"],
+                }
+                account.transaction_count += 1
+                continue
+            pending = pending_transfers.pop(group_id, None)
+            _require(
+                pending is not None,
+                f"Varlık transferi girişinin eşleşen çıkışı bulunamadı ({group_id}).",
+            )
+            assert pending is not None
+            pending_cost = pending["cost"]
+            pending_reporting = pending["reporting"]
+            pending_avg_fx = pending["avg_fx"]
+            assert pending_cost is None or isinstance(pending_cost, Decimal)
+            assert pending_avg_fx is None or isinstance(pending_avg_fx, Decimal)
+            assert pending_reporting is None or isinstance(pending_reporting, Decimal)
+            reporting_cost_added: Decimal | None | object = _MISSING
+            if reporting is not None:
+                reporting_cost_added = pending_reporting
+            _acquire_state(
+                tx,
+                account,
+                state,
+                tx.quantity,
+                pending_cost,
+                pending_avg_fx if pending_avg_fx is not None else tx.fx_rate,
+                reporting_cost_added=reporting_cost_added,
+            )
+            account.transaction_count += 1
+            continue
+
+        if tx_type in ("OPENING_BALANCE", "REWARD"):
+            assert state is not None
+            if tx_type == "OPENING_BALANCE" and tx.total_value is None:
+                _acquire_state(tx, account, state, tx.quantity, None, tx.fx_rate)
+                account.transaction_count += 1
+                continue
+            assert tx.total_value is not None
+            cost_added = tx.total_value
+            primary_rate: Decimal | None | object = _MISSING
+            reporting_cost_added: Decimal | None | object = _MISSING
+            if reporting is not None:
+                if cost_added == ZERO:
+                    reporting_cost_added = ZERO
+                else:
+                    primary_rate = _rate_asset_to_reporting(
+                        tx, state.asset_currency, account.currency, state=state
+                    )
+            _acquire_state(
+                tx,
+                account,
+                state,
+                tx.quantity,
+                cost_added,
+                tx.fx_rate,
+                reporting_rate=primary_rate,
+                reporting_cost_added=reporting_cost_added,
+            )
+            if tx_type == "REWARD":
+                reward_account = cost_added * tx.fx_rate
+                state.reward_income_asset += cost_added
+                state.reward_income_account += reward_account
+                account.reward_income += reward_account
+                if reporting is not None:
+                    if cost_added == ZERO:
+                        reward_reporting: Decimal | None = ZERO
+                    elif primary_rate is _MISSING or primary_rate is None:
+                        reward_reporting = None
+                    else:
+                        assert isinstance(primary_rate, Decimal)
+                        reward_reporting = cost_added * primary_rate
+                    _apply_reward_reporting(state, reward_reporting)
+                    _apply_reward_reporting(account, reward_reporting)
+            account.transaction_count += 1
+            continue
 
         if tx_type == "DIVIDEND":
             net_asset = tx.quantity - tx.fee
@@ -577,142 +1361,9 @@ def calculate_ledger(
             account.transaction_count += 1
             continue
 
-        assert state is not None
-        assert asset_currency is not None
-        fee_account = tx.fee * tx.fx_rate
+        raise InvalidLedgerEntryError(f"Desteklenmeyen işlem türü: {tx_type!r}")
 
-        if tx_type == "BUY":
-            buy_cost_asset = tx.quantity * tx.unit_price + tx.fee
-            cash_out = buy_cost_asset * tx.fx_rate
-            account.cash_balance -= cash_out
-            account.fees_total += fee_account
-
-            previous_quantity = state.quantity
-            previous_cost = state.cost_basis_asset
-            previous_avg_fx = state.avg_cost_fx
-            state.quantity = previous_quantity + tx.quantity
-            state.total_bought_quantity += tx.quantity
-            state.cost_basis_asset = previous_cost + buy_cost_asset
-            if state.cost_basis_asset > ZERO:
-                state.avg_cost_asset = state.cost_basis_asset / state.quantity
-            if previous_cost == ZERO:
-                state.avg_cost_fx = tx.fx_rate
-            else:
-                state.avg_cost_fx = (
-                    previous_cost * previous_avg_fx + buy_cost_asset * tx.fx_rate
-                ) / (previous_cost + buy_cost_asset)
-            if reporting is not None:
-                buy_rate_reporting = _rate_asset_to_reporting(
-                    tx, asset_currency, account.currency, state=state
-                )
-                if buy_rate_reporting is None or state.cost_basis_reporting is None:
-                    state.cost_basis_reporting = None
-                    state.avg_cost_reporting = None
-                    _apply_cash_reporting(account, None)
-                else:
-                    buy_cost_reporting = buy_cost_asset * buy_rate_reporting
-                    state.cost_basis_reporting += buy_cost_reporting
-                    state.avg_cost_reporting = state.cost_basis_reporting / state.quantity
-                    _apply_cash_reporting(account, -buy_cost_reporting)
-            state.fees_asset += tx.fee
-            state.fees_account += fee_account
-            account.transaction_count += 1
-            continue
-
-        # SELL
-        if state.quantity < tx.quantity:
-            raise InsufficientPositionError(
-                account_id=account.account_id,
-                asset=asset_key,
-                available=state.quantity,
-                requested=tx.quantity,
-                executed_at=tx.executed_at,
-            )
-
-        avg_cost = state.cost_basis_asset / state.quantity
-        avg_fx = state.avg_cost_fx
-        gross_asset = tx.quantity * tx.unit_price
-        net_proceeds_asset = gross_asset - tx.fee
-        proceeds_account = net_proceeds_asset * tx.fx_rate
-        fee_account = tx.fee * tx.fx_rate
-
-        realized_price_asset = tx.quantity * (tx.unit_price - avg_cost) - tx.fee
-        realized_price_account = realized_price_asset * tx.fx_rate
-        realized_fx_account = tx.quantity * avg_cost * (tx.fx_rate - avg_fx)
-        realized_account = realized_price_account + realized_fx_account
-
-        cost_removed = tx.quantity * avg_cost
-        if reporting is not None:
-            sell_rate_reporting = _rate_asset_to_reporting(
-                tx, asset_currency, account.currency, state=state
-            )
-            cost_known = state.cost_basis_reporting is not None
-            if cost_known:
-                assert state.cost_basis_reporting is not None
-                avg_cost_reporting = state.cost_basis_reporting / state.quantity
-                cost_removed_reporting = tx.quantity * avg_cost_reporting
-            else:
-                cost_removed_reporting = None
-            if sell_rate_reporting is None or not cost_known:
-                unknown_realized = True
-                proceeds_reporting = None
-                price_effect_reporting = None
-                fx_effect_reporting = None
-                realized_reporting = None
-            else:
-                assert cost_removed_reporting is not None
-                proceeds_reporting = net_proceeds_asset * sell_rate_reporting
-                price_effect_reporting = realized_price_asset * sell_rate_reporting
-                realized_reporting = proceeds_reporting - cost_removed_reporting
-                fx_effect_reporting = realized_reporting - price_effect_reporting
-                unknown_realized = False
-
-        state.quantity -= tx.quantity
-        if state.quantity == ZERO:
-            state.cost_basis_asset = ZERO
-            state.avg_cost_asset = ZERO
-            state.avg_cost_fx = ZERO
-            if reporting is not None:
-                state.cost_basis_reporting = ZERO
-                state.avg_cost_reporting = None
-        else:
-            state.cost_basis_asset -= cost_removed
-            state.avg_cost_asset = state.cost_basis_asset / state.quantity
-            if reporting is not None and state.cost_basis_reporting is not None:
-                assert cost_removed_reporting is not None
-                state.cost_basis_reporting -= cost_removed_reporting
-                state.avg_cost_reporting = state.cost_basis_reporting / state.quantity
-
-        if reporting is not None:
-            if unknown_realized:
-                state.realized_pnl_reporting = None
-                state.realized_price_effect_reporting = None
-                state.realized_fx_effect_reporting = None
-                _apply_cash_reporting(account, None)
-            else:
-                assert realized_reporting is not None
-                assert price_effect_reporting is not None
-                assert fx_effect_reporting is not None
-                assert proceeds_reporting is not None
-                if state.realized_pnl_reporting is not None:
-                    state.realized_pnl_reporting += realized_reporting
-                if state.realized_price_effect_reporting is not None:
-                    state.realized_price_effect_reporting += price_effect_reporting
-                if state.realized_fx_effect_reporting is not None:
-                    state.realized_fx_effect_reporting += fx_effect_reporting
-                _apply_cash_reporting(account, proceeds_reporting)
-
-        state.realized_pnl_asset += realized_price_asset
-        state.realized_pnl_account += realized_account
-        state.realized_price_effect_account += realized_price_account
-        state.realized_fx_effect_account += realized_fx_account
-        state.fees_asset += tx.fee
-        state.fees_account += fee_account
-
-        account.cash_balance += proceeds_account
-        account.fees_total += fee_account
-        account.transaction_count += 1
-
+    _require(not pending_transfers, "Eşleşmeyen varlık transferi çıkışı bırakıldı.")
     return result
 
 
@@ -738,11 +1389,11 @@ class PositionView:
     currency: str
     quantity: Decimal
     total_bought_quantity: Decimal
-    avg_cost: Decimal
-    cost_basis: Decimal
+    avg_cost: Decimal | None
+    cost_basis: Decimal | None
     market_value: Decimal | None
     unrealized_pnl: Decimal | None
-    realized_pnl: Decimal
+    realized_pnl: Decimal | None
     dividends: Decimal
     fees: Decimal
     current_price: Decimal | None
@@ -866,6 +1517,8 @@ def _display_for_states(
     missing = False
     for state in states:
         amount = getattr(state, attribute)
+        if amount is None:
+            return None, False
         if amount == ZERO:
             continue
         account = ledger.accounts[state.account_id]
@@ -927,17 +1580,61 @@ def build_portfolio_view(
         quote = quotes.get(asset_key) or AssetQuote(None, None, None)
         price = quote.price
 
-        cost_basis = sum((state.cost_basis_asset for state in states), ZERO)
-        realized_asset = sum((state.realized_pnl_asset for state in states), ZERO)
+        qty_states = [state for state in states if state.quantity > ZERO]
+        cost_unknown = any(
+            state.cost_basis_asset is None
+            or state.avg_cost_asset is None
+            or state.avg_cost_fx is None
+            for state in qty_states
+        )
+        cost_basis: Decimal | None
+        avg_cost: Decimal | None
+        if cost_unknown:
+            cost_basis = None
+            avg_cost = None
+        else:
+            cost_basis = sum(
+                (
+                    state.cost_basis_asset
+                    for state in qty_states
+                    if state.cost_basis_asset is not None
+                ),
+                ZERO,
+            )
+            avg_cost = cost_basis / total_quantity if total_quantity > ZERO else ZERO
+        if any(state.realized_pnl_asset is None for state in states):
+            realized_asset: Decimal | None = None
+        else:
+            realized_asset = sum(
+                (
+                    state.realized_pnl_asset
+                    for state in states
+                    if state.realized_pnl_asset is not None
+                ),
+                ZERO,
+            )
         dividends_asset = sum((state.dividends_asset for state in states), ZERO)
         fees_asset = sum((state.fees_asset for state in states), ZERO)
         total_bought = sum((state.total_bought_quantity for state in states), ZERO)
-        avg_cost = cost_basis / total_quantity if total_quantity > ZERO else ZERO
         market_value = total_quantity * price if price is not None else None
-        unrealized_asset = market_value - cost_basis if market_value is not None else None
+        unrealized_asset = (
+            market_value - cost_basis
+            if market_value is not None and cost_basis is not None
+            else None
+        )
 
         warnings: set[str] = set()
         warning_details: list[WarningDetail] = []
+        if cost_unknown:
+            warnings.add("unknown_cost_basis")
+            global_warnings.add("unknown_cost_basis")
+            warning_details.append(
+                WarningDetail(
+                    code="unknown_cost_basis",
+                    base_currency=meta.currency,
+                    context="position_cost",
+                )
+            )
         mv_display: Decimal | None = None
         cost_display: Decimal | None = None
         unrealized_display: Decimal | None = None
@@ -965,7 +1662,6 @@ def build_portfolio_view(
                 )
             )
 
-        qty_states = [state for state in states if state.quantity > ZERO]
         if price is not None:
             computed_mv_display = ZERO
             computed_cost_display = ZERO
@@ -983,6 +1679,12 @@ def build_portfolio_view(
                     break
                 position_value_asset = state.quantity * price
                 position_value_account = position_value_asset * asset_to_account
+                computed_mv_display += position_value_account * account_to_display
+                if cost_unknown:
+                    continue
+                assert state.cost_basis_asset is not None
+                assert state.avg_cost_asset is not None
+                assert state.avg_cost_fx is not None
                 price_effect_account = (
                     (price - state.avg_cost_asset) * state.quantity * asset_to_account
                 )
@@ -990,50 +1692,51 @@ def build_portfolio_view(
                     state.avg_cost_asset * state.quantity * (asset_to_account - state.avg_cost_fx)
                 )
                 cost_account = state.cost_basis_asset * state.avg_cost_fx
-                computed_mv_display += position_value_account * account_to_display
                 computed_cost_display += cost_account * account_to_display
                 computed_price_effect += price_effect_account * account_to_display
                 computed_fx_effect += fx_effect_account * account_to_display
 
             if fx_ok:
                 mv_display = computed_mv_display
-                cost_display = computed_cost_display
-                price_effect_display = computed_price_effect
-                fx_effect_display = computed_fx_effect
-                unrealized_display = computed_price_effect + computed_fx_effect
+                if not cost_unknown:
+                    cost_display = computed_cost_display
+                    price_effect_display = computed_price_effect
+                    fx_effect_display = computed_fx_effect
+                    unrealized_display = computed_price_effect + computed_fx_effect
         else:
             # Even without a price, the historical cost in display currency is
             # still meaningful when the account-to-display FX rate exists.
             computed_cost = ZERO
             cost_fx_ok = True
-            for state in qty_states:
-                account = ledger.accounts[state.account_id]
-                account_to_display = fx.rate(account.currency, display)
-                if (
-                    account_to_display is None
-                    and state.cost_basis_asset * state.avg_cost_fx != ZERO
-                ):
-                    cost_fx_ok = False
-                    warnings.add("missing_fx")
-                    global_warnings.add("missing_fx")
-                    break
-                converted, failed = _convert_nonzero(
-                    state.cost_basis_asset * state.avg_cost_fx, account_to_display
-                )
-                if failed:
-                    cost_fx_ok = False
-                    warnings.add("missing_fx")
-                    global_warnings.add("missing_fx")
-                    break
-                if converted is not None:
-                    computed_cost += converted
-            if cost_fx_ok:
-                cost_display = computed_cost
+            if not cost_unknown:
+                for state in qty_states:
+                    assert state.cost_basis_asset is not None
+                    assert state.avg_cost_fx is not None
+                    account = ledger.accounts[state.account_id]
+                    account_to_display = fx.rate(account.currency, display)
+                    cost_account = state.cost_basis_asset * state.avg_cost_fx
+                    if account_to_display is None and cost_account != ZERO:
+                        cost_fx_ok = False
+                        warnings.add("missing_fx")
+                        global_warnings.add("missing_fx")
+                        break
+                    converted, failed = _convert_nonzero(cost_account, account_to_display)
+                    if failed:
+                        cost_fx_ok = False
+                        warnings.add("missing_fx")
+                        global_warnings.add("missing_fx")
+                        break
+                    if converted is not None:
+                        computed_cost += converted
+                if cost_fx_ok:
+                    cost_display = computed_cost
 
         if reporting is not None:
             # Historical cost in reporting currency comes from the ledger replay
             # at trade-date FX; never replaced with the current rate.
-            if all(state.cost_basis_reporting is not None for state in qty_states):
+            if cost_unknown:
+                cost_reporting = None
+            elif all(state.cost_basis_reporting is not None for state in qty_states):
                 cost_reporting = sum(
                     (
                         state.cost_basis_reporting
@@ -1100,6 +1803,7 @@ def build_portfolio_view(
                     )
                     mv_reporting = computed_mv_reporting
                     if cost_reporting is not None:
+                        assert all(state.avg_cost_asset is not None for state in qty_states)
                         computed_price_effect_reporting = sum(
                             (
                                 (price - state.avg_cost_asset) * state.quantity * current_rate
@@ -1149,10 +1853,11 @@ def build_portfolio_view(
         warning_order = {
             "missing_price": 0,
             "stale_price": 1,
-            "missing_historical_fx": 2,
-            "missing_current_fx": 3,
-            "stale_fx": 4,
-            "missing_fx": 5,
+            "unknown_cost_basis": 2,
+            "missing_historical_fx": 3,
+            "missing_current_fx": 4,
+            "stale_fx": 5,
+            "missing_fx": 6,
         }
         positions.append(
             PositionView(
@@ -1164,13 +1869,15 @@ def build_portfolio_view(
                 currency=meta.currency,
                 quantity=quantize_output(total_quantity),
                 total_bought_quantity=quantize_output(total_bought),
-                avg_cost=quantize_output(avg_cost),
-                cost_basis=quantize_output(cost_basis),
+                avg_cost=(quantize_output(avg_cost) if avg_cost is not None else None),
+                cost_basis=(quantize_output(cost_basis) if cost_basis is not None else None),
                 market_value=(quantize_output(market_value) if market_value is not None else None),
                 unrealized_pnl=(
                     quantize_output(unrealized_asset) if unrealized_asset is not None else None
                 ),
-                realized_pnl=quantize_output(realized_asset),
+                realized_pnl=(
+                    quantize_output(realized_asset) if realized_asset is not None else None
+                ),
                 dividends=quantize_output(dividends_asset),
                 fees=quantize_output(fees_asset),
                 current_price=quantize_output(price) if price is not None else None,

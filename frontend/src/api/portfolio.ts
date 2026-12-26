@@ -128,11 +128,11 @@ export interface PortfolioPosition {
   currency: Currency;
   quantity: number;
   total_bought_quantity: number;
-  avg_cost: number;
-  cost_basis: number;
+  avg_cost: number | null;
+  cost_basis: number | null;
   market_value: number | null;
   unrealized_pnl: number | null;
-  realized_pnl: number;
+  realized_pnl: number | null;
   dividends: number;
   fees: number;
   current_price: number | null;

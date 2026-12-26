@@ -2058,3 +2058,308 @@ def test_realized_reporting_recomputes_when_missing_historical_fx_is_added(
         summary["realized_price_effect_reporting"] + summary["realized_fx_effect_reporting"]
     )
     assert position["warnings"] == []
+
+
+# ---------------------------------------------------------------------------
+# M10 Stage 2: crypto instrument and dual-asset ledger API
+# ---------------------------------------------------------------------------
+
+
+def _add_crypto_instrument(factory: sessionmaker[Session], symbol: str, name: str) -> int:
+    with factory() as session:
+        instrument = Instrument(
+            symbol=symbol,
+            exchange="CRYPTO",
+            currency="USD",
+            asset_type="crypto",
+            name=name,
+            timezone="UTC",
+            is_active=True,
+        )
+        session.add(instrument)
+        session.commit()
+        return instrument.id
+
+
+def test_crypto_transactions_validate_and_round_trip_api(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, _ids = portfolio_context
+    account = make_account(client, "Binance USD", "USD")
+    btc_id = _add_crypto_instrument(factory, "BTC", "Bitcoin")
+    usdt_id = _add_crypto_instrument(factory, "USDT", "Tether")
+    bnb_id = _add_crypto_instrument(factory, "BNB", "BNB")
+
+    base = {
+        "account_id": account["id"],
+        "currency": "USD",
+        "fee": 0,
+    }
+    opening_usdt = post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T10:00:00",
+        quantity=1000,
+        unit_price=1,
+        instrument_id=usdt_id,
+        total_value=990,
+        valuation_method="cost_basis",
+    )
+    assert opening_usdt["total_value"] == pytest.approx(990)
+    assert opening_usdt["valuation_method"] == "cost_basis"
+    assert opening_usdt["asset_kind"] == "instrument"
+    assert opening_usdt["symbol"] == "USDT"
+    post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T10:05:00",
+        quantity=10,
+        unit_price=30,
+        instrument_id=bnb_id,
+        total_value=300,
+        valuation_method="cost_basis",
+    )
+
+    # Reward cannot be committed without an explicit valuation decision.
+    missing_valuation = client.post(
+        f"{BASE}/transactions",
+        json={
+            **base,
+            "transaction_type": "REWARD",
+            "executed_at": "2026-01-02T10:00:00",
+            "quantity": 5,
+            "instrument_id": btc_id,
+        },
+    )
+    assert missing_valuation.status_code == 422, missing_valuation.text
+    assert "değer" in missing_valuation.json()["detail"].lower()
+
+    zero_reward = post_tx(
+        client,
+        **base,
+        transaction_type="REWARD",
+        executed_at="2026-01-02T10:00:00",
+        quantity=0.5,
+        unit_price=0,
+        instrument_id=btc_id,
+        total_value=0,
+        valuation_method="zero_cost",
+    )
+    assert zero_reward["valuation_method"] == "zero_cost"
+    assert zero_reward["total_value"] == 0
+
+    # Fee asset must differ from both trade legs and fee must be zero there.
+    invalid_fee = client.post(
+        f"{BASE}/transactions",
+        json={
+            **base,
+            "transaction_type": "BUY",
+            "executed_at": "2026-01-03T10:00:00",
+            "quantity": 0.1,
+            "unit_price": 10000,
+            "instrument_id": btc_id,
+            "secondary_instrument_id": usdt_id,
+            "secondary_quantity": 1000,
+            "fee": 5,
+            "fee_instrument_id": bnb_id,
+            "fee_quantity": 1,
+        },
+    )
+    assert invalid_fee.status_code == 422
+    assert "fee 0" in invalid_fee.json()["detail"]
+
+    buy = post_tx(
+        client,
+        **base,
+        transaction_type="BUY",
+        executed_at="2026-01-03T10:00:00",
+        quantity=0.1,
+        unit_price=10000,
+        instrument_id=btc_id,
+        secondary_instrument_id=usdt_id,
+        secondary_quantity=1000,
+        fee_instrument_id=bnb_id,
+        fee_quantity=1,
+    )
+    assert buy["secondary_instrument_id"] == usdt_id
+    assert buy["secondary_quantity"] == pytest.approx(1000)
+    assert buy["fee_instrument_id"] == bnb_id
+    assert buy["fee_quantity"] == pytest.approx(1)
+
+    duplicate = client.post(
+        f"{BASE}/transactions",
+        json={
+            **base,
+            "transaction_type": "BUY",
+            "executed_at": "2026-01-03T10:00:00",
+            "quantity": 0.1,
+            "unit_price": 10000,
+            "instrument_id": btc_id,
+            "secondary_instrument_id": usdt_id,
+            "secondary_quantity": 1000,
+            "fee_instrument_id": bnb_id,
+            "fee_quantity": 1,
+        },
+    )
+    assert duplicate.status_code == 409
+
+    overview = get_overview(client, "USD")
+    positions = {position["symbol"]: position for position in overview["positions"]}
+    assert positions["BTC"]["quantity"] == pytest.approx(0.6)
+    # Zero-cost reward 0.5 @ 0 + BUY 0.1 cost 1000 + fee 30 = 1030 -> 0.6 units.
+    assert positions["BTC"]["cost_basis"] == pytest.approx(1030)
+    assert positions["BNB"]["quantity"] == pytest.approx(9)
+    assert positions["BNB"]["cost_basis"] == pytest.approx(270)
+    assert positions["BNB"]["fees"] == pytest.approx(0)
+    assert positions["BTC"]["fees"] == pytest.approx(30)
+    assert "USDT" not in positions
+    assert overview["accounts"][0]["fees_total"] == pytest.approx(30)
+    assert overview["accounts"][0]["cash_balance"] == pytest.approx(0)
+
+
+def test_asset_transfer_pair_is_required_and_paired_through_api(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, _ids = portfolio_context
+    account = make_account(client, "Transfer USD", "USD")
+    old_id = _add_crypto_instrument(factory, "OLD", "Old Token")
+    new_id = _add_crypto_instrument(factory, "NEW", "New Token")
+    base = {"account_id": account["id"], "currency": "USD", "fee": 0}
+    post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T10:00:00",
+        quantity=10,
+        unit_price=1,
+        instrument_id=old_id,
+        total_value=100,
+        valuation_method="cost_basis",
+    )
+    out_payload = {
+        **base,
+        "transaction_type": "ASSET_TRANSFER_OUT",
+        "executed_at": "2026-01-02T10:00:00",
+        "quantity": 10,
+        "unit_price": 1,
+        "instrument_id": old_id,
+        "transfer_group_id": "token-migration-1",
+    }
+    orphan = client.post(f"{BASE}/transactions", json=out_payload)
+    assert orphan.status_code == 422
+    assert "çifti" in orphan.json()["detail"]
+    pair_response = client.post(
+        f"{BASE}/asset-transfers",
+        json={
+            "account_id": account["id"],
+            "out_instrument_id": old_id,
+            "out_quantity": 10,
+            "in_instrument_id": new_id,
+            "in_quantity": 20,
+            "out_executed_at": "2026-01-02T10:00:00",
+            "in_executed_at": "2026-01-02T10:00:00",
+            "currency": "USD",
+            "transfer_group_id": "token-migration-1",
+        },
+    )
+    assert pair_response.status_code == 201, pair_response.text
+    pair = pair_response.json()
+    assert pair["out_transaction"]["transaction_type"] == "ASSET_TRANSFER_OUT"
+    assert pair["out_transaction"]["transfer_group_id"] == "token-migration-1"
+    assert pair["in_transaction"]["transaction_type"] == "ASSET_TRANSFER_IN"
+    assert pair["in_transaction"]["symbol"] == "NEW"
+
+    overview = get_overview(client, "USD")
+    positions = {position["symbol"]: position for position in overview["positions"]}
+    assert "OLD" not in positions
+    assert positions["NEW"]["quantity"] == pytest.approx(20)
+    assert positions["NEW"]["avg_cost"] == pytest.approx(5)
+    assert positions["NEW"]["realized_pnl"] == pytest.approx(0)
+    assert overview["accounts"][0]["cash_balance"] == pytest.approx(0)
+
+
+def test_unknown_cost_opening_is_accepted_and_distinct_from_known_zero_via_api(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, _ids = portfolio_context
+    account = make_account(client, "Crypto USD", "USD")
+    btc_id = _add_crypto_instrument(factory, "BTC", "Bitcoin")
+    eth_id = _add_crypto_instrument(factory, "ETH", "Ethereum")
+    base = {"account_id": account["id"], "currency": "USD", "fee": 0}
+
+    unknown = post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T10:00:00",
+        quantity=10,
+        unit_price=0,
+        instrument_id=btc_id,
+    )
+    assert unknown["total_value"] is None
+    assert unknown["valuation_method"] is None
+
+    known_zero = post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T10:05:00",
+        quantity=5,
+        unit_price=0,
+        instrument_id=eth_id,
+        total_value=0,
+        valuation_method="cost_basis",
+    )
+    assert known_zero["total_value"] == 0
+    assert known_zero["valuation_method"] == "cost_basis"
+
+    bad_combo = client.post(
+        f"{BASE}/transactions",
+        json={
+            **base,
+            "transaction_type": "OPENING_BALANCE",
+            "executed_at": "2026-01-01T10:10:00",
+            "quantity": 1,
+            "unit_price": 0,
+            "instrument_id": btc_id,
+            "valuation_method": "cost_basis",
+        },
+    )
+    assert bad_combo.status_code == 422
+    assert "Maliyet tabanı bilinmeyen" in bad_combo.json()["detail"]
+
+    overview = get_overview(client, "USD")
+    positions = {position["symbol"]: position for position in overview["positions"]}
+    assert positions["BTC"]["quantity"] == pytest.approx(10)
+    assert positions["BTC"]["cost_basis"] is None
+    assert positions["BTC"]["avg_cost"] is None
+    assert positions["BTC"]["unrealized_pnl"] is None
+    assert positions["BTC"]["realized_pnl"] == pytest.approx(0)
+    assert "unknown_cost_basis" in positions["BTC"]["warnings"]
+    assert positions["ETH"]["quantity"] == pytest.approx(5)
+    assert positions["ETH"]["cost_basis"] == pytest.approx(0)
+    assert positions["ETH"]["avg_cost"] == pytest.approx(0)
+    assert "unknown_cost_basis" not in positions["ETH"]["warnings"]
+    assert overview["summary"]["total_cost_basis"] is None
+    assert overview["summary"]["realized_pnl"] == pytest.approx(0)
+
+    sale = post_tx(
+        client,
+        **base,
+        transaction_type="SELL",
+        executed_at="2026-01-02T10:00:00",
+        quantity=4,
+        unit_price=100,
+        instrument_id=btc_id,
+    )
+    assert sale["transaction_type"] == "SELL"
+    after = get_overview(client, "USD")
+    btc_after = next(position for position in after["positions"] if position["symbol"] == "BTC")
+    assert btc_after["quantity"] == pytest.approx(6)
+    assert btc_after["cost_basis"] is None
+    assert btc_after["realized_pnl"] is None
+    assert after["summary"]["realized_pnl"] is None
+    assert after["summary"]["realized_pnl_reporting"] is None
+    assert after["accounts"][0]["cash_balance"] == pytest.approx(400)

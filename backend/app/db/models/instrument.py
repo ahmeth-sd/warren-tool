@@ -32,7 +32,7 @@ class Instrument(Base):
     __tablename__ = "instruments"
     __table_args__ = (
         UniqueConstraint("symbol", "exchange", "currency"),
-        CheckConstraint("asset_type IN ('equity', 'etf')", name="asset_type"),
+        CheckConstraint("asset_type IN ('equity', 'etf', 'crypto')", name="asset_type"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

@@ -12,7 +12,12 @@ from app.db.models.investor import (
 )
 from app.db.models.manual_asset import ManualAsset, ManualAssetValuation
 from app.db.models.ohlcv_bar import OHLCVBar
-from app.db.models.portfolio import PortfolioAccount, PortfolioTransaction
+from app.db.models.portfolio import (
+    ImportBatch,
+    ImportSourceRow,
+    PortfolioAccount,
+    PortfolioTransaction,
+)
 from app.db.models.portfolio_review import PortfolioReviewReport
 from app.db.models.provider_mapping import InstrumentProviderMapping
 from app.db.models.sync_state import SyncState
@@ -25,6 +30,8 @@ __all__ = [
     "FxRate",
     "Instrument",
     "InstrumentProviderMapping",
+    "ImportBatch",
+    "ImportSourceRow",
     "InvestorProfileRevision",
     "InvestorSettings",
     "ManualAsset",

@@ -7,6 +7,7 @@ import pytest
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 
 from alembic import command
 from app.core.config import get_settings
@@ -62,6 +63,8 @@ def test_full_schema_upgrade_and_downgrade(
             "decision_entries",
             "decision_revisions",
             "fx_rates",
+            "import_batches",
+            "import_source_rows",
             "instrument_provider_mappings",
             "instruments",
             "investor_profile_revisions",
@@ -80,7 +83,8 @@ def test_full_schema_upgrade_and_downgrade(
             version = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert version == "0007_portfolio_reviews"
+        assert version == "0008_crypto_ledger_audit"
+
     finally:
         engine.dispose()
 
@@ -366,7 +370,7 @@ def test_0006_investor_migration_round_trip_preserves_m8_data(
             count = connection.execute(
                 text("SELECT COUNT(*) FROM portfolio_transactions")
             ).scalar_one()
-        assert version == "0007_portfolio_reviews"
+        assert version == "0008_crypto_ledger_audit"
         assert count == 1
     finally:
         engine.dispose()
@@ -440,7 +444,7 @@ def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
             profiles = connection.execute(
                 text("SELECT COUNT(*) FROM investor_profile_revisions")
             ).scalar_one()
-        assert version == "0007_portfolio_reviews"
+        assert version == "0008_crypto_ledger_audit"
         assert accounts == 1
         assert profiles == 1
     finally:
@@ -475,7 +479,7 @@ def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
             symbols = connection.execute(text("SELECT symbol FROM instruments")).all()
-        assert version == "0007_portfolio_reviews"
+        assert version == "0008_crypto_ledger_audit"
         assert symbols == [("AAPL",)]
     finally:
         engine.dispose()
@@ -500,3 +504,268 @@ def test_alembic_uses_settings_instead_of_config_url(
         engine.dispose()
 
     assert not decoy_path.exists()
+
+
+def _seed_0007_ledger(url: str) -> None:
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO instruments "
+                    "(id, symbol, exchange, currency, asset_type, name, timezone, is_active) "
+                    "VALUES (1, 'AAPL', 'NASDAQ', 'USD', 'equity', 'Apple Inc.', "
+                    "'America/New_York', 1)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_accounts "
+                    "(id, name, broker, currency, account_type, is_active) "
+                    "VALUES (1, 'Ana Hesap', NULL, 'USD', 'broker', 1)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, note, fingerprint) "
+                    "VALUES (1, 1, 'BUY', '2026-06-01 10:00:00', 100000000, 10000000000, "
+                    "0, 'USD', 1, 1, 'seed', 'fp-1')"
+                )
+            )
+    finally:
+        engine.dispose()
+
+
+def test_0008_migration_round_trip_preserves_old_data_and_schema(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0007_portfolio_reviews")
+    _seed_0007_ledger(url)
+
+    command.upgrade(config, "0008_crypto_ledger_audit")
+    engine = _create_engine(url)
+    try:
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
+        assert {"import_batches", "import_source_rows"}.issubset(tables)
+        tx_columns = {column["name"] for column in inspector.get_columns("portfolio_transactions")}
+        assert {
+            "secondary_instrument_id",
+            "secondary_manual_asset_id",
+            "secondary_quantity",
+            "fee_instrument_id",
+            "fee_manual_asset_id",
+            "fee_quantity",
+            "total_value",
+            "valuation_method",
+            "transfer_group_id",
+        }.issubset(tx_columns)
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            instruments = connection.execute(text("SELECT symbol FROM instruments")).all()
+            transactions = connection.execute(
+                text("SELECT transaction_type, quantity, fingerprint FROM portfolio_transactions")
+            ).all()
+            fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
+        assert version == "0008_crypto_ledger_audit"
+        assert instruments == [("AAPL",)]
+        assert transactions == [("BUY", 100000000, "fp-1")]
+        assert fk_check == []
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, "0007_portfolio_reviews")
+    engine = _create_engine(url)
+    try:
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
+        assert "import_batches" not in tables
+        assert "import_source_rows" not in tables
+        tx_columns = {column["name"] for column in inspector.get_columns("portfolio_transactions")}
+        assert "secondary_quantity" not in tx_columns
+        assert "total_value" not in tx_columns
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            instruments = connection.execute(text("SELECT symbol FROM instruments")).all()
+            transactions = connection.execute(
+                text("SELECT transaction_type, quantity, fingerprint FROM portfolio_transactions")
+            ).all()
+            fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
+        assert version == "0007_portfolio_reviews"
+        assert instruments == [("AAPL",)]
+        assert transactions == [("BUY", 100000000, "fp-1")]
+        assert fk_check == []
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "0008_crypto_ledger_audit")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            transactions = connection.execute(
+                text("SELECT transaction_type, quantity, fingerprint FROM portfolio_transactions")
+            ).all()
+        assert version == "0008_crypto_ledger_audit"
+        assert transactions == [("BUY", 100000000, "fp-1")]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["crypto_instrument", "new_transaction_fields", "import_batch", "import_source_row"],
+)
+def test_0008_downgrade_is_blocked_when_new_data_would_be_lost(
+    alembic_config: tuple[Config, str],
+    case: str,
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0008_crypto_ledger_audit")
+    _seed_0007_ledger(url)
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            if case == "crypto_instrument":
+                connection.execute(
+                    text(
+                        "INSERT INTO instruments "
+                        "(id, symbol, exchange, currency, asset_type, name, timezone, is_active) "
+                        "VALUES (2, 'BTC', 'CRYPTO', 'USD', 'crypto', 'Bitcoin', 'UTC', 1)"
+                    )
+                )
+            elif case == "new_transaction_fields":
+                connection.execute(
+                    text(
+                        "INSERT INTO portfolio_transactions "
+                        "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                        "fee, currency, fx_rate, instrument_id, total_value, valuation_method, "
+                        "note, fingerprint) "
+                        "VALUES (2, 1, 'OPENING_BALANCE', '2026-06-02 10:00:00', "
+                        "100000000, 0, 0, 'USD', 1, 1, 100000000, 'cost_basis', "
+                        "'opening', 'fp-2')"
+                    )
+                )
+            elif case == "import_batch":
+                connection.execute(
+                    text(
+                        "INSERT INTO import_batches "
+                        "(id, broker, format_type, file_hash, file_name, file_size, status, "
+                        "total_rows, created_count, skipped_count, error_count, summary_json) "
+                        "VALUES (1, 'IBKR', 'activity_statement', :hash, 'safe.csv', 10, "
+                        "'committed', 1, 1, 0, 0, '{}')"
+                    ),
+                    {"hash": "a" * 64},
+                )
+            else:
+                connection.execute(
+                    text(
+                        "INSERT INTO import_batches "
+                        "(id, broker, format_type, file_hash, file_name, file_size, status, "
+                        "total_rows, created_count, skipped_count, error_count, summary_json) "
+                        "VALUES (1, 'IBKR', 'activity_statement', :hash, 'safe.csv', 10, "
+                        "'committed', 1, 1, 0, 0, '{}')"
+                    ),
+                    {"hash": "b" * 64},
+                )
+                connection.execute(
+                    text(
+                        "INSERT INTO import_source_rows "
+                        "(id, batch_id, source_index, status, decision_codes, warnings, errors, "
+                        "action, transaction_id) "
+                        "VALUES (1, 1, 0, 'imported', '[]', '[]', '[]', 'imported', 1)"
+                    )
+                )
+    finally:
+        engine.dispose()
+
+    with pytest.raises(RuntimeError, match="0008 downgrade reddedildi"):
+        command.downgrade(config, "0007_portfolio_reviews")
+
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
+        assert version == "0008_crypto_ledger_audit"
+        assert fk_check == []
+    finally:
+        engine.dispose()
+
+
+def test_0008_schema_allows_unknown_opening_but_rejects_inconsistent_valuation(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0008_crypto_ledger_audit")
+    _seed_0007_ledger(url)
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, total_value, valuation_method, "
+                    "note, fingerprint) "
+                    "VALUES (2, 1, 'OPENING_BALANCE', '2026-06-02 10:00:00', 100000000, 0, "
+                    "0, 'USD', 1, 1, NULL, NULL, 'unknown opening', 'fp-unknown')"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, total_value, valuation_method, "
+                    "note, fingerprint) "
+                    "VALUES (3, 1, 'OPENING_BALANCE', '2026-06-03 10:00:00', 100000000, 0, "
+                    "0, 'USD', 1, 1, 0, 'cost_basis', 'zero cost opening', 'fp-zero')"
+                )
+            )
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, total_value, valuation_method, "
+                    "note, fingerprint) "
+                    "VALUES (4, 1, 'OPENING_BALANCE', '2026-06-04 10:00:00', 100000000, 0, "
+                    "0, 'USD', 1, 1, NULL, 'cost_basis', 'invalid', 'fp-invalid')"
+                )
+            )
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, total_value, valuation_method, "
+                    "note, fingerprint) "
+                    "VALUES (5, 1, 'REWARD', '2026-06-05 10:00:00', 100000000, 0, "
+                    "0, 'USD', 1, 1, NULL, 'zero_cost', 'invalid reward', 'fp-reward')"
+                )
+            )
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text(
+                    "SELECT id, total_value, valuation_method FROM portfolio_transactions "
+                    "WHERE id IN (2, 3) ORDER BY id"
+                )
+            ).all()
+            fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
+        assert rows == [(2, None, None), (3, 0, "cost_basis")]
+        assert fk_check == []
+    finally:
+        engine.dispose()

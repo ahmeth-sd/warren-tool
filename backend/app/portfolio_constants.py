@@ -21,9 +21,31 @@ TRANSACTION_TYPES: Final[tuple[str, ...]] = (
     "FEE",
     "DIVIDEND",
     "TRANSFER",
+    "OPENING_BALANCE",
+    "SWAP",
+    "REWARD",
+    "ASSET_TRANSFER_IN",
+    "ASSET_TRANSFER_OUT",
 )
 CASH_ONLY_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset({"DEPOSIT", "WITHDRAWAL", "FEE"})
-ASSET_REQUIRED_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset({"BUY", "SELL"})
+ASSET_REQUIRED_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset(
+    {"BUY", "SELL", "OPENING_BALANCE", "SWAP", "REWARD", "ASSET_TRANSFER_IN", "ASSET_TRANSFER_OUT"}
+)
+DUAL_ASSET_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset({"BUY", "SELL", "SWAP"})
+FEE_ASSET_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset({"BUY", "SELL", "SWAP"})
+REWARD_VALUATION_METHODS: Final[tuple[str, ...]] = (
+    "verified_price",
+    "manual_value",
+    "zero_cost",
+)
+ASSET_TRANSFER_TYPES: Final[frozenset[str]] = frozenset({"ASSET_TRANSFER_IN", "ASSET_TRANSFER_OUT"})
+
+# Crypto instruments use a dedicated canonical identity; stablecoins remain
+# separate tradable assets and are never silently treated as 1:1 USD cash.
+CRYPTO_ASSET_TYPE: Final[str] = "crypto"
+CRYPTO_EXCHANGE: Final[str] = "CRYPTO"
+CRYPTO_CURRENCY: Final[str] = "USD"
+CRYPTO_TIMEZONE: Final[str] = "UTC"
 
 OPERATION_LABELS_TR: Final[dict[str, str]] = {
     "BUY": "Alış",
@@ -33,6 +55,11 @@ OPERATION_LABELS_TR: Final[dict[str, str]] = {
     "FEE": "Ücret",
     "DIVIDEND": "Temettü",
     "TRANSFER": "Hesaplar Arası Transfer",
+    "OPENING_BALANCE": "Açılış Bakiyesi",
+    "SWAP": "Takas (Swap)",
+    "REWARD": "Ödül Geliri",
+    "ASSET_TRANSFER_IN": "Varlık Transferi (Giriş)",
+    "ASSET_TRANSFER_OUT": "Varlık Transferi (Çıkış)",
 }
 
 MANUAL_ASSET_TYPES: Final[tuple[str, ...]] = ("gold", "ppf", "other")

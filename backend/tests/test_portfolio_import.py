@@ -16,7 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
-from app.db.models import Instrument, PortfolioTransaction
+from app.db.models import ImportBatch, ImportSourceRow, Instrument, PortfolioTransaction
 from app.main import create_app
 from app.services.broker_import import parse_broker_csv, parse_decimal
 from app.services.instruments import seed_initial_instruments
@@ -435,3 +435,83 @@ def test_real_ibkr_statement_end_to_end(
     again = commit(client, content, again_payload, filename="statement.csv")
     assert again.status_code == 409
     assert tx_count(factory) == expected_created
+
+
+def test_commit_persists_privacy_safe_import_audit_rows(
+    import_context: tuple[TestClient, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, factory, _ids = import_context
+    usd_account = make_account(client, "IBKR USD", "USD")
+    try_account = make_account(client, "IBKR TRY", "TRY")
+    data = preview(client, STATEMENT, filename="ibkr-safe.csv")
+    payload = {
+        "file_hash": data["file_hash"],
+        "account_by_currency": {"USD": usd_account["id"], "TRY": try_account["id"]},
+        "rows": decisions_for(data),
+    }
+    response = commit(client, STATEMENT, payload, filename="ibkr-safe.csv")
+    assert response.status_code == 200, response.text
+
+    with factory() as session:
+        batches = session.scalars(select(ImportBatch)).all()
+        rows = session.scalars(select(ImportSourceRow).order_by(ImportSourceRow.source_index)).all()
+        assert len(batches) == 1
+        batch = batches[0]
+        assert batch.broker == "IBKR"
+        assert batch.format_type == "activity_statement"
+        assert batch.file_hash == data["file_hash"]
+        assert batch.file_name == "ibkr-safe.csv"
+        assert batch.status == "committed"
+        assert batch.total_rows == len(rows) == 8
+        assert batch.created_count == 9
+        assert batch.skipped_count == 0
+        assert batch.error_count == 0
+        assert batch.summary_json["by_type"]["BUY"] == 2
+        assert len({row.source_index for row in rows}) == len(rows)
+        assert all(row.action == "imported" for row in rows)
+        assert all(row.transaction_id is not None for row in rows)
+        text_values = " ".join(
+            str(value)
+            for row in rows
+            for value in (
+                row.source_account,
+                row.operation,
+                row.coin,
+                row.change_text,
+                row.remark_masked,
+                row.source_ref_hash,
+                row.classification,
+                row.ledger_effect,
+                row.decision_codes,
+                row.warnings,
+                row.errors,
+                row.source_event_candidate_key,
+                row.event_group_id,
+                row.duplicate_kind,
+            )
+            if value is not None
+        )
+        assert "Statement,Header" not in text_values
+        assert "Cash Report" not in text_values
+        assert "US0378331005" not in text_values
+        assert "ibkr-safe.csv" not in text_values
+
+
+def test_failed_commit_creates_no_import_audit_rows(
+    import_context: tuple[TestClient, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, factory, _ids = import_context
+    usd_account = make_account(client, "IBKR USD", "USD")
+    try_account = make_account(client, "IBKR TRY", "TRY")
+    bad = STATEMENT.replace('",-5,150,151,750,', '",-99,150,151,14850,')
+    data = preview(client, bad)
+    payload = {
+        "file_hash": data["file_hash"],
+        "account_by_currency": {"USD": usd_account["id"], "TRY": try_account["id"]},
+        "rows": decisions_for(data),
+    }
+    response = commit(client, bad, payload)
+    assert response.status_code == 422
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ImportBatch)) == 0
+        assert session.scalar(select(func.count()).select_from(ImportSourceRow)) == 0

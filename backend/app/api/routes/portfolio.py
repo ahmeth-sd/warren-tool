@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Annotated, NoReturn
 
 from fastapi import (
@@ -23,6 +24,8 @@ from app.api.schemas.portfolio import (
     AccountCreate,
     AccountRead,
     AccountUpdate,
+    AssetTransferCreate,
+    AssetTransferRead,
     FxRateManualCreate,
     FxRateRead,
     FxRateUpsertResponse,
@@ -137,6 +140,15 @@ def _transaction_to_read(transaction: PortfolioTransaction) -> TransactionRead:
         asset_name=asset_name,
         transfer_account_id=transaction.transfer_account_id,
         transfer_account_name=(transfer_account.name if transfer_account is not None else None),
+        secondary_instrument_id=transaction.secondary_instrument_id,
+        secondary_manual_asset_id=transaction.secondary_manual_asset_id,
+        secondary_quantity=transaction.secondary_quantity,
+        fee_instrument_id=transaction.fee_instrument_id,
+        fee_manual_asset_id=transaction.fee_manual_asset_id,
+        fee_quantity=transaction.fee_quantity,
+        total_value=transaction.total_value,
+        valuation_method=transaction.valuation_method,
+        transfer_group_id=transaction.transfer_group_id,
         note=transaction.note,
         created_at=transaction.created_at,
         updated_at=transaction.updated_at,
@@ -156,6 +168,15 @@ def _transaction_input(body: TransactionCreate) -> TransactionInput:
         instrument_id=body.instrument_id,
         manual_asset_id=body.manual_asset_id,
         transfer_account_id=body.transfer_account_id,
+        secondary_instrument_id=body.secondary_instrument_id,
+        secondary_manual_asset_id=body.secondary_manual_asset_id,
+        secondary_quantity=body.secondary_quantity,
+        fee_instrument_id=body.fee_instrument_id,
+        fee_manual_asset_id=body.fee_manual_asset_id,
+        fee_quantity=body.fee_quantity,
+        total_value=body.total_value,
+        valuation_method=body.valuation_method,
+        transfer_group_id=body.transfer_group_id,
         note=body.note,
     )
 
@@ -329,6 +350,57 @@ def delete_transaction(
         db.rollback()
         _raise_http(exc)
     db.commit()
+
+
+@router.post(
+    "/asset-transfers",
+    response_model=AssetTransferRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_asset_transfer(
+    db: Annotated[Session, Depends(get_db)],
+    body: AssetTransferCreate,
+) -> AssetTransferRead:
+    """Create a paired asset-out/in transfer atomically (token migration etc.)."""
+    common = {
+        "account_id": body.account_id,
+        "unit_price": Decimal("1"),
+        "fee": Decimal("0"),
+        "currency": body.currency,
+        "fx_rate": body.fx_rate,
+        "transfer_group_id": body.transfer_group_id,
+        "note": body.note,
+    }
+    out_payload = TransactionInput(
+        **common,
+        transaction_type="ASSET_TRANSFER_OUT",
+        executed_at=body.out_executed_at,
+        quantity=body.out_quantity,
+        instrument_id=body.out_instrument_id,
+        manual_asset_id=body.out_manual_asset_id,
+    )
+    in_payload = TransactionInput(
+        **common,
+        transaction_type="ASSET_TRANSFER_IN",
+        executed_at=body.in_executed_at,
+        quantity=body.in_quantity,
+        instrument_id=body.in_instrument_id,
+        manual_asset_id=body.in_manual_asset_id,
+    )
+    try:
+        out_transaction, in_transaction = portfolio_service.create_asset_transfer_pair(
+            db, out_payload, in_payload
+        )
+    except PortfolioError as exc:
+        db.rollback()
+        _raise_http(exc)
+    db.commit()
+    db.refresh(out_transaction)
+    db.refresh(in_transaction)
+    return AssetTransferRead(
+        out_transaction=_transaction_to_read(out_transaction),
+        in_transaction=_transaction_to_read(in_transaction),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -601,6 +673,8 @@ async def commit_broker_import(
             account_by_currency={k.upper(): v for k, v in body.account_by_currency.items()},
             decisions=decisions,
             allow_duplicate_indexes=set(body.allow_duplicate_indexes),
+            file_name=name,
+            file_size=len(data),
         )
     except PortfolioError as exc:
         db.rollback()

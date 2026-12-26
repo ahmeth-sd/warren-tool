@@ -7,11 +7,14 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    JSON,
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -26,6 +29,7 @@ from app.portfolio_constants import (
     ACCOUNT_TYPES,
     DECIMAL_SCALE,
     FX_SCALE,
+    REWARD_VALUATION_METHODS,
     SUPPORTED_CURRENCIES,
     TRANSACTION_TYPES,
 )
@@ -37,6 +41,18 @@ if TYPE_CHECKING:
 
 def _sql_in(column: str, values: tuple[str, ...]) -> str:
     return f"{column} IN (" + ", ".join(f"'{value}'" for value in values) + ")"
+
+
+_TRANSACTION_TYPE_SQL = _sql_in("transaction_type", TRANSACTION_TYPES)
+_ACCOUNT_ASSET_TYPES_SQL = (
+    "('BUY', 'SELL', 'DIVIDEND', 'OPENING_BALANCE', 'SWAP', 'REWARD', "
+    "'ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT')"
+)
+_ASSET_REQUIRED_TYPES_SQL = (
+    "('BUY', 'SELL', 'OPENING_BALANCE', 'SWAP', 'REWARD', "
+    "'ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT')"
+)
+_REWARD_METHODS_SQL = "(" + ", ".join(f"'{value}'" for value in REWARD_VALUATION_METHODS) + ")"
 
 
 class PortfolioAccount(Base):
@@ -73,10 +89,13 @@ class PortfolioTransaction(Base):
 
     __tablename__ = "portfolio_transactions"
     __table_args__ = (
-        CheckConstraint(_sql_in("transaction_type", TRANSACTION_TYPES), name="transaction_type"),
+        CheckConstraint(_TRANSACTION_TYPE_SQL, name="transaction_type"),
         CheckConstraint(_sql_in("currency", SUPPORTED_CURRENCIES), name="currency"),
         CheckConstraint("quantity > 0", name="quantity_positive"),
-        CheckConstraint("unit_price > 0", name="unit_price_positive"),
+        CheckConstraint(
+            "unit_price > 0 OR transaction_type IN ('OPENING_BALANCE', 'REWARD')",
+            name="unit_price_positive",
+        ),
         CheckConstraint("fee >= 0", name="fee_non_negative"),
         CheckConstraint("fx_rate > 0", name="fx_rate_positive"),
         CheckConstraint(
@@ -84,17 +103,17 @@ class PortfolioTransaction(Base):
             name="single_asset_reference",
         ),
         CheckConstraint(
-            "transaction_type NOT IN ('BUY', 'SELL') "
+            f"transaction_type NOT IN {_ASSET_REQUIRED_TYPES_SQL} "
             "OR instrument_id IS NOT NULL OR manual_asset_id IS NOT NULL",
             name="asset_required_for_trade",
         ),
         CheckConstraint(
-            "transaction_type IN ('BUY', 'SELL', 'DIVIDEND') "
+            f"transaction_type IN {_ACCOUNT_ASSET_TYPES_SQL} "
             "OR (instrument_id IS NULL AND manual_asset_id IS NULL)",
             name="asset_only_for_asset_types",
         ),
         CheckConstraint(
-            "fee = 0 OR transaction_type IN ('BUY', 'SELL', 'DIVIDEND')",
+            "fee = 0 OR transaction_type IN ('BUY', 'SELL', 'SWAP', 'DIVIDEND')",
             name="fee_only_for_asset_types",
         ),
         CheckConstraint(
@@ -106,9 +125,100 @@ class PortfolioTransaction(Base):
             "transfer_account_id IS NULL OR transfer_account_id != account_id",
             name="transfer_distinct_accounts",
         ),
+        CheckConstraint(
+            "NOT (secondary_instrument_id IS NOT NULL AND secondary_manual_asset_id IS NOT NULL)",
+            name="secondary_single_reference",
+        ),
+        CheckConstraint(
+            "((secondary_instrument_id IS NOT NULL OR secondary_manual_asset_id IS NOT NULL) "
+            "AND secondary_quantity IS NOT NULL AND secondary_quantity > 0) "
+            "OR ((secondary_instrument_id IS NULL AND secondary_manual_asset_id IS NULL) "
+            "AND secondary_quantity IS NULL)",
+            name="secondary_asset_consistency",
+        ),
+        CheckConstraint(
+            "transaction_type IN ('BUY', 'SELL', 'SWAP') "
+            "OR (secondary_instrument_id IS NULL AND secondary_manual_asset_id IS NULL "
+            "AND secondary_quantity IS NULL)",
+            name="secondary_only_for_dual_asset_types",
+        ),
+        CheckConstraint(
+            "transaction_type != 'SWAP' "
+            "OR secondary_instrument_id IS NOT NULL OR secondary_manual_asset_id IS NOT NULL",
+            name="swap_requires_secondary_asset",
+        ),
+        CheckConstraint(
+            "NOT (secondary_instrument_id IS NOT NULL "
+            "AND secondary_instrument_id = instrument_id) "
+            "AND NOT (secondary_manual_asset_id IS NOT NULL "
+            "AND secondary_manual_asset_id = manual_asset_id)",
+            name="secondary_distinct_from_primary",
+        ),
+        CheckConstraint(
+            "NOT (fee_instrument_id IS NOT NULL AND fee_manual_asset_id IS NOT NULL)",
+            name="fee_asset_single_reference",
+        ),
+        CheckConstraint(
+            "((fee_instrument_id IS NOT NULL OR fee_manual_asset_id IS NOT NULL) "
+            "AND fee_quantity IS NOT NULL AND fee_quantity > 0 AND fee = 0) "
+            "OR ((fee_instrument_id IS NULL AND fee_manual_asset_id IS NULL) "
+            "AND fee_quantity IS NULL)",
+            name="fee_asset_consistency",
+        ),
+        CheckConstraint(
+            "transaction_type IN ('BUY', 'SELL', 'SWAP') OR (fee_instrument_id IS NULL "
+            "AND fee_manual_asset_id IS NULL AND fee_quantity IS NULL)",
+            name="fee_asset_only_for_trade_types",
+        ),
+        CheckConstraint(
+            "NOT (fee_instrument_id IS NOT NULL AND (fee_instrument_id = instrument_id "
+            "OR fee_instrument_id = secondary_instrument_id)) "
+            "AND NOT (fee_manual_asset_id IS NOT NULL AND (fee_manual_asset_id = manual_asset_id "
+            "OR fee_manual_asset_id = secondary_manual_asset_id))",
+            name="fee_asset_distinct_from_trade_assets",
+        ),
+        CheckConstraint(
+            "total_value IS NULL OR total_value >= 0",
+            name="total_value_non_negative",
+        ),
+        CheckConstraint(
+            "total_value IS NULL OR transaction_type IN ('OPENING_BALANCE', 'REWARD')",
+            name="total_value_only_for_valuation_types",
+        ),
+        CheckConstraint(
+            "transaction_type != 'REWARD' OR total_value IS NOT NULL",
+            name="total_value_required_for_valuation_types",
+        ),
+        CheckConstraint(
+            f"(transaction_type = 'REWARD' AND valuation_method IN {_REWARD_METHODS_SQL}) "
+            "OR (transaction_type = 'OPENING_BALANCE' "
+            "AND (valuation_method IS NULL OR valuation_method = 'cost_basis')) "
+            "OR (transaction_type NOT IN ('OPENING_BALANCE', 'REWARD') "
+            "AND valuation_method IS NULL)",
+            name="valuation_method_consistency",
+        ),
+        CheckConstraint(
+            "transaction_type != 'OPENING_BALANCE' "
+            "OR total_value IS NOT NULL OR valuation_method IS NULL",
+            name="opening_unknown_cost_no_valuation",
+        ),
+        CheckConstraint(
+            "transaction_type != 'REWARD' "
+            "OR (valuation_method = 'zero_cost' AND total_value = 0) "
+            "OR (valuation_method IN ('verified_price', 'manual_value') AND total_value > 0)",
+            name="reward_valuation_amount_consistency",
+        ),
+        CheckConstraint(
+            "(transaction_type IN ('ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT') "
+            "AND transfer_group_id IS NOT NULL) "
+            "OR (transaction_type NOT IN ('ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT') "
+            "AND transfer_group_id IS NULL)",
+            name="transfer_group_consistency",
+        ),
         Index("ix_portfolio_transactions_fingerprint", "fingerprint"),
         Index("ix_portfolio_transactions_account_executed", "account_id", "executed_at"),
         Index("ix_portfolio_transactions_executed_id", "executed_at", "id"),
+        Index("ix_portfolio_transactions_transfer_group", "transfer_group_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -135,6 +245,27 @@ class PortfolioTransaction(Base):
     transfer_account_id: Mapped[int | None] = mapped_column(
         ForeignKey("portfolio_accounts.id", ondelete="RESTRICT"), nullable=True
     )
+    secondary_instrument_id: Mapped[int | None] = mapped_column(
+        ForeignKey("instruments.id", ondelete="RESTRICT"), nullable=True
+    )
+    secondary_manual_asset_id: Mapped[int | None] = mapped_column(
+        ForeignKey("manual_assets.id", ondelete="RESTRICT"), nullable=True
+    )
+    secondary_quantity: Mapped[Decimal | None] = mapped_column(
+        ScaledDecimal(DECIMAL_SCALE), nullable=True
+    )
+    fee_instrument_id: Mapped[int | None] = mapped_column(
+        ForeignKey("instruments.id", ondelete="RESTRICT"), nullable=True
+    )
+    fee_manual_asset_id: Mapped[int | None] = mapped_column(
+        ForeignKey("manual_assets.id", ondelete="RESTRICT"), nullable=True
+    )
+    fee_quantity: Mapped[Decimal | None] = mapped_column(
+        ScaledDecimal(DECIMAL_SCALE), nullable=True
+    )
+    total_value: Mapped[Decimal | None] = mapped_column(ScaledDecimal(DECIMAL_SCALE), nullable=True)
+    valuation_method: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    transfer_group_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -150,5 +281,103 @@ class PortfolioTransaction(Base):
     transfer_account: Mapped[PortfolioAccount | None] = relationship(
         foreign_keys=[transfer_account_id],
     )
-    instrument: Mapped[Instrument | None] = relationship()
-    manual_asset: Mapped[ManualAsset | None] = relationship()
+    instrument: Mapped[Instrument | None] = relationship(foreign_keys=[instrument_id])
+    manual_asset: Mapped[ManualAsset | None] = relationship(foreign_keys=[manual_asset_id])
+    secondary_instrument: Mapped[Instrument | None] = relationship(
+        foreign_keys=[secondary_instrument_id]
+    )
+    secondary_manual_asset: Mapped[ManualAsset | None] = relationship(
+        foreign_keys=[secondary_manual_asset_id]
+    )
+    fee_instrument: Mapped[Instrument | None] = relationship(foreign_keys=[fee_instrument_id])
+    fee_manual_asset: Mapped[ManualAsset | None] = relationship(foreign_keys=[fee_manual_asset_id])
+
+
+class ImportBatch(Base):
+    """Audit record for one broker import attempt; never stores raw CSV/user ids."""
+
+    __tablename__ = "import_batches"
+    __table_args__ = (
+        CheckConstraint("broker IN ('IBKR', 'BINANCE')", name="broker"),
+        CheckConstraint("status IN ('previewed', 'committed', 'partial', 'failed')", name="status"),
+        CheckConstraint("length(file_hash) = 64", name="file_hash_length"),
+        CheckConstraint("total_rows >= 0", name="total_rows_non_negative"),
+        CheckConstraint("created_count >= 0", name="created_count_non_negative"),
+        CheckConstraint("skipped_count >= 0", name="skipped_count_non_negative"),
+        CheckConstraint("error_count >= 0", name="error_count_non_negative"),
+        Index("ix_import_batches_file_hash", "file_hash"),
+        Index("ix_import_batches_broker_created", "broker", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    broker: Mapped[str] = mapped_column(String(32), nullable=False)
+    format_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    file_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    file_size: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    total_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    created_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    skipped_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    error_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    summary_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    source_rows: Mapped[list[ImportSourceRow]] = relationship(
+        back_populates="batch", cascade="save-update, merge"
+    )
+
+
+class ImportSourceRow(Base):
+    """One preserved, privacy-redacted source row linked to its batch/transaction."""
+
+    __tablename__ = "import_source_rows"
+    __table_args__ = (
+        CheckConstraint("source_index >= 0", name="source_index_non_negative"),
+        CheckConstraint("action IN ('imported', 'skipped', 'error', 'unsupported')", name="action"),
+        UniqueConstraint("batch_id", "source_index", name="uq_import_source_rows_batch_index"),
+        Index("ix_import_source_rows_batch_index", "batch_id", "source_index"),
+        Index("ix_import_source_rows_transaction_id", "transaction_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("import_batches.id", ondelete="RESTRICT"), nullable=False
+    )
+    source_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_line: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_account: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    operation: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    coin: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    change_text: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    remark_masked: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    source_ref_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    identity_strength: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    classification: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ledger_effect: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    decision_codes: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    warnings: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    errors: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    operation_known: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    source_event_candidate_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    event_group_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    duplicate_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    action: Mapped[str] = mapped_column(String(20), nullable=False)
+    transaction_id: Mapped[int | None] = mapped_column(
+        ForeignKey("portfolio_transactions.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+
+    batch: Mapped[ImportBatch] = relationship(back_populates="source_rows")

@@ -25,11 +25,15 @@ from app.db.models import (
 )
 from app.portfolio_constants import (
     ACCOUNT_TYPES,
+    ASSET_TRANSFER_TYPES,
     DECIMAL_SCALE,
+    DUAL_ASSET_TRANSACTION_TYPES,
+    FEE_ASSET_TRANSACTION_TYPES,
     FX_PROVIDER_PAIRS,
     FX_SCALE,
     MANUAL_ASSET_TYPES,
     PORTFOLIO_STALE_AFTER_DAYS,
+    REWARD_VALUATION_METHODS,
     SUPPORTED_CURRENCIES,
     TRANSACTION_TYPES,
 )
@@ -80,6 +84,15 @@ class TransactionInput:
     instrument_id: int | None = None
     manual_asset_id: int | None = None
     transfer_account_id: int | None = None
+    secondary_instrument_id: int | None = None
+    secondary_manual_asset_id: int | None = None
+    secondary_quantity: Decimal | None = None
+    fee_instrument_id: int | None = None
+    fee_manual_asset_id: int | None = None
+    fee_quantity: Decimal | None = None
+    total_value: Decimal | None = None
+    valuation_method: str | None = None
+    transfer_group_id: str | None = None
     note: str | None = None
 
 
@@ -149,6 +162,15 @@ def _compute_fingerprint(
     instrument_id: int | None,
     manual_asset_id: int | None,
     transfer_account_id: int | None,
+    secondary_instrument_id: int | None = None,
+    secondary_manual_asset_id: int | None = None,
+    secondary_quantity: Decimal | None = None,
+    fee_instrument_id: int | None = None,
+    fee_manual_asset_id: int | None = None,
+    fee_quantity: Decimal | None = None,
+    total_value: Decimal | None = None,
+    valuation_method: str | None = None,
+    transfer_group_id: str | None = None,
 ) -> str:
     parts = [
         str(account_id),
@@ -163,6 +185,35 @@ def _compute_fingerprint(
         str(manual_asset_id) if manual_asset_id is not None else "-",
         str(transfer_account_id) if transfer_account_id is not None else "-",
     ]
+    # Keep legacy fingerprints byte-for-byte identical when none of the
+    # Stage 2 dual-asset/audit fields are present.
+    if any(
+        value is not None
+        for value in (
+            secondary_instrument_id,
+            secondary_manual_asset_id,
+            secondary_quantity,
+            fee_instrument_id,
+            fee_manual_asset_id,
+            fee_quantity,
+            total_value,
+            valuation_method,
+            transfer_group_id,
+        )
+    ):
+        parts.extend(
+            [
+                str(secondary_instrument_id) if secondary_instrument_id is not None else "-",
+                str(secondary_manual_asset_id) if secondary_manual_asset_id is not None else "-",
+                _canonical_decimal(secondary_quantity) if secondary_quantity is not None else "-",
+                str(fee_instrument_id) if fee_instrument_id is not None else "-",
+                str(fee_manual_asset_id) if fee_manual_asset_id is not None else "-",
+                _canonical_decimal(fee_quantity) if fee_quantity is not None else "-",
+                _canonical_decimal(total_value) if total_value is not None else "-",
+                valuation_method or "-",
+                transfer_group_id or "-",
+            ]
+        )
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -724,6 +775,15 @@ def _to_ledger_transaction(tx: PortfolioTransaction) -> LedgerTransaction:
         instrument_id=tx.instrument_id,
         manual_asset_id=tx.manual_asset_id,
         transfer_account_id=tx.transfer_account_id,
+        secondary_instrument_id=tx.secondary_instrument_id,
+        secondary_manual_asset_id=tx.secondary_manual_asset_id,
+        secondary_quantity=tx.secondary_quantity,
+        fee_instrument_id=tx.fee_instrument_id,
+        fee_manual_asset_id=tx.fee_manual_asset_id,
+        fee_quantity=tx.fee_quantity,
+        total_value=tx.total_value,
+        valuation_method=tx.valuation_method,
+        transfer_group_id=tx.transfer_group_id,
     )
 
 
@@ -751,12 +811,41 @@ def _replay_ledger(
         raise PortfolioValidationError(str(exc)) from exc
 
 
+def _ledger_candidate_from_values(
+    values: Mapping[str, Any], tx_id: int | None
+) -> LedgerTransaction:
+    return LedgerTransaction(
+        id=tx_id,
+        account_id=values["account_id"],
+        transaction_type=values["transaction_type"],
+        executed_at=values["executed_at"],
+        quantity=values["quantity"],
+        unit_price=values["unit_price"],
+        fee=values["fee"],
+        currency=values["currency"],
+        fx_rate=values["fx_rate"],
+        instrument_id=values["instrument_id"],
+        manual_asset_id=values["manual_asset_id"],
+        transfer_account_id=values["transfer_account_id"],
+        secondary_instrument_id=values["secondary_instrument_id"],
+        secondary_manual_asset_id=values["secondary_manual_asset_id"],
+        secondary_quantity=values["secondary_quantity"],
+        fee_instrument_id=values["fee_instrument_id"],
+        fee_manual_asset_id=values["fee_manual_asset_id"],
+        fee_quantity=values["fee_quantity"],
+        total_value=values["total_value"],
+        valuation_method=values["valuation_method"],
+        transfer_group_id=values["transfer_group_id"],
+    )
+
+
 def _validate_transaction_payload(
     session: Session,
     payload: TransactionInput,
     *,
     existing_tx_id: int | None,
     allow_duplicate: bool,
+    replay: bool = True,
 ) -> tuple[dict[str, Any], str]:
     """Validate candidate against DB state and the replayed ledger.
 
@@ -779,7 +868,10 @@ def _validate_transaction_payload(
 
     if quantity <= ZERO:
         raise PortfolioValidationError("İşlem miktarı sıfır veya negatif olamaz.")
-    if unit_price <= ZERO:
+    if tx_type in ("OPENING_BALANCE", "REWARD"):
+        if unit_price < ZERO:
+            raise PortfolioValidationError("Birim fiyat negatif olamaz.")
+    elif unit_price <= ZERO:
         raise PortfolioValidationError("Birim fiyat sıfır veya negatif olamaz.")
     if fee < ZERO:
         raise PortfolioValidationError("Komisyon/ücret negatif olamaz.")
@@ -799,22 +891,190 @@ def _validate_transaction_payload(
             "İşlem aynı anda hem enstrüman hem manuel varlık referansı taşıyamaz."
         )
 
-    asset_currency: str | None = None
-    if instrument_id is not None:
-        instrument = instruments.get(instrument_id)
-        if instrument is None:
-            raise PortfolioValidationError(f"Enstrüman bulunamadı: {instrument_id}")
-        asset_currency = instrument.currency
-    elif manual_asset_id is not None:
-        manual_asset = manual_assets.get(manual_asset_id)
-        if manual_asset is None:
-            raise PortfolioValidationError(f"Manuel varlık bulunamadı: {manual_asset_id}")
-        asset_currency = manual_asset.currency
+    def _resolve_asset_ref(
+        ref_instrument_id: int | None,
+        ref_manual_asset_id: int | None,
+        *,
+        label: str,
+    ) -> str | None:
+        if ref_instrument_id is not None and ref_manual_asset_id is not None:
+            raise PortfolioValidationError(
+                f"{label} aynı anda hem enstrüman hem manuel varlık referansı taşıyamaz."
+            )
+        if ref_instrument_id is not None:
+            instrument = instruments.get(ref_instrument_id)
+            if instrument is None:
+                raise PortfolioValidationError(f"Enstrüman bulunamadı: {ref_instrument_id}")
+            return instrument.currency
+        if ref_manual_asset_id is not None:
+            manual_asset = manual_assets.get(ref_manual_asset_id)
+            if manual_asset is None:
+                raise PortfolioValidationError(f"Manuel varlık bulunamadı: {ref_manual_asset_id}")
+            return manual_asset.currency
+        return None
+
+    asset_currency = _resolve_asset_ref(instrument_id, manual_asset_id, label="İşlem")
+
+    secondary_instrument_id = payload.secondary_instrument_id
+    secondary_manual_asset_id = payload.secondary_manual_asset_id
+    secondary_quantity = payload.secondary_quantity
+    secondary_given = any(
+        value is not None
+        for value in (
+            secondary_instrument_id,
+            secondary_manual_asset_id,
+            secondary_quantity,
+        )
+    )
+    if tx_type not in DUAL_ASSET_TRANSACTION_TYPES:
+        if secondary_given:
+            raise PortfolioValidationError(
+                "İkincil varlık alanları yalnız BUY/SELL/SWAP işlemlerinde kullanılabilir."
+            )
+        secondary_currency: str | None = None
+    else:
+        secondary_currency = _resolve_asset_ref(
+            secondary_instrument_id,
+            secondary_manual_asset_id,
+            label="İkincil varlık",
+        )
+        if secondary_currency is None:
+            if secondary_quantity is not None:
+                raise PortfolioValidationError(
+                    "İkincil varlık referansı olmadan ikincil miktar girilemez."
+                )
+            if tx_type == "SWAP":
+                raise PortfolioValidationError(
+                    "Takas birincil ve ikincil varlık birlikte gerektirir."
+                )
+        else:
+            if secondary_quantity is None or secondary_quantity <= ZERO:
+                raise PortfolioValidationError("İkincil varlık miktarı pozitif olmalıdır.")
+            _check_scale(secondary_quantity, DECIMAL_SCALE, "İkincil varlık miktarı")
+            if secondary_currency != currency:
+                raise PortfolioValidationError(
+                    "İkincil varlık para birimi işlem para birimiyle aynı olmalıdır."
+                )
+            if (
+                secondary_instrument_id is not None and secondary_instrument_id == instrument_id
+            ) or (
+                secondary_manual_asset_id is not None
+                and secondary_manual_asset_id == manual_asset_id
+            ):
+                raise PortfolioValidationError("İkincil varlık birincil varlıkla aynı olamaz.")
+
+    fee_instrument_id = payload.fee_instrument_id
+    fee_manual_asset_id = payload.fee_manual_asset_id
+    fee_quantity = payload.fee_quantity
+    fee_asset_given = any(
+        value is not None for value in (fee_instrument_id, fee_manual_asset_id, fee_quantity)
+    )
+    if tx_type not in FEE_ASSET_TRANSACTION_TYPES:
+        if fee_asset_given:
+            raise PortfolioValidationError(
+                "Ücret varlığı alanları yalnız BUY/SELL/SWAP işlemlerinde kullanılabilir."
+            )
+    else:
+        fee_currency = _resolve_asset_ref(
+            fee_instrument_id, fee_manual_asset_id, label="Ücret varlığı"
+        )
+        if fee_currency is None:
+            if fee_quantity is not None:
+                raise PortfolioValidationError(
+                    "Ücret varlığı referansı olmadan ücret miktarı girilemez."
+                )
+        else:
+            if fee_quantity is None or fee_quantity <= ZERO:
+                raise PortfolioValidationError("Ücret varlığı miktarı pozitif olmalıdır.")
+            _check_scale(fee_quantity, DECIMAL_SCALE, "Ücret varlığı miktarı")
+            if fee != ZERO:
+                raise PortfolioValidationError("Farklı varlıkta ücret alanında fee 0 olmalıdır.")
+            if fee_currency != currency:
+                raise PortfolioValidationError(
+                    "Ücret varlığı para birimi işlem para birimiyle aynı olmalıdır."
+                )
+            if (
+                fee_instrument_id is not None
+                and fee_instrument_id in (instrument_id, secondary_instrument_id)
+            ) or (
+                fee_manual_asset_id is not None
+                and fee_manual_asset_id in (manual_asset_id, secondary_manual_asset_id)
+            ):
+                raise PortfolioValidationError("Ücret varlığı işlem varlıklarıyla aynı olamaz.")
+
+    total_value = payload.total_value
+    valuation_method = payload.valuation_method
+    if valuation_method is not None:
+        valuation_method = valuation_method.strip().lower() or None
+    if tx_type == "OPENING_BALANCE":
+        if fee != ZERO:
+            raise PortfolioValidationError("Açılış/ödül işleminde ücret alanı 0 olmalıdır.")
+        if valuation_method not in (None, "cost_basis"):
+            raise PortfolioValidationError(
+                "Açılış bakiyesi değerleme yöntemi cost_basis olmalıdır."
+            )
+        if total_value is not None:
+            if total_value < ZERO:
+                raise PortfolioValidationError("Toplam değer negatif olamaz.")
+            _check_scale(total_value, DECIMAL_SCALE, "Toplam değer")
+        elif valuation_method is not None:
+            raise PortfolioValidationError(
+                "Maliyet tabanı bilinmeyen açılış bakiyesinde değerleme yöntemi belirtilemez."
+            )
+    elif tx_type == "REWARD":
+        if total_value is None:
+            raise PortfolioValidationError("Ödül işlemi toplam değer (ödül değeri) gerektirir.")
+        if total_value < ZERO:
+            raise PortfolioValidationError("Toplam değer negatif olamaz.")
+        _check_scale(total_value, DECIMAL_SCALE, "Toplam değer")
+        if fee != ZERO:
+            raise PortfolioValidationError("Açılış/ödül işleminde ücret alanı 0 olmalıdır.")
+        if valuation_method not in REWARD_VALUATION_METHODS:
+            raise PortfolioValidationError(
+                "Ödül için doğrulanmış fiyat, manuel değer veya açık sıfır maliyet "
+                "kararı gereklidir."
+            )
+        if valuation_method == "zero_cost":
+            if total_value != ZERO:
+                raise PortfolioValidationError("Sıfır maliyetli ödülde toplam değer 0 olmalıdır.")
+        elif total_value <= ZERO:
+            raise PortfolioValidationError("Değerlenmiş ödülde toplam değer pozitif olmalıdır.")
+    elif total_value is not None or valuation_method is not None:
+        raise PortfolioValidationError(
+            "Toplam değer/değerleme yöntemi yalnız OPENING_BALANCE/REWARD içindir."
+        )
+
+    transfer_group_id = payload.transfer_group_id
+    if tx_type in ASSET_TRANSFER_TYPES:
+        cleaned_group = _clean_text(transfer_group_id)
+        if cleaned_group is None:
+            raise PortfolioValidationError("Varlık transferi transfer_group_id gerektirir.")
+        if len(cleaned_group) > 64:
+            raise PortfolioValidationError("transfer_group_id en fazla 64 karakter olabilir.")
+        if fee != ZERO:
+            raise PortfolioValidationError("Varlık transferinde ücret alanı 0 olmalıdır.")
+        transfer_group_id = cleaned_group
+    else:
+        if transfer_group_id is not None:
+            raise PortfolioValidationError(
+                "transfer_group_id yalnız varlık transferlerinde kullanılabilir."
+            )
+        transfer_group_id = None
 
     destination: PortfolioAccount | None = None
-    if tx_type in ("BUY", "SELL"):
+    if tx_type in (
+        "BUY",
+        "SELL",
+        "SWAP",
+        "OPENING_BALANCE",
+        "REWARD",
+        "ASSET_TRANSFER_IN",
+        "ASSET_TRANSFER_OUT",
+    ):
         if asset_currency is None:
-            raise PortfolioValidationError("Alış/satış işlemleri bir varlık referansı gerektirir.")
+            raise PortfolioValidationError(
+                "Varlık gerektiren işlemler bir varlık referansı gerektirir."
+            )
         if transfer_account_id is not None:
             raise PortfolioValidationError("Varlık işlemleri transfer hesabı taşıyamaz.")
         if currency != asset_currency:
@@ -900,6 +1160,15 @@ def _validate_transaction_payload(
         instrument_id=instrument_id,
         manual_asset_id=manual_asset_id,
         transfer_account_id=transfer_account_id,
+        secondary_instrument_id=secondary_instrument_id,
+        secondary_manual_asset_id=secondary_manual_asset_id,
+        secondary_quantity=secondary_quantity,
+        fee_instrument_id=fee_instrument_id,
+        fee_manual_asset_id=fee_manual_asset_id,
+        fee_quantity=fee_quantity,
+        total_value=total_value,
+        valuation_method=valuation_method,
+        transfer_group_id=transfer_group_id,
     )
 
     duplicate_query = select(PortfolioTransaction).where(
@@ -914,50 +1183,44 @@ def _validate_transaction_payload(
             "Gerçekten aynı işlemse 'allow_duplicate' ile tekrar ekleyebilirsiniz."
         )
 
-    existing_ledger = [
-        _to_ledger_transaction(tx)
-        for tx in session.scalars(select(PortfolioTransaction)).all()
-        if tx.id != existing_tx_id
-    ]
-    candidate = LedgerTransaction(
-        id=existing_tx_id,
-        account_id=account.id,
-        transaction_type=tx_type,
-        executed_at=executed_at,
-        quantity=quantity,
-        unit_price=unit_price,
-        fee=fee,
-        currency=currency,
-        fx_rate=fx_rate,
-        instrument_id=instrument_id,
-        manual_asset_id=manual_asset_id,
-        transfer_account_id=transfer_account_id,
-    )
-    _replay_ledger(
-        session,
-        [*existing_ledger, candidate],
-        accounts,
-        instruments,
-        manual_assets,
-    )
-
-    return (
-        {
-            "account_id": account.id,
-            "transaction_type": tx_type,
-            "executed_at": executed_at,
-            "quantity": quantity,
-            "unit_price": unit_price,
-            "fee": fee,
-            "currency": currency,
-            "fx_rate": fx_rate,
-            "instrument_id": instrument_id,
-            "manual_asset_id": manual_asset_id,
-            "transfer_account_id": transfer_account_id,
-            "note": _clean_text(payload.note),
-        },
-        fingerprint,
-    )
+    values: dict[str, Any] = {
+        "account_id": account.id,
+        "transaction_type": tx_type,
+        "executed_at": executed_at,
+        "quantity": quantity,
+        "unit_price": unit_price,
+        "fee": fee,
+        "currency": currency,
+        "fx_rate": fx_rate,
+        "instrument_id": instrument_id,
+        "manual_asset_id": manual_asset_id,
+        "transfer_account_id": transfer_account_id,
+        "secondary_instrument_id": secondary_instrument_id,
+        "secondary_manual_asset_id": secondary_manual_asset_id,
+        "secondary_quantity": secondary_quantity,
+        "fee_instrument_id": fee_instrument_id,
+        "fee_manual_asset_id": fee_manual_asset_id,
+        "fee_quantity": fee_quantity,
+        "total_value": total_value,
+        "valuation_method": valuation_method,
+        "transfer_group_id": transfer_group_id,
+        "note": _clean_text(payload.note),
+    }
+    if replay:
+        existing_ledger = [
+            _to_ledger_transaction(tx)
+            for tx in session.scalars(select(PortfolioTransaction)).all()
+            if tx.id != existing_tx_id
+        ]
+        candidate = _ledger_candidate_from_values(values, existing_tx_id)
+        _replay_ledger(
+            session,
+            [*existing_ledger, candidate],
+            accounts,
+            instruments,
+            manual_assets,
+        )
+    return values, fingerprint
 
 
 def create_transaction(
@@ -973,6 +1236,58 @@ def create_transaction(
     session.add(transaction)
     session.flush()
     return transaction
+
+
+def create_asset_transfer_pair(
+    session: Session,
+    out_payload: TransactionInput,
+    in_payload: TransactionInput,
+) -> tuple[PortfolioTransaction, PortfolioTransaction]:
+    """Create a paired ASSET_TRANSFER_OUT/IN atomically after full replay."""
+    out_type = out_payload.transaction_type.strip().upper()
+    in_type = in_payload.transaction_type.strip().upper()
+    if out_type != "ASSET_TRANSFER_OUT" or in_type != "ASSET_TRANSFER_IN":
+        raise PortfolioValidationError(
+            "Varlık transferi çifti bir ASSET_TRANSFER_OUT ve bir ASSET_TRANSFER_IN gerektirir."
+        )
+    out_values, out_fingerprint = _validate_transaction_payload(
+        session,
+        out_payload,
+        existing_tx_id=None,
+        allow_duplicate=False,
+        replay=False,
+    )
+    in_values, in_fingerprint = _validate_transaction_payload(
+        session,
+        in_payload,
+        existing_tx_id=None,
+        allow_duplicate=False,
+        replay=False,
+    )
+    if out_values["transfer_group_id"] != in_values["transfer_group_id"]:
+        raise PortfolioValidationError(
+            "Varlık transferi çifti aynı transfer_group_id değerini taşımalıdır."
+        )
+    accounts = {account.id: account for account in list_accounts(session)}
+    instruments = _load_instruments(session)
+    manual_assets = _load_manual_assets_map(session)
+    existing_ledger = [
+        _to_ledger_transaction(tx) for tx in session.scalars(select(PortfolioTransaction)).all()
+    ]
+    out_candidate = _ledger_candidate_from_values(out_values, None)
+    in_candidate = _ledger_candidate_from_values(in_values, None)
+    _replay_ledger(
+        session,
+        [*existing_ledger, out_candidate, in_candidate],
+        accounts,
+        instruments,
+        manual_assets,
+    )
+    out_transaction = PortfolioTransaction(fingerprint=out_fingerprint, **out_values)
+    in_transaction = PortfolioTransaction(fingerprint=in_fingerprint, **in_values)
+    session.add_all([out_transaction, in_transaction])
+    session.flush()
+    return out_transaction, in_transaction
 
 
 def get_transaction(session: Session, transaction_id: int) -> PortfolioTransaction:
