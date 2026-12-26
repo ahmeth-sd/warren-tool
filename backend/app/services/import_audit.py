@@ -80,9 +80,8 @@ def create_import_batch(
     return batch
 
 
-def add_import_source_row(
-    session: Session,
-    batch: ImportBatch,
+def _new_import_source_row(
+    batch_id: int,
     *,
     source_index: int,
     status: str,
@@ -106,11 +105,10 @@ def add_import_source_row(
     duplicate_kind: str | None = None,
     transaction_id: int | None = None,
 ) -> ImportSourceRow:
-    """Persist one preserved source row using masked/hash-only fields."""
     if source_index < 0:
         raise PortfolioValidationError("Kaynak satır indeksi negatif olamaz.")
-    row = ImportSourceRow(
-        batch_id=batch.id,
+    return ImportSourceRow(
+        batch_id=batch_id,
         source_index=source_index,
         source_line=source_line,
         source_account=_optional_text(source_account, 120),
@@ -133,6 +131,27 @@ def add_import_source_row(
         action=action,
         transaction_id=transaction_id,
     )
+
+
+def add_import_source_row(
+    session: Session,
+    batch: ImportBatch,
+    **fields: Any,
+) -> ImportSourceRow:
+    """Persist one preserved source row using masked/hash-only fields."""
+    row = _new_import_source_row(batch.id, **fields)
     session.add(row)
     session.flush()
     return row
+
+
+def add_import_source_rows(
+    session: Session,
+    batch: ImportBatch,
+    rows: Iterable[Mapping[str, Any]],
+) -> list[ImportSourceRow]:
+    """Persist source rows in one bulk flush within the caller's transaction."""
+    items = [_new_import_source_row(batch.id, **dict(row)) for row in rows]
+    session.add_all(items)
+    session.flush()
+    return items

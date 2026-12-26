@@ -13,11 +13,13 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.db.models import ImportBatch, ImportSourceRow, Instrument, PortfolioTransaction
 from app.main import create_app
+from app.services import portfolio as portfolio_service
 from app.services.broker_import import parse_broker_csv, parse_decimal
 from app.services.instruments import seed_initial_instruments
 from tests.support import FakeProvider
@@ -513,5 +515,33 @@ def test_failed_commit_creates_no_import_audit_rows(
     response = commit(client, bad, payload)
     assert response.status_code == 422
     with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ImportBatch)) == 0
+        assert session.scalar(select(func.count()).select_from(ImportSourceRow)) == 0
+
+
+def test_commit_db_error_rolls_back_transactions_and_audit(
+    import_context: tuple[TestClient, sessionmaker[Session], dict[str, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, factory, _ids = import_context
+    usd_account = make_account(client, "IBKR DB Error USD", "USD")
+    try_account = make_account(client, "IBKR DB Error TRY", "TRY")
+    data = preview(client, STATEMENT, filename="ibkr-db-error.csv")
+    payload = {
+        "file_hash": data["file_hash"],
+        "account_by_currency": {"USD": usd_account["id"], "TRY": try_account["id"]},
+        "rows": decisions_for(data),
+    }
+
+    def fail_after_writes(*_args, **_kwargs):
+        raise OperationalError("SELECT 1", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(portfolio_service, "build_portfolio_overview", fail_after_writes)
+    response = commit(client, STATEMENT, payload, filename="ibkr-db-error.csv")
+    assert response.status_code == 409, response.text
+    assert "çakışması" in response.json()["detail"].lower()
+    assert "tamamen geri alındı" in response.json()["detail"].lower()
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(PortfolioTransaction)) == 0
         assert session.scalar(select(func.count()).select_from(ImportBatch)) == 0
         assert session.scalar(select(func.count()).select_from(ImportSourceRow)) == 0

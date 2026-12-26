@@ -25,10 +25,9 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from sqlalchemy.orm import Session
 
 from app.portfolio_constants import SUPPORTED_CURRENCIES
-from app.services import import_audit
 from app.services import portfolio as portfolio_service
+from app.services import portfolio_bulk
 from app.services.portfolio import (
-    PortfolioConflictError,
     PortfolioValidationError,
     TransactionInput,
 )
@@ -1274,27 +1273,7 @@ def commit_import(
         raise PortfolioValidationError("Aktarım doğrulanamadı: " + " ".join(problems))
 
     inputs.sort(key=lambda item: (item[1].executed_at, item[0]))
-    created_ids: list[int] = []
-    created_by_index: dict[int, int] = {}
-    conflicts: list[str] = []
-    for index, payload in inputs:
-        try:
-            created = portfolio_service.create_transaction(
-                session, payload, allow_duplicate=index in allow_duplicate_indexes
-            )
-            created_ids.append(created.id)
-            created_by_index.setdefault(index, created.id)
-        except PortfolioConflictError as exc:
-            conflicts.append(f"Satır {index}: {exc}")
-            session.rollback()
-            inputs = []
-            break
-    if conflicts:
-        raise PortfolioConflictError(
-            "Mükerrer kayıt nedeniyle aktarım iptal edildi (hiçbir işlem yazılmadı): "
-            + " ".join(conflicts)
-        )
-
+    candidate_indexes = {index for index, _payload in inputs}
     by_type: dict[str, int] = {}
     for _index, payload in inputs:
         by_type[payload.transaction_type] = by_type.get(payload.transaction_type, 0) + 1
@@ -1303,26 +1282,12 @@ def commit_import(
     skipped_count = sum(
         1
         for row in parsed.rows
-        if row.index not in created_by_index
+        if row.index not in candidate_indexes
         and not (decisions.get(row.index) and decisions[row.index].include)
     )
-    batch = import_audit.create_import_batch(
-        session,
-        broker="IBKR",
-        format_type=parsed.format_type or "unknown",
-        file_hash=file_hash,
-        file_name=file_name,
-        file_size=file_size,
-        status="committed",
-        total_rows=len(parsed.rows),
-        created_count=len(created_ids),
-        skipped_count=skipped_count,
-        error_count=0,
-        summary={"by_type": dict(sorted(by_type.items())), "format_type": parsed.format_type},
-    )
+    source_rows: list[dict[str, object]] = []
     for row in parsed.rows:
-        tx_id = created_by_index.get(row.index)
-        if tx_id is not None:
+        if row.index in candidate_indexes:
             row_status = "imported"
             action = "imported"
             ledger_effect = "transaction"
@@ -1338,20 +1303,41 @@ def commit_import(
             row_status = "skipped"
             action = "skipped"
             ledger_effect = "none"
-        import_audit.add_import_source_row(
-            session,
-            batch,
-            source_index=row.index,
-            status=row_status,
-            action=action,
-            operation=row.transaction_type or row.section,
-            coin=row.symbol,
-            classification=row.transaction_type or row.section,
-            ledger_effect=ledger_effect,
-            warnings=row.warnings,
-            errors=row.errors,
-            transaction_id=tx_id,
+        source_rows.append(
+            {
+                "source_index": row.index,
+                "status": row_status,
+                "action": action,
+                "operation": row.transaction_type or row.section,
+                "coin": row.symbol,
+                "classification": row.transaction_type or row.section,
+                "ledger_effect": ledger_effect,
+                "warnings": row.warnings,
+                "errors": row.errors,
+            }
         )
+
+    plan = portfolio_bulk.BulkImportPlan(
+        broker="IBKR",
+        format_type=parsed.format_type or "unknown",
+        file_hash=file_hash,
+        file_name=file_name,
+        file_size=file_size,
+        total_rows=len(parsed.rows),
+        skipped_count=skipped_count,
+        summary={"by_type": dict(sorted(by_type.items())), "format_type": parsed.format_type},
+        candidates=tuple(
+            portfolio_bulk.BulkTransactionCandidate(
+                source_index=index,
+                payload=payload,
+                allow_duplicate=index in allow_duplicate_indexes,
+            )
+            for index, payload in inputs
+        ),
+        source_rows=tuple(source_rows),
+    )
+    result = portfolio_bulk.commit_import_plan(session, plan)
+    created_ids = list(result.created_ids)
 
     overview = portfolio_service.build_portfolio_overview(session, parsed.base_currency or "TRY")
     return {

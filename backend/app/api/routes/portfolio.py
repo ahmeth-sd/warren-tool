@@ -17,6 +17,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
@@ -45,7 +46,7 @@ from app.api.schemas.portfolio import (
 )
 from app.db.models import FxRate, ManualAsset, ManualAssetValuation, PortfolioTransaction
 from app.portfolio_constants import DEFAULT_DISPLAY_CURRENCY
-from app.services import binance_import, broker_import
+from app.services import import_adapters
 from app.services import portfolio as portfolio_service
 from app.services.portfolio import (
     PortfolioConflictError,
@@ -592,7 +593,7 @@ def refresh_fx_rates(
 def _check_csv_filename(filename: str | None) -> str:
     name = filename or "import.csv"
     if not name.lower().endswith(".csv"):
-        raise broker_import.BrokerImportError(
+        raise PortfolioValidationError(
             "Yalnızca CSV dosyaları desteklenir; XLSX veya diğer biçimler reddedilir."
         )
     return name
@@ -612,17 +613,13 @@ async def preview_broker_import(
     """Parse a supported CSV in memory and return a preview; writes nothing."""
     try:
         name, data = await _read_upload(file)
-        if binance_import.is_binance_csv(data):
-            _parsed, file_hash = binance_import.parse_binance_csv(data)
-            preview = binance_import.build_binance_preview(_parsed, file_name=name)
-        else:
-            parsed, file_hash = broker_import.parse_broker_csv(data)
-            preview = broker_import.build_preview(db, parsed)
+        parsed_import = import_adapters.parse_import(data)
+        preview = parsed_import.adapter.build_preview(db, parsed_import.parsed, file_name=name)
     except PortfolioError as exc:
         db.rollback()
         _raise_http(exc)
     return ImportPreviewResponse(
-        file_hash=file_hash,
+        file_hash=parsed_import.file_hash,
         file_name=name,
         file_size=len(data),
         **preview,
@@ -637,42 +634,21 @@ async def commit_broker_import(
 ) -> ImportCommitResponse:
     """Re-parse the same file (hash must match preview) and import atomically."""
     try:
-        _name, data = await _read_upload(file)
-        name = _name
-        if binance_import.is_binance_csv(data):
-            raise binance_import.BinanceImportError(
-                "Binance CSV içe aktarma Aşama 1'de salt okunur önizleme ile sınırlıdır; "
-                "commit henüz desteklenmiyor."
-            )
-        parsed, file_hash = broker_import.parse_broker_csv(data)
+        name, data = await _read_upload(file)
+        parsed_import = import_adapters.parse_import(data)
+        adapter = parsed_import.adapter
+        adapter.ensure_committable()
         body = ImportCommitPayload.model_validate_json(payload)
-        if body.file_hash.lower() != file_hash:
-            raise broker_import.BrokerImportError(
+        if body.file_hash.lower() != parsed_import.file_hash:
+            raise PortfolioValidationError(
                 "Dosya, önizlemenin yapıldığı dosyayla aynı değil (hash uyuşmazlığı). "
                 "Lütfen dosyayı yeniden analiz edip onaylayın."
             )
-        decisions = {
-            item.index: broker_import.ImportDecision(
-                index=item.index,
-                include=item.include,
-                quantity=item.quantity,
-                unit_price=item.unit_price,
-                fee=item.fee,
-                fx_rate=item.fx_rate,
-                instrument_id=item.instrument_id,
-                transaction_type=item.transaction_type,
-            )
-            for item in body.rows
-        }
-        # Rows absent from decisions default to included in the service only
-        # when explicitly sent; require explicit decisions from the client.
-        result = broker_import.commit_import(
+        result = adapter.commit(
             db,
-            parsed,
-            file_hash=file_hash,
-            account_by_currency={k.upper(): v for k, v in body.account_by_currency.items()},
-            decisions=decisions,
-            allow_duplicate_indexes=set(body.allow_duplicate_indexes),
+            parsed_import.parsed,
+            file_hash=parsed_import.file_hash,
+            body=body.model_dump(),
             file_name=name,
             file_size=len(data),
         )
@@ -684,6 +660,24 @@ async def commit_broker_import(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Aktarım kararı okunamadı: {exc}",
+        ) from exc
+    except OperationalError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Veritabanı yazma çakışması nedeniyle içe aktarma tamamen geri alındı; "
+                "hiçbir kayıt yazılmadı. Lütfen tekrar deneyin."
+            ),
+        ) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Veritabanı kısıtı nedeniyle içe aktarma tamamen geri alındı; "
+                "hiçbir kayıt yazılmadı."
+            ),
         ) from exc
     db.commit()
     return ImportCommitResponse(

@@ -97,6 +97,22 @@ class TransactionInput:
 
 
 @dataclass(frozen=True, slots=True)
+class TransactionValidationContext:
+    """Preloaded references and fingerprints for one bulk validation pass."""
+
+    accounts: Mapping[int, PortfolioAccount]
+    instruments: Mapping[int, Instrument]
+    manual_assets: Mapping[int, ManualAsset]
+    fingerprints: set[str] | frozenset[str]
+
+
+_DUPLICATE_TRANSACTION_MESSAGE = (
+    "Aynı işlem zaten kayıtlı görünüyor (mükerrer işlem engellendi). "
+    "Gerçekten aynı işlemse 'allow_duplicate' ile tekrar ekleyebilirsiniz."
+)
+
+
+@dataclass(frozen=True, slots=True)
 class FxRefreshItem:
     base_currency: str
     quote_currency: str
@@ -846,6 +862,7 @@ def _validate_transaction_payload(
     existing_tx_id: int | None,
     allow_duplicate: bool,
     replay: bool = True,
+    validation_context: TransactionValidationContext | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Validate candidate against DB state and the replayed ledger.
 
@@ -855,7 +872,10 @@ def _validate_transaction_payload(
     if tx_type not in TRANSACTION_TYPES:
         raise PortfolioValidationError(f"Desteklenmeyen işlem türü: {payload.transaction_type!r}")
 
-    accounts = {account.id: account for account in list_accounts(session)}
+    if validation_context is None:
+        accounts = {account.id: account for account in list_accounts(session)}
+    else:
+        accounts = validation_context.accounts
     account = accounts.get(payload.account_id)
     if account is None:
         raise PortfolioValidationError(f"Hesap bulunamadı: {payload.account_id}")
@@ -879,8 +899,12 @@ def _validate_transaction_payload(
     _check_scale(unit_price, DECIMAL_SCALE, "Birim fiyat")
     _check_scale(fee, DECIMAL_SCALE, "Komisyon/ücret")
 
-    instruments = _load_instruments(session)
-    manual_assets = _load_manual_assets_map(session)
+    if validation_context is None:
+        instruments = _load_instruments(session)
+        manual_assets = _load_manual_assets_map(session)
+    else:
+        instruments = validation_context.instruments
+        manual_assets = validation_context.manual_assets
 
     instrument_id = payload.instrument_id
     manual_asset_id = payload.manual_asset_id
@@ -1171,17 +1195,17 @@ def _validate_transaction_payload(
         transfer_group_id=transfer_group_id,
     )
 
-    duplicate_query = select(PortfolioTransaction).where(
-        PortfolioTransaction.fingerprint == fingerprint
-    )
-    if existing_tx_id is not None:
-        duplicate_query = duplicate_query.where(PortfolioTransaction.id != existing_tx_id)
-    duplicate = session.scalar(duplicate_query)
-    if duplicate is not None and not allow_duplicate:
-        raise PortfolioConflictError(
-            "Aynı işlem zaten kayıtlı görünüyor (mükerrer işlem engellendi). "
-            "Gerçekten aynı işlemse 'allow_duplicate' ile tekrar ekleyebilirsiniz."
+    if validation_context is None:
+        duplicate_query = select(PortfolioTransaction).where(
+            PortfolioTransaction.fingerprint == fingerprint
         )
+        if existing_tx_id is not None:
+            duplicate_query = duplicate_query.where(PortfolioTransaction.id != existing_tx_id)
+        duplicate_exists = session.scalar(duplicate_query) is not None
+    else:
+        duplicate_exists = fingerprint in validation_context.fingerprints
+    if duplicate_exists and not allow_duplicate:
+        raise PortfolioConflictError(_DUPLICATE_TRANSACTION_MESSAGE)
 
     values: dict[str, Any] = {
         "account_id": account.id,
