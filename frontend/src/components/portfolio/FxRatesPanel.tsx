@@ -107,8 +107,9 @@ export function FxRatesPanel() {
         <div>
           <h3 className="text-base font-semibold text-slate-900">Döviz Kurları</h3>
           <p className="mt-0.5 text-xs text-slate-500">
-            Güncel değerleme için kullanılan kurlar. Eksik kur tahmin edilmez; işlem geçmişindeki
-            işlem anı kurları buradan etkilenmez.
+            Güncel değerleme ve geçmiş işlem tarihi dönüşümleri için kullanılan kurlar. Piyasa
+            verisinden güncelleme günlük kur geçmişini de çeker; eksik kur tahmin edilmez, işlem
+            geçmişindeki işlem anı kurları değişmez.
           </p>
         </div>
         <button

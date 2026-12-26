@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -637,15 +638,27 @@ def refresh_fx_rates(session: Session, provider: MarketDataProvider) -> list[FxR
             )
             continue
 
-        latest = max(
+        # Store the full daily history returned by the provider, not only the
+        # latest close: transaction-date reporting cost needs an actual stored
+        # rate on or before each trade date.  No rate is ever estimated.
+        ordered_bars = sorted(
             bars,
-            key=lambda bar: (
-                bar.bar_date,
-                bar.bar_timestamp or datetime.min,
-            ),
+            key=lambda bar: (bar.bar_date, bar.bar_timestamp or datetime.min),
         )
-        rate = Decimal(str(latest.close)).quantize(Decimal(10) ** -FX_SCALE, rounding=ROUND_HALF_UP)
-        if rate <= ZERO:
+        rates_by_date: dict[date, Decimal] = {}
+        invalid = False
+        for bar in ordered_bars:
+            if not math.isfinite(bar.close) or bar.close <= 0:
+                invalid = True
+                break
+            rate = Decimal(str(bar.close)).quantize(
+                Decimal(10) ** -FX_SCALE, rounding=ROUND_HALF_UP
+            )
+            if rate <= ZERO:
+                invalid = True
+                break
+            rates_by_date[bar.bar_date] = rate
+        if invalid or not rates_by_date:
             results.append(
                 FxRefreshItem(
                     base_currency=base,
@@ -656,23 +669,29 @@ def refresh_fx_rates(session: Session, provider: MarketDataProvider) -> list[FxR
                 )
             )
             continue
-        row, _ = upsert_fx_rate(
-            session,
-            base_currency=base,
-            quote_currency=quote,
-            rate=rate,
-            as_of_date=latest.bar_date,
-            source=provider.name,
-        )
+
+        fetched_at = utc_now_naive()
+        latest_row: FxRate | None = None
+        for bar_date in sorted(rates_by_date):
+            latest_row, _ = upsert_fx_rate(
+                session,
+                base_currency=base,
+                quote_currency=quote,
+                rate=rates_by_date[bar_date],
+                as_of_date=bar_date,
+                source=provider.name,
+                fetched_at=fetched_at,
+            )
+        assert latest_row is not None
         results.append(
             FxRefreshItem(
                 base_currency=base,
                 quote_currency=quote,
                 provider_symbol=provider_symbol,
                 success=True,
-                rate=row.rate,
-                as_of_date=row.as_of_date,
-                source=row.source,
+                rate=latest_row.rate,
+                as_of_date=latest_row.as_of_date,
+                source=latest_row.source,
             )
         )
     return results

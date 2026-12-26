@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.time import utc_now_naive
-from app.db.models import Instrument, OHLCVBar
+from app.db.models import FxRate, Instrument, OHLCVBar
 from app.main import create_app
 from app.providers.base import MarketDataProviderError, ProviderBar
 from app.services.instruments import seed_initial_instruments
@@ -829,6 +829,91 @@ def test_fx_manual_upsert_and_provider_refresh_with_partial_failure(
     empty_refresh = client.post(f"{BASE}/fx-rates/refresh")
     assert empty_refresh.status_code == 200
     assert all(row["success"] is False for row in empty_refresh.json()["results"])
+
+
+def test_fx_refresh_backfills_history_for_trade_date_reporting_cost(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, provider, factory, ids = portfolio_context
+    account = make_account(client, "USD Broker", "USD")
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="DEPOSIT",
+        executed_at="2026-01-09T10:00:00",
+        quantity=10000,
+        currency="USD",
+    )
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-12T10:00:00",
+        quantity=10,
+        unit_price=100,
+        currency="USD",
+        instrument_id=ids["AAPL"],
+    )
+    price_day = recent_day()
+    insert_daily_bar(factory, ids["AAPL"], price_day, 120.0)
+
+    def fx_bars(symbol: str, timeframe: str, start: date | None) -> list[ProviderBar]:
+        assert timeframe == "1d"
+        if symbol == "USDTRY=X":
+            closes = [
+                (date(2026, 1, 9), 29.0),
+                (date(2026, 1, 12), 30.0),
+                (price_day, 33.0),
+            ]
+        elif symbol == "EURTRY=X":
+            closes = [(price_day, 39.0)]
+        else:
+            assert symbol == "EURUSD=X"
+            closes = [(price_day, 1.18)]
+        return [
+            ProviderBar(
+                bar_date=bar_date,
+                open=close,
+                high=close,
+                low=close,
+                close=close,
+                adj_close=close,
+                volume=1,
+            )
+            for bar_date, close in closes
+        ]
+
+    provider.bars_factory = fx_bars
+    refreshed = client.post(f"{BASE}/fx-rates/refresh")
+    assert refreshed.status_code == 200, refreshed.text
+    results = {
+        (row["base_currency"], row["quote_currency"]): row for row in refreshed.json()["results"]
+    }
+    assert results[("USD", "TRY")]["success"] is True
+    assert results[("USD", "TRY")]["rate"] == 33.0
+    assert results[("USD", "TRY")]["as_of_date"] == price_day.isoformat()
+
+    with factory() as session:
+        usd_try_dates = sorted(
+            session.scalars(
+                select(FxRate.as_of_date).where(
+                    FxRate.base_currency == "USD",
+                    FxRate.quote_currency == "TRY",
+                )
+            ).all()
+        )
+    assert usd_try_dates == [date(2026, 1, 9), date(2026, 1, 12), price_day]
+
+    overview = get_overview(client, "TRY")
+    position = overview["positions"][0]
+    assert position["cost_basis_reporting"] == 30000
+    assert position["market_value_reporting"] == 39600
+    assert position["unrealized_pnl_reporting"] == 9600
+    assert position["price_effect_reporting"] == 6600
+    assert position["fx_effect_reporting"] == 3000
+    assert position["warnings"] == []
+    assert overview["summary"]["missing_historical_fx_count"] == 0
+    assert "missing_historical_fx" not in overview["summary"]["warnings"]
 
 
 # ---------------------------------------------------------------------------
