@@ -10,6 +10,7 @@ import {
   type ImportRowDecision,
   type PortfolioAccountView,
 } from "../../api/portfolio";
+import { BinanceImportPreview } from "./BinanceImportPreview";
 import {
   formatMoney,
   formatPortfolioDateTime,
@@ -165,18 +166,19 @@ export function ImportPanel({ accounts, instruments }: ImportPanelProps) {
       className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm"
       data-testid="broker-import-panel"
     >
-      <h3 className="text-base font-semibold text-slate-900">IBKR Ekstresi İçe Aktar</h3>
+      <h3 className="text-base font-semibold text-slate-900">İşlem Geçmişini İçe Aktar</h3>
       <p className="mt-1 text-sm text-slate-600">
-        Interactive Brokers (IBKR) Activity Statement veya Activity Flex Query CSV dosyanızı
-        yükleyin. Dosya yalnızca bu bilgisayardaki backend'de incelenir, kalıcı olarak saklanmaz.
-        Hiçbir işlem, önizlemeyi inceleyip açıkça onaylamadan portföyünüze yazılmaz.
+        Interactive Brokers (IBKR) Activity Statement / Flex Query veya Binance Transaction
+        History CSV dosyanızı yükleyin. Kaynak formatı otomatik tanınır. Dosya yalnızca bu
+        bilgisayardaki backend'de incelenir, kalıcı olarak saklanmaz. IBKR aktarımı açık onay
+        gerektirir; Binance Aşama 1 önizlemesi salt okunurdur ve hiçbir işlem yazmaz.
       </p>
 
       <div className="mt-4 flex flex-wrap items-center gap-3">
         <input
           type="file"
           accept=".csv,text/csv"
-          aria-label="IBKR CSV dosyası seç"
+          aria-label="CSV dosyası seç"
           data-testid="import-file-input"
           onChange={(event) => handleFile(event.target.files?.[0] ?? null)}
           className="text-sm text-slate-700"
@@ -203,6 +205,9 @@ export function ImportPanel({ accounts, instruments }: ImportPanelProps) {
       ) : null}
 
       {preview && summary ? (
+        preview.binance ? (
+          <BinanceImportPreview key={preview.file_hash} preview={preview} />
+        ) : (
         <div className="mt-5 space-y-4" data-testid="import-preview">
           <div className="flex flex-wrap gap-2 text-xs">
             <span className="rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
@@ -529,6 +534,7 @@ export function ImportPanel({ accounts, instruments }: ImportPanelProps) {
             </div>
           )}
         </div>
+        )
       ) : null}
 
       {commitMutation.data ? (

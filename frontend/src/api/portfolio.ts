@@ -507,6 +507,122 @@ export interface ImportRow {
   warnings: string[];
   errors: string[];
   raw: Record<string, string>;
+  source_row_number?: number | null;
+  account?: string | null;
+  operation?: string | null;
+  coin?: string | null;
+  change?: string | null;
+  classification?: string | null;
+  ledger_effect?: string | null;
+  event_group_id?: string | null;
+  requires_user_decision?: boolean;
+  decision_codes?: string[];
+  remark_safe?: string | null;
+  identity_strength?: string | null;
+  duplicate_kind?: string | null;
+}
+
+export interface BinanceOperationCount {
+  operation: string;
+  count: number;
+  classification: string[];
+  status_counts: Record<string, number>;
+  decision_required_count: number;
+  coin_count: number;
+}
+
+export interface BinanceCoinReconciliation {
+  coin: string;
+  row_count: number;
+  positive_rows: number;
+  negative_rows: number;
+  raw_net_quantity: string;
+  raw_net_direction: string;
+  ledger_net_quantity: string;
+  ledger_net_direction: string;
+  opening_balance_required: boolean;
+  minimum_opening_quantity: string;
+  raw_minimum_opening_quantity: string;
+  raw_opening_balance_required: boolean;
+  ledger_opening_balance_required: boolean;
+  first_negative_at: string | null;
+  first_raw_negative_at: string | null;
+  note: string;
+}
+
+export interface BinanceLeg {
+  direction: string;
+  role: string;
+  coin: string;
+  quantity: string;
+}
+
+export interface BinanceEvent {
+  event_group_id: string;
+  kind: string;
+  status: string;
+  executed_at?: string | null;
+  executed_at_end?: string | null;
+  account?: string | null;
+  source_rows: number[];
+  legs: BinanceLeg[];
+  pairing?: { method: string; ambiguous: boolean } | null;
+  decision_codes: string[];
+  warnings: string[];
+  base_coin?: string | null;
+  base_quantity?: string | null;
+  settlement_coin?: string | null;
+  settlement_quantity?: string | null;
+  fee_coin?: string | null;
+  fee_quantity?: string | null;
+  implied_settlement_per_base?: string | null;
+  fee_ratio_to_base?: string | null;
+  related_reward_rows?: number[];
+  remark_safe?: string | null;
+  valuation_note?: string | null;
+  identity_strength?: string | null;
+}
+
+export interface BinanceDecisionItem {
+  decision_code: string;
+  kind: string;
+  event_group_id: string | null;
+  source_rows: number[];
+  coins: string[];
+  executed_at: string | null;
+  message: string;
+}
+
+export interface BinancePairingNote {
+  event_group_id: string;
+  kind: string;
+  method: string;
+  ambiguous: boolean;
+  source_rows: number[];
+  note: string;
+}
+
+export interface BinancePreview {
+  broker: string;
+  format_type: string;
+  encoding: string;
+  delimiter: string;
+  header: string[];
+  source_timezone_hint: string;
+  timezone_applied: boolean;
+  timezone_confirmation_required: boolean;
+  timezone_note: string;
+  stage1_read_only: boolean;
+  commit_enabled: boolean;
+  summary: Record<string, number>;
+  classification_counts: Record<string, number>;
+  status_counts: Record<string, number>;
+  operation_counts: BinanceOperationCount[];
+  coin_reconciliation: BinanceCoinReconciliation[];
+  events: BinanceEvent[];
+  decision_items: BinanceDecisionItem[];
+  pairing_notes: BinancePairingNote[];
+  duplicate_policy: string[];
 }
 
 export interface ImportEstimatedPosition {
@@ -533,6 +649,7 @@ export interface ImportPreview {
   open_positions: Array<Record<string, string | null>>;
   reconciliation_warnings: string[];
   file_warnings: string[];
+  binance?: BinancePreview | null;
 }
 
 export interface ImportRowDecision {

@@ -1,0 +1,1757 @@
+"""Binance Transaction History CSV parser and read-only Stage 1 preview.
+
+Stage 1 is intentionally read-only: this module parses/classifies source rows
+and builds an in-memory preview.  It never writes to the database, never calls
+a market-data provider, never logs raw rows and never retains User ID or raw
+wallet references in its data model or preview response.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import itertools
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+
+from app.services.broker_import import MAX_IMPORT_BYTES, MAX_IMPORT_ROWS
+from app.services.portfolio import PortfolioValidationError
+
+BINANCE_HEADER = ("User ID", "Time", "Account", "Operation", "Coin", "Change", "Remark")
+BINANCE_FORMAT_TYPE = "transaction_history"
+TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+_FORMULA_PREFIXES = ("=", "+", "@")
+_COIN_RE = re.compile(r"^[A-Z0-9]{1,32}$")
+_REF_RE = re.compile(r"^Ref\s*-\s*(\S+)$")
+_CAMPAIGN_REF_RE = re.compile(r"^P_[A-Z0-9]+$")
+_TIMEZONE_RE = re.compile(r"\((UTC[+-]\d{1,2})(?::?(\d{2}))?\)", re.IGNORECASE)
+
+# Operation classification is an explicit allowlist.  Unknown operations must
+# stay unsupported; ambiguous known operations are marked as needing a user
+# decision rather than being forced into another transaction type.
+_OPERATION_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "Transaction Buy": ("BUY", "BUY", ()),
+    "Transaction Sold": ("SELL", "SELL", ()),
+    "Transaction Spend": ("TRADE_SPEND", "TRADE_LEG", ()),
+    "Transaction Revenue": ("TRADE_REVENUE", "TRADE_LEG", ()),
+    "Transaction Fee": ("TRADE_FEE", "TRADE_LEG", ()),
+    "Binance Convert": ("SWAP", "SWAP", ()),
+    "Small Assets Exchange BNB": ("SWAP", "SWAP", ()),
+    "Asset Recovery": (
+        "TOKEN_MIGRATION_OUT",
+        "TOKEN_MIGRATION",
+        ("token_migration_confirmation_required",),
+    ),
+    "Token Swap - Distribution": (
+        "TOKEN_MIGRATION_IN",
+        "TOKEN_MIGRATION",
+        ("token_migration_confirmation_required",),
+    ),
+    "Simple Earn Locked Rewards": ("REWARD", "REWARD", ()),
+    "Simple Earn Flexible Interest": ("REWARD", "REWARD", ()),
+    "Staking Rewards": ("REWARD", "REWARD", ()),
+    "BNB Vault Rewards": ("REWARD", "REWARD", ()),
+    "HODLer Airdrops Distribution": ("REWARD", "REWARD", ()),
+    "Launchpool Airdrop - System Distribution": ("REWARD", "REWARD", ()),
+    "Launchpool Airdrop - User Claim Distribution": ("REWARD", "REWARD", ()),
+    "Airdrop Assets": ("REWARD", "REWARD", ()),
+    "Campaign Related Reward": ("REWARD", "REWARD", ()),
+    "Cash Voucher": ("REWARD", "REWARD", ()),
+    "Referral Commission": ("REWARD", "REWARD", ()),
+    "Dual Savings Settlement": (
+        "REWARD",
+        "REWARD",
+        ("dual_savings_confirmation_required",),
+    ),
+    "Simple Earn Flexible Subscription": ("INTERNAL_TRANSFER", "INTERNAL_NO_LEDGER", ()),
+    "Simple Earn Flexible Redemption": ("INTERNAL_TRANSFER", "INTERNAL_NO_LEDGER", ()),
+    "Simple Earn Locked Subscription": ("INTERNAL_TRANSFER", "INTERNAL_NO_LEDGER", ()),
+    "Simple Earn Locked Redemption": ("INTERNAL_TRANSFER", "INTERNAL_NO_LEDGER", ()),
+    "Staking Purchase": ("INTERNAL_TRANSFER", "INTERNAL_NO_LEDGER", ()),
+    "Staking Redemption": ("INTERNAL_TRANSFER", "INTERNAL_NO_LEDGER", ()),
+    "Transfer Between Spot and Funding": ("INTERNAL_TRANSFER", "INTERNAL_NO_LEDGER", ()),
+    "Thirdparty Wallet Transfer": (
+        "ASSET_TRANSFER",
+        "ASSET_TRANSFER",
+        ("transfer_counterparty_decision_required",),
+    ),
+}
+
+_DECISION_MESSAGES = {
+    "dual_savings_confirmation_required": (
+        "Dual Savings Settlement gelir/settlement niteliği kullanıcı tarafından doğrulanmalı."
+    ),
+    "token_migration_confirmation_required": (
+        "Asset Recovery + Token Swap token migration olarak kullanıcı onayıyla işlenmeli."
+    ),
+    "transfer_counterparty_decision_required": (
+        "Thirdparty Wallet Transfer karşı tarafı, IBKR eşleşmesi ve maliyet tabanı "
+        "kullanıcı kararı gerektirir."
+    ),
+    "convert_pairing_ambiguous": (
+        "Binance Convert bacakları tek anlamlı eşleşmiyor; eşleştirme kullanıcı kararı gerektirir."
+    ),
+    "convert_valuation_not_1to1": (
+        "Binance Convert değerlemesi 1:1 varsayılmaz; kullanıcı/doğrulanmış fiyat kararı gerekir."
+    ),
+    "convert_incomplete_group": (
+        "Binance Convert grubu eksik/tek taraflı; kullanıcı kararı gerekir."
+    ),
+    "trade_pairing_ambiguous": (
+        "Aynı zaman grubundaki trade bacakları belirsiz; kullanıcı kararı gerekir."
+    ),
+    "sell_pairing_ambiguous": (
+        "Aynı saniyedeki satış/gelir eşleşmesi belirsiz; kullanıcı kararı gerekir."
+    ),
+    "spot_funding_pairing_ambiguous": (
+        "Spot/Funding iç transfer çifti belirsiz; kullanıcı kararı gerekir."
+    ),
+}
+
+
+class BinanceImportError(PortfolioValidationError):
+    """File-level error for Binance CSV preview (invalid format, limits, headers)."""
+
+
+@dataclass
+class ParsedBinanceRow:
+    index: int
+    file_line: int
+    executed_at: datetime | None
+    account: str | None
+    operation: str | None
+    coin: str | None
+    change: Decimal | None
+    remark_safe: str | None = None
+    source_ref_hash: str | None = None
+    identity_strength: str = "content_candidate"
+    classification: str = "UNKNOWN"
+    ledger_effect: str = "NONE"
+    status: str = "classified"
+    decision_codes: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    operation_known: bool = False
+    source_event_candidate_key: str | None = None
+    event_group_id: str | None = None
+    duplicate_kind: str | None = None
+
+    @property
+    def requires_user_decision(self) -> bool:
+        return self.status == "needs_user_decision" or bool(self.decision_codes)
+
+
+@dataclass
+class ParsedBinanceFile:
+    encoding: str
+    delimiter: str
+    header: list[str]
+    rows: list[ParsedBinanceRow]
+    total_data_rows: int
+    blank_rows: int = 0
+    file_warnings: list[str] = field(default_factory=list)
+
+
+def _decode(data: bytes) -> tuple[str, str]:
+    try:
+        return data.decode("utf-8-sig"), "utf-8-sig"
+    except UnicodeDecodeError:
+        return data.decode("cp1252"), "cp1252"
+
+
+def _clean(value: str | None) -> str:
+    return (value or "").strip().strip('"')
+
+
+def _sniff_delimiter(text: str) -> str:
+    sample = text[:8192]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+        return dialect.delimiter
+    except csv.Error:
+        return ","
+
+
+def is_binance_csv(data: bytes) -> bool:
+    """Return True when the first non-empty CSV row is the Binance header."""
+    if not data:
+        return False
+    try:
+        text, _ = _decode(data)
+    except UnicodeDecodeError:
+        return False
+    first_line = next((line for line in text.splitlines() if line.strip()), "")
+    if not first_line:
+        return False
+    try:
+        header = next(csv.reader([first_line], delimiter=_sniff_delimiter(first_line)))
+    except csv.Error:
+        return False
+    normalized = tuple(_clean(col) for col in header)
+    return normalized == BINANCE_HEADER
+
+
+def parse_binance_csv(data: bytes) -> tuple[ParsedBinanceFile, str]:
+    """Parse Binance transaction history bytes in memory; returns (parsed, sha256)."""
+    if len(data) > MAX_IMPORT_BYTES:
+        raise BinanceImportError(
+            f"Dosya boyutu en fazla {MAX_IMPORT_BYTES // 1_000_000} MB olabilir."
+        )
+    file_hash = hashlib.sha256(data).hexdigest()
+    if not data.strip():
+        raise BinanceImportError("Dosya boş görünüyor.")
+    text, encoding = _decode(data)
+    if not text.strip():
+        raise BinanceImportError("Dosya boş görünüyor.")
+    delimiter = _sniff_delimiter(text)
+    try:
+        records = list(csv.reader(io.StringIO(text), delimiter=delimiter))
+    except csv.Error as exc:
+        raise BinanceImportError("CSV okunamadı.") from exc
+    records = [record for record in records if record is not None]
+    if not records:
+        raise BinanceImportError("CSV içinde okunabilir satır bulunamadı.")
+    header = [_clean(col) for col in records[0]]
+    if tuple(header) != BINANCE_HEADER:
+        raise BinanceImportError(
+            "Dosya formatı tanınmadı. Binance Transaction History başlıkları bekleniyor."
+        )
+    data_records = records[1:]
+    if len(data_records) > MAX_IMPORT_ROWS:
+        raise BinanceImportError(f"Satır sayısı en fazla {MAX_IMPORT_ROWS} olabilir.")
+    header_index = {name: idx for idx, name in enumerate(header)}
+    parsed_rows: list[ParsedBinanceRow] = []
+    blank_rows = 0
+    for record_index, record in enumerate(data_records, start=1):
+        file_line = record_index + 1
+        row = _parse_row(record, header_index, record_index, file_line)
+        if row.classification == "BLANK":
+            blank_rows += 1
+        parsed_rows.append(row)
+    if not parsed_rows:
+        raise BinanceImportError("Dosyada veri satırı bulunamadı.")
+    _assign_candidate_keys(parsed_rows)
+    parsed = ParsedBinanceFile(
+        encoding=encoding,
+        delimiter=delimiter,
+        header=header,
+        rows=parsed_rows,
+        total_data_rows=len(parsed_rows),
+        blank_rows=blank_rows,
+    )
+    if parsed.blank_rows:
+        parsed.file_warnings.append(f"{parsed.blank_rows} boş satır hata olarak işaretlendi.")
+    return parsed, file_hash
+
+
+def _parse_row(
+    record: list[str],
+    header_index: dict[str, int],
+    index: int,
+    file_line: int,
+) -> ParsedBinanceRow:
+    row = ParsedBinanceRow(
+        index=index,
+        file_line=file_line,
+        executed_at=None,
+        account=None,
+        operation=None,
+        coin=None,
+        change=None,
+    )
+    if not record or not any(_clean(cell) for cell in record):
+        row.classification = "BLANK"
+        row.ledger_effect = "NONE"
+        row.status = "error"
+        row.errors.append("Boş satır.")
+        return row
+
+    values = {
+        name: _clean(record[pos]) if pos < len(record) else ""
+        for name, pos in header_index.items()
+        if name != "User ID"
+    }
+    if len(record) != len(BINANCE_HEADER):
+        row.errors.append(
+            f"Sütun sayısı uyuşmuyor (beklenen {len(BINANCE_HEADER)}, gelen {len(record)})."
+        )
+
+    time_text = values.get("Time", "")
+    account = values.get("Account", "") or None
+    operation = values.get("Operation", "") or None
+    coin = (values.get("Coin", "") or "").upper() or None
+    change_text = values.get("Change", "")
+    remark_raw = values.get("Remark", "")
+
+    row.account = account[:32] if account else None
+    row.operation = operation[:120] if operation else None
+    row.coin = coin
+    if account and account not in {"Spot", "Funding"}:
+        row.warnings.append(f"Bilinmeyen hesap etiketi: {row.account}")
+
+    # Remark is sanitized immediately; raw wallet/campaign references never
+    # enter the parsed model.  A hash of Ref IDs is retained only for internal
+    # strong-reference duplicate candidates and is not exposed in the preview.
+    if remark_raw:
+        ref_match = _REF_RE.match(remark_raw)
+        if ref_match:
+            row.remark_safe = "Güvenilir referans (maskeli)"
+            row.source_ref_hash = hashlib.sha256(ref_match.group(1).encode("utf-8")).hexdigest()
+            row.identity_strength = "strong_ref_hash"
+        elif _CAMPAIGN_REF_RE.match(remark_raw):
+            row.remark_safe = "Kampanya referansı (maskeli)"
+            row.source_ref_hash = hashlib.sha256(remark_raw.encode("utf-8")).hexdigest()
+        else:
+            row.remark_safe = remark_raw[:200]
+
+    if not time_text:
+        row.errors.append("Time alanı eksik.")
+    else:
+        try:
+            row.executed_at = datetime.strptime(time_text, TIME_FORMAT)
+        except ValueError:
+            row.errors.append("Time alanı geçerli bir tarih/saat değil.")
+    if not account:
+        row.errors.append("Account alanı eksik.")
+    if not operation:
+        row.errors.append("Operation alanı eksik.")
+    if not coin:
+        row.errors.append("Coin alanı eksik.")
+    elif not _COIN_RE.fullmatch(coin):
+        row.errors.append("Coin sembolü geçersiz biçimde.")
+
+    if not change_text:
+        row.errors.append("Change alanı eksik.")
+    elif change_text.startswith(_FORMULA_PREFIXES):
+        row.errors.append("Change alanında formül benzeri hücre reddedildi.")
+    else:
+        try:
+            change = Decimal(change_text)
+        except InvalidOperation:
+            row.errors.append("Change alanı sayı olarak okunamadı.")
+        else:
+            if not change.is_finite():
+                row.errors.append("Change alanı sonlu bir sayı değil.")
+            elif change == 0:
+                row.errors.append("Change alanı sıfır olamaz.")
+            else:
+                exponent = change.as_tuple().exponent
+                if isinstance(exponent, int) and -exponent > 8:
+                    row.errors.append("Change alanı 8 ondalık sınırını aşıyor.")
+                else:
+                    row.change = change
+
+    parse_errors_present = bool(row.errors)
+    spec = _OPERATION_SPECS.get(operation or "")
+    if spec is None:
+        row.errors.append("Tanınmayan Operation türü.")
+        if parse_errors_present:
+            row.classification = "ERROR"
+            row.ledger_effect = "NONE"
+            row.status = "error"
+        else:
+            row.classification = "UNKNOWN"
+            row.ledger_effect = "UNKNOWN"
+            row.status = "unsupported"
+        return row
+    else:
+        row.operation_known = True
+        classification, ledger_effect, decision_codes = spec
+        if operation == "Thirdparty Wallet Transfer":
+            if row.change is not None and row.change > 0:
+                row.classification = "ASSET_TRANSFER_IN"
+                row.ledger_effect = "ASSET_TRANSFER_IN"
+            elif row.change is not None and row.change < 0:
+                row.classification = "ASSET_TRANSFER_OUT"
+                row.ledger_effect = "ASSET_TRANSFER_OUT"
+            else:
+                row.classification = classification
+                row.ledger_effect = ledger_effect
+        else:
+            row.classification = classification
+            row.ledger_effect = ledger_effect
+        if decision_codes:
+            row.decision_codes.extend(decision_codes)
+            row.status = "needs_user_decision"
+        elif ledger_effect == "INTERNAL_NO_LEDGER":
+            row.status = "internal_no_ledger"
+
+    if parse_errors_present:
+        row.status = "error"
+        row.classification = "ERROR"
+        row.ledger_effect = "NONE"
+        row.decision_codes = []
+    return row
+
+
+def _assign_candidate_keys(rows: list[ParsedBinanceRow]) -> None:
+    """Assign deterministic candidate keys; never claim a universal transaction ID.
+
+    Identical legitimate source rows receive distinct occurrence suffixes so
+    they are not collapsed.  File-hash/Ref-hash matches will be evaluated in
+    later stages as exact/strong signals; this key is only a content candidate.
+    """
+    occurrences: Counter[tuple[str, ...]] = Counter()
+    for row in rows:
+        parts = [
+            "binance",
+            row.executed_at.isoformat(timespec="seconds") if row.executed_at else "",
+            row.account or "",
+            row.operation or "",
+            row.coin or "",
+            format(row.change, "f") if row.change is not None else "",
+            row.source_ref_hash or row.remark_safe or "",
+        ]
+        base = tuple(parts)
+        occurrences[base] += 1
+        occurrence = occurrences[base]
+        materials = [*parts, str(occurrence)]
+        row.source_event_candidate_key = hashlib.sha256(
+            "|".join(materials).encode("utf-8")
+        ).hexdigest()
+
+
+def _timezone_hint_from_file_name(file_name: str | None) -> str:
+    if not file_name:
+        return "Belirtilmemiş (dosya adı)"
+    match = _TIMEZONE_RE.search(file_name)
+    if not match:
+        return "Belirtilmemiş (dosya adı)"
+    label = match.group(1).upper()
+    if match.group(2):
+        label = f"{label}:{match.group(2)}"
+    return f"{label} (dosya adı)"
+
+
+def _decimal_text(value: Decimal | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.normalize()
+    if normalized == 0:
+        return "0"
+    return format(normalized, "f")
+
+
+def _event_group_id(kind: str, source_rows: list[int]) -> str:
+    digest = hashlib.sha256(f"{kind}|{','.join(map(str, source_rows))}".encode()).hexdigest()
+    return f"evt-{kind.lower()}-{digest[:12]}"
+
+
+def _leg(direction: str, role: str, coin: str, quantity: Decimal) -> dict:
+    return {
+        "direction": direction,
+        "role": role,
+        "coin": coin,
+        "quantity": _decimal_text(abs(quantity)) or "0",
+    }
+
+
+def _add_decision(row: ParsedBinanceRow, code: str) -> None:
+    if row.status in {"error", "unsupported"}:
+        return
+    if code not in row.decision_codes:
+        row.decision_codes.append(code)
+    row.status = "needs_user_decision"
+
+
+def _row_decision_message(code: str) -> str:
+    return _DECISION_MESSAGES.get(code, code)
+
+
+def _pair_sells(
+    solds: list[ParsedBinanceRow],
+    revenues: list[ParsedBinanceRow],
+) -> tuple[list[tuple[ParsedBinanceRow, ParsedBinanceRow]] | None, str]:
+    """Pair same-timestamp sells and revenues using price consistency."""
+    if len(solds) != len(revenues) or not solds:
+        return None, "missing_leg"
+    if len(solds) == 1:
+        return [(solds[0], revenues[0])], "single_pair"
+    if len(solds) > 6:
+        return None, "too_many_legs"
+    valid_solds = [row for row in solds if row.change is not None and row.coin]
+    valid_revenues = [row for row in revenues if row.change is not None and row.coin]
+    if len(valid_solds) != len(solds) or len(valid_revenues) != len(revenues):
+        return None, "invalid_leg"
+    best: list[tuple[ParsedBinanceRow, ParsedBinanceRow]] | None = None
+    best_spread: Decimal | None = None
+    for permutation in itertools.permutations(valid_revenues):
+        prices: list[Decimal] = []
+        for sold, revenue in zip(valid_solds, permutation, strict=True):
+            assert sold.change is not None and revenue.change is not None
+            prices.append(abs(revenue.change) / abs(sold.change))
+        if not prices or min(prices) <= 0:
+            continue
+        spread = (max(prices) - min(prices)) / min(prices)
+        if best_spread is None or spread < best_spread:
+            best_spread = spread
+            best = list(zip(valid_solds, list(permutation), strict=True))
+    if best is None or best_spread is None:
+        return None, "invalid_price"
+    if best_spread > Decimal("0.01"):
+        return None, "price_spread_too_wide"
+    return best, "matched_by_price_invariant"
+
+
+def _pair_fees(
+    paired_sells: list[tuple[ParsedBinanceRow, ParsedBinanceRow]],
+    fees: list[ParsedBinanceRow],
+) -> tuple[list[ParsedBinanceRow | None] | None, str]:
+    if not fees:
+        return [None for _ in paired_sells], "no_fee"
+    if len(fees) != len(paired_sells):
+        return None, "fee_count_mismatch"
+    if len(fees) == 1:
+        return [fees[0]], "single_fee"
+    if len(fees) > 6:
+        return None, "too_many_fees"
+    valid_fees = [fee for fee in fees if fee.change is not None and fee.coin]
+    if len(valid_fees) != len(fees):
+        return None, "invalid_fee"
+    all_revenue_same_coin = len({revenue.coin for _, revenue in paired_sells}) == 1
+    all_fee_same_coin = len({fee.coin for fee in valid_fees}) == 1
+    if all_revenue_same_coin and all_fee_same_coin:
+        best_order: list[ParsedBinanceRow] | None = None
+        best_spread: Decimal | None = None
+        for permutation in itertools.permutations(valid_fees):
+            ratios: list[Decimal] = []
+            for (_, revenue), fee in zip(paired_sells, permutation, strict=True):
+                if revenue.change is None or fee.change is None or revenue.change == 0:
+                    continue
+                ratios.append(abs(fee.change) / abs(revenue.change))
+            if not ratios or min(ratios) <= 0:
+                continue
+            spread = (max(ratios) - min(ratios)) / min(ratios)
+            if best_spread is None or spread < best_spread:
+                best_spread = spread
+                best_order = list(permutation)
+        if best_order is not None and best_spread is not None and best_spread <= Decimal("0.01"):
+            return best_order, "matched_by_fee_ratio"
+        return None, "fee_ratio_ambiguous"
+    return None, "fee_coin_mismatch"
+
+
+def _build_trade_events(
+    rows: list[ParsedBinanceRow],
+) -> list[dict]:
+    events: list[dict] = []
+    groups: dict[tuple[str, datetime | None], list[ParsedBinanceRow]] = defaultdict(list)
+    trade_ops = {
+        "Transaction Buy",
+        "Transaction Sold",
+        "Transaction Spend",
+        "Transaction Revenue",
+        "Transaction Fee",
+    }
+    for row in rows:
+        if row.operation in trade_ops and row.status not in {"error", "unsupported"}:
+            groups[(row.account or "", row.executed_at)].append(row)
+
+    for (account, executed_at), group in sorted(
+        groups.items(), key=lambda item: (item[0][1] or datetime.min, item[0][0])
+    ):
+        buys = [r for r in group if r.operation == "Transaction Buy"]
+        spends = [r for r in group if r.operation == "Transaction Spend"]
+        solds = [r for r in group if r.operation == "Transaction Sold"]
+        revenues = [r for r in group if r.operation == "Transaction Revenue"]
+        fees = [r for r in group if r.operation == "Transaction Fee"]
+        source_rows = sorted(r.index for r in group)
+
+        if buys:
+            ambiguous = len(buys) != 1 or len(spends) != 1 or len(fees) > 1
+            if ambiguous:
+                for row in group:
+                    _add_decision(row, "trade_pairing_ambiguous")
+                events.append(
+                    _trade_event(
+                        "BUY",
+                        account,
+                        executed_at,
+                        source_rows,
+                        group,
+                        status="needs_user_decision",
+                        pairing_method="ambiguous_timestamp_group",
+                        pairing_ambiguous=True,
+                        decision_codes=["trade_pairing_ambiguous"],
+                    )
+                )
+                continue
+            buy = buys[0]
+            spend = spends[0]
+            assert buy.change is not None and spend.change is not None
+            legs = [
+                _leg("in", "base", buy.coin or "", buy.change),
+                _leg("out", "settlement", spend.coin or "", spend.change),
+            ]
+            if fees:
+                fee = fees[0]
+                assert fee.change is not None
+                legs.append(_leg("out", "fee", fee.coin or "", fee.change))
+            price = abs(spend.change) / abs(buy.change) if buy.change else None
+            events.append(
+                _trade_event(
+                    "BUY",
+                    account,
+                    executed_at,
+                    source_rows,
+                    group,
+                    status="classified",
+                    pairing_method="single_timestamp_group",
+                    pairing_ambiguous=False,
+                    legs=legs,
+                    extra={
+                        "base_coin": buy.coin,
+                        "base_quantity": _decimal_text(abs(buy.change)),
+                        "settlement_coin": spend.coin,
+                        "settlement_quantity": _decimal_text(abs(spend.change)),
+                        "fee_coin": fees[0].coin if fees else None,
+                        "fee_quantity": (
+                            _decimal_text(abs(fees[0].change)) if fees and fees[0].change else None
+                        ),
+                        "implied_settlement_per_base": _decimal_text(price),
+                        "fee_ratio_to_base": (
+                            _decimal_text(abs(fees[0].change) / abs(buy.change))
+                            if fees and fees[0].change and buy.change
+                            else None
+                        ),
+                    },
+                )
+            )
+            continue
+
+        if solds or revenues:
+            paired, pairing_method = _pair_sells(solds, revenues)
+            if paired is None:
+                for row in group:
+                    _add_decision(row, "sell_pairing_ambiguous")
+                events.append(
+                    _trade_event(
+                        "SELL",
+                        account,
+                        executed_at,
+                        source_rows,
+                        group,
+                        status="needs_user_decision",
+                        pairing_method=pairing_method,
+                        pairing_ambiguous=True,
+                        decision_codes=["sell_pairing_ambiguous"],
+                    )
+                )
+                continue
+            fee_pairs, fee_method = _pair_fees(paired, fees)
+            if fee_pairs is None:
+                for row in group:
+                    _add_decision(row, "sell_pairing_ambiguous")
+                events.append(
+                    _trade_event(
+                        "SELL",
+                        account,
+                        executed_at,
+                        source_rows,
+                        group,
+                        status="needs_user_decision",
+                        pairing_method=f"{pairing_method};{fee_method}",
+                        pairing_ambiguous=True,
+                        decision_codes=["sell_pairing_ambiguous"],
+                    )
+                )
+                continue
+            for (sold, revenue), fee in zip(paired, fee_pairs, strict=True):
+                assert sold.change is not None and revenue.change is not None
+                legs = [
+                    _leg("out", "base", sold.coin or "", sold.change),
+                    _leg("in", "settlement", revenue.coin or "", revenue.change),
+                ]
+                if fee is not None and fee.change is not None:
+                    legs.append(_leg("out", "fee", fee.coin or "", fee.change))
+                price = abs(revenue.change) / abs(sold.change) if sold.change else None
+                pair_rows = [sold.index, revenue.index]
+                if fee is not None:
+                    pair_rows.append(fee.index)
+                pair_rows.sort()
+                referral_rows = sorted(
+                    r.index
+                    for r in rows
+                    if r.operation == "Referral Commission"
+                    and r.executed_at == executed_at
+                    and r.account == account
+                )
+                events.append(
+                    _trade_event(
+                        "SELL",
+                        account,
+                        executed_at,
+                        pair_rows,
+                        [sold, revenue, *([fee] if fee else [])],
+                        status="classified",
+                        pairing_method=(
+                            f"{pairing_method};{fee_method}"
+                            if len(paired) > 1
+                            else "single_timestamp_group"
+                        ),
+                        pairing_ambiguous=False,
+                        legs=legs,
+                        extra={
+                            "base_coin": sold.coin,
+                            "base_quantity": _decimal_text(abs(sold.change)),
+                            "settlement_coin": revenue.coin,
+                            "settlement_quantity": _decimal_text(abs(revenue.change)),
+                            "fee_coin": fee.coin if fee else None,
+                            "fee_quantity": (
+                                _decimal_text(abs(fee.change)) if fee and fee.change else None
+                            ),
+                            "implied_settlement_per_base": _decimal_text(price),
+                            "related_reward_rows": referral_rows,
+                        },
+                    )
+                )
+            continue
+
+        # Remaining standalone trade-leg rows (e.g. orphan Fee/Spend/Revenue)
+        if spends or revenues or fees:
+            for row in group:
+                _add_decision(row, "trade_pairing_ambiguous")
+            events.append(
+                _trade_event(
+                    "TRADE_GROUP",
+                    account,
+                    executed_at,
+                    source_rows,
+                    group,
+                    status="needs_user_decision",
+                    pairing_method="orphan_trade_leg",
+                    pairing_ambiguous=True,
+                    decision_codes=["trade_pairing_ambiguous"],
+                )
+            )
+    return events
+
+
+def _trade_event(
+    kind: str,
+    account: str,
+    executed_at: datetime | None,
+    source_rows: list[int],
+    rows: list[ParsedBinanceRow],
+    *,
+    status: str,
+    pairing_method: str,
+    pairing_ambiguous: bool,
+    legs: list[dict] | None = None,
+    decision_codes: list[str] | None = None,
+    extra: dict | None = None,
+) -> dict:
+    group_id = _event_group_id(kind, source_rows)
+    for row in rows:
+        if row.event_group_id is None:
+            row.event_group_id = group_id
+    event = {
+        "event_group_id": group_id,
+        "kind": kind,
+        "status": status,
+        "executed_at": executed_at.isoformat() if executed_at else None,
+        "executed_at_end": None,
+        "account": account or None,
+        "source_rows": source_rows,
+        "legs": legs
+        or [
+            _leg(
+                "in" if (row.change or Decimal(0)) > 0 else "out",
+                "unknown",
+                row.coin or "",
+                row.change or Decimal(0),
+            )
+            for row in rows
+            if row.coin and row.change is not None
+        ],
+        "pairing": {
+            "method": pairing_method,
+            "ambiguous": pairing_ambiguous,
+        },
+        "decision_codes": decision_codes or [],
+        "warnings": sorted({warning for row in rows for warning in row.warnings}),
+    }
+    if extra:
+        event.update(extra)
+    return event
+
+
+def _build_swap_events(rows: list[ParsedBinanceRow]) -> tuple[list[dict], list[dict]]:
+    events: list[dict] = []
+    pairing_notes: list[dict] = []
+    small_assets = [
+        r
+        for r in rows
+        if r.operation == "Small Assets Exchange BNB" and r.status not in {"error", "unsupported"}
+    ]
+    by_remark: dict[tuple[str, datetime | None, str], list[ParsedBinanceRow]] = defaultdict(list)
+    for row in small_assets:
+        by_remark[(row.account or "", row.executed_at, row.remark_safe or "")].append(row)
+    for (account, executed_at, remark), group in sorted(
+        by_remark.items(), key=lambda item: (item[0][1] or datetime.min, item[0][2])
+    ):
+        negatives = [r for r in group if r.change is not None and r.change < 0]
+        positives = [r for r in group if r.change is not None and r.change > 0]
+        source_rows = sorted(r.index for r in group)
+        if len(negatives) == 1 and len(positives) == 1:
+            out_row, in_row = negatives[0], positives[0]
+            assert out_row.change is not None and in_row.change is not None
+            group_id = _event_group_id("SWAP", source_rows)
+            for row in group:
+                row.event_group_id = group_id
+            events.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "SWAP",
+                    "status": "classified",
+                    "executed_at": executed_at.isoformat() if executed_at else None,
+                    "executed_at_end": None,
+                    "account": account or None,
+                    "source_rows": source_rows,
+                    "legs": [
+                        _leg("out", "swap_out", out_row.coin or "", out_row.change),
+                        _leg("in", "swap_in", in_row.coin or "", in_row.change),
+                    ],
+                    "pairing": {"method": "remark_pair", "ambiguous": False},
+                    "decision_codes": [],
+                    "warnings": [],
+                    "remark_safe": remark or None,
+                    "valuation_note": (
+                        "Dönüşüm oranı dosyada fiyat olarak yok; Aşama 2'de doğrulanmış "
+                        "fiyat veya kullanıcı değerlemesi gerekir."
+                    ),
+                }
+            )
+            pairing_notes.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "SWAP",
+                    "method": "remark_pair",
+                    "ambiguous": False,
+                    "source_rows": source_rows,
+                    "note": "Small Assets Exchange: Remark ile deterministik eşleşme.",
+                }
+            )
+        else:
+            for row in group:
+                _add_decision(row, "convert_pairing_ambiguous")
+            group_id = _event_group_id("SWAP", source_rows)
+            for row in group:
+                row.event_group_id = group_id
+            events.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "SWAP",
+                    "status": "needs_user_decision",
+                    "executed_at": executed_at.isoformat() if executed_at else None,
+                    "executed_at_end": None,
+                    "account": account or None,
+                    "source_rows": source_rows,
+                    "legs": [
+                        _leg(
+                            "in" if (r.change or 0) > 0 else "out",
+                            "swap_in" if (r.change or 0) > 0 else "swap_out",
+                            r.coin or "",
+                            r.change or Decimal(0),
+                        )
+                        for r in group
+                        if r.coin and r.change is not None
+                    ],
+                    "pairing": {"method": "remark_pair", "ambiguous": True},
+                    "decision_codes": ["convert_pairing_ambiguous"],
+                    "warnings": [],
+                    "remark_safe": remark or None,
+                }
+            )
+            pairing_notes.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "SWAP",
+                    "method": "remark_pair",
+                    "ambiguous": True,
+                    "source_rows": source_rows,
+                    "note": "Small Assets Exchange: aynı Remark grubunda çoklu/eksik bacak.",
+                }
+            )
+
+    converts = [
+        r
+        for r in rows
+        if r.operation == "Binance Convert" and r.status not in {"error", "unsupported"}
+    ]
+    converts.sort(key=lambda r: (r.account or "", r.executed_at or datetime.min, r.index))
+    clusters: list[list[ParsedBinanceRow]] = []
+    for row in converts:
+        if not clusters:
+            clusters.append([row])
+            continue
+        current = clusters[-1]
+        prev = current[-1]
+        same_account = (row.account or "") == (prev.account or "")
+        close_in_time = (
+            row.executed_at is not None
+            and prev.executed_at is not None
+            and abs((row.executed_at - prev.executed_at).total_seconds()) <= 5
+        )
+        if same_account and close_in_time:
+            current.append(row)
+        else:
+            clusters.append([row])
+
+    for cluster in clusters:
+        negatives = [r for r in cluster if r.change is not None and r.change < 0]
+        positives = [r for r in cluster if r.change is not None and r.change > 0]
+        source_rows = sorted(r.index for r in cluster)
+        account = cluster[0].account
+        start = cluster[0].executed_at
+        end = cluster[-1].executed_at
+        group_id = _event_group_id("SWAP", source_rows)
+        for row in cluster:
+            row.event_group_id = group_id
+        if len(negatives) == 1 and len(positives) == 1:
+            out_row, in_row = negatives[0], positives[0]
+            assert out_row.change is not None and in_row.change is not None
+            code = "convert_valuation_not_1to1"
+            for row in cluster:
+                _add_decision(row, code)
+            events.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "SWAP",
+                    "status": "needs_user_decision",
+                    "executed_at": start.isoformat() if start else None,
+                    "executed_at_end": end.isoformat() if end else None,
+                    "account": account or None,
+                    "source_rows": source_rows,
+                    "legs": [
+                        _leg("out", "swap_out", out_row.coin or "", out_row.change),
+                        _leg("in", "swap_in", in_row.coin or "", in_row.change),
+                    ],
+                    "pairing": {"method": "single_convert_cluster", "ambiguous": False},
+                    "decision_codes": [code],
+                    "warnings": [],
+                    "valuation_note": (
+                        "Tek bacak çifti belirgin; ancak değerleme 1:1 varsayılmaz, "
+                        "kullanıcı/doğrulanmış fiyat kararı gerekir."
+                    ),
+                }
+            )
+            pairing_notes.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "SWAP",
+                    "method": "single_convert_cluster",
+                    "ambiguous": False,
+                    "source_rows": source_rows,
+                    "note": (
+                        "Tek kaynak/hedef bacağı var; eşleştirme belirgin, "
+                        "değerleme kararı gerekli."
+                    ),
+                }
+            )
+        elif len(negatives) >= 1 and len(positives) >= 1:
+            code = "convert_pairing_ambiguous"
+            for row in cluster:
+                _add_decision(row, code)
+            events.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "SWAP",
+                    "status": "needs_user_decision",
+                    "executed_at": start.isoformat() if start else None,
+                    "executed_at_end": end.isoformat() if end else None,
+                    "account": account or None,
+                    "source_rows": source_rows,
+                    "legs": [
+                        _leg(
+                            "in" if (r.change or 0) > 0 else "out",
+                            "swap_in" if (r.change or 0) > 0 else "swap_out",
+                            r.coin or "",
+                            r.change or Decimal(0),
+                        )
+                        for r in cluster
+                        if r.coin and r.change is not None
+                    ],
+                    "pairing": {"method": "multi_leg_convert_cluster", "ambiguous": True},
+                    "decision_codes": [code],
+                    "warnings": [],
+                    "valuation_note": (
+                        "Aynı kümede birden fazla kaynak/hedef bacağı var; dosyada eşleştirme "
+                        "anahtarı yok, kullanıcı eşleştirmesi gerekir."
+                    ),
+                }
+            )
+            pairing_notes.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "SWAP",
+                    "method": "multi_leg_convert_cluster",
+                    "ambiguous": True,
+                    "source_rows": source_rows,
+                    "note": (
+                        "Binance Convert: çoklu kaynak/hedef bacakları aynı saniyelerde; "
+                        "eşleştirme kullanıcı kararı gerektirir."
+                    ),
+                }
+            )
+        else:
+            code = "convert_incomplete_group"
+            for row in cluster:
+                _add_decision(row, code)
+            events.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "SWAP",
+                    "status": "needs_user_decision",
+                    "executed_at": start.isoformat() if start else None,
+                    "executed_at_end": end.isoformat() if end else None,
+                    "account": account or None,
+                    "source_rows": source_rows,
+                    "legs": [
+                        _leg(
+                            "in" if (r.change or 0) > 0 else "out",
+                            "unknown",
+                            r.coin or "",
+                            r.change or Decimal(0),
+                        )
+                        for r in cluster
+                        if r.coin and r.change is not None
+                    ],
+                    "pairing": {"method": "incomplete_convert_cluster", "ambiguous": True},
+                    "decision_codes": [code],
+                    "warnings": [],
+                }
+            )
+            pairing_notes.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "SWAP",
+                    "method": "incomplete_convert_cluster",
+                    "ambiguous": True,
+                    "source_rows": source_rows,
+                    "note": "Binance Convert tek taraflı/eksik; kullanıcı kararı gerekir.",
+                }
+            )
+    return events, pairing_notes
+
+
+def _build_migration_events(rows: list[ParsedBinanceRow]) -> tuple[list[dict], list[dict]]:
+    events: list[dict] = []
+    pairing_notes: list[dict] = []
+    recoveries = sorted(
+        [r for r in rows if r.classification == "TOKEN_MIGRATION_OUT"],
+        key=lambda r: (r.executed_at or datetime.min, r.index),
+    )
+    distributions = sorted(
+        [r for r in rows if r.classification == "TOKEN_MIGRATION_IN"],
+        key=lambda r: (r.executed_at or datetime.min, r.index),
+    )
+    used: set[int] = set()
+    for recovery in recoveries:
+        candidate = next(
+            (
+                row
+                for row in distributions
+                if row.index not in used
+                and row.executed_at is not None
+                and recovery.executed_at is not None
+                and row.executed_at >= recovery.executed_at
+            ),
+            None,
+        )
+        if candidate is None:
+            candidate = next((row for row in distributions if row.index not in used), None)
+        if candidate is None:
+            source_rows = [recovery.index]
+            group_id = _event_group_id("TOKEN_MIGRATION", source_rows)
+            recovery.event_group_id = group_id
+            events.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "TOKEN_MIGRATION",
+                    "status": "needs_user_decision",
+                    "executed_at": recovery.executed_at.isoformat()
+                    if recovery.executed_at
+                    else None,
+                    "executed_at_end": None,
+                    "account": recovery.account,
+                    "source_rows": source_rows,
+                    "legs": [
+                        _leg(
+                            "out",
+                            "migration_out",
+                            recovery.coin or "",
+                            recovery.change or Decimal(0),
+                        )
+                    ],
+                    "pairing": {"method": "unpaired", "ambiguous": True},
+                    "decision_codes": ["token_migration_confirmation_required"],
+                    "warnings": ["Eşleşen Token Swap dağıtımı bulunamadı."],
+                }
+            )
+            pairing_notes.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "TOKEN_MIGRATION",
+                    "method": "unpaired",
+                    "ambiguous": True,
+                    "source_rows": source_rows,
+                    "note": "Asset Recovery için eşleşen dağıtım yok.",
+                }
+            )
+            continue
+        used.add(candidate.index)
+        source_rows = sorted([recovery.index, candidate.index])
+        group_id = _event_group_id("TOKEN_MIGRATION", source_rows)
+        recovery.event_group_id = group_id
+        candidate.event_group_id = group_id
+        events.append(
+            {
+                "event_group_id": group_id,
+                "kind": "TOKEN_MIGRATION",
+                "status": "needs_user_decision",
+                "executed_at": recovery.executed_at.isoformat() if recovery.executed_at else None,
+                "executed_at_end": candidate.executed_at.isoformat()
+                if candidate.executed_at
+                else None,
+                "account": recovery.account or candidate.account,
+                "source_rows": source_rows,
+                "legs": [
+                    _leg(
+                        "out",
+                        "migration_out",
+                        recovery.coin or "",
+                        recovery.change or Decimal(0),
+                    ),
+                    _leg(
+                        "in",
+                        "migration_in",
+                        candidate.coin or "",
+                        candidate.change or Decimal(0),
+                    ),
+                ],
+                "pairing": {"method": "chronological_proposal", "ambiguous": False},
+                "decision_codes": ["token_migration_confirmation_required"],
+                "warnings": [
+                    "Token migration eşleşmesi öneridir; kullanıcı onayı olmadan aktarılmaz."
+                ],
+            }
+        )
+        pairing_notes.append(
+            {
+                "event_group_id": group_id,
+                "kind": "TOKEN_MIGRATION",
+                "method": "chronological_proposal",
+                "ambiguous": False,
+                "source_rows": source_rows,
+                "note": f"Öneri: {recovery.coin} → {candidate.coin}; kullanıcı onayı gerekli.",
+            }
+        )
+    for row in distributions:
+        if row.index in used:
+            continue
+        source_rows = [row.index]
+        group_id = _event_group_id("TOKEN_MIGRATION", source_rows)
+        row.event_group_id = group_id
+        events.append(
+            {
+                "event_group_id": group_id,
+                "kind": "TOKEN_MIGRATION",
+                "status": "needs_user_decision",
+                "executed_at": row.executed_at.isoformat() if row.executed_at else None,
+                "executed_at_end": None,
+                "account": row.account,
+                "source_rows": source_rows,
+                "legs": [
+                    _leg(
+                        "in",
+                        "migration_in",
+                        row.coin or "",
+                        row.change or Decimal(0),
+                    )
+                ],
+                "pairing": {"method": "unpaired", "ambiguous": True},
+                "decision_codes": ["token_migration_confirmation_required"],
+                "warnings": ["Eşleşen Asset Recovery kaydı bulunamadı."],
+            }
+        )
+        pairing_notes.append(
+            {
+                "event_group_id": group_id,
+                "kind": "TOKEN_MIGRATION",
+                "method": "unpaired",
+                "ambiguous": True,
+                "source_rows": source_rows,
+                "note": "Token Swap dağıtımı için eşleşen Asset Recovery yok.",
+            }
+        )
+    return events, pairing_notes
+
+
+def _build_transfer_and_internal_events(rows: list[ParsedBinanceRow]) -> list[dict]:
+    events: list[dict] = []
+    for row in rows:
+        if row.operation == "Thirdparty Wallet Transfer" and row.status not in {
+            "error",
+            "unsupported",
+        }:
+            source_rows = [row.index]
+            group_id = _event_group_id("ASSET_TRANSFER", source_rows)
+            row.event_group_id = group_id
+            assert row.change is not None
+            direction = "in" if row.change > 0 else "out"
+            events.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "ASSET_TRANSFER",
+                    "status": "needs_user_decision",
+                    "executed_at": row.executed_at.isoformat() if row.executed_at else None,
+                    "executed_at_end": None,
+                    "account": row.account,
+                    "source_rows": source_rows,
+                    "legs": [
+                        _leg(
+                            direction,
+                            "transfer_in" if direction == "in" else "transfer_out",
+                            row.coin or "",
+                            row.change,
+                        )
+                    ],
+                    "pairing": {"method": "single_source_row", "ambiguous": False},
+                    "decision_codes": ["transfer_counterparty_decision_required"],
+                    "warnings": [
+                        "Thirdparty transfer alım/satım sayılmaz; karşı taraf/IBKR eşleşmesi "
+                        "ve maliyet tabanı kullanıcı onayı gerektirir."
+                    ],
+                    "identity_strength": row.identity_strength,
+                }
+            )
+        elif row.operation == "Dual Savings Settlement" and row.status not in {
+            "error",
+            "unsupported",
+        }:
+            source_rows = [row.index]
+            group_id = _event_group_id("UNCERTAIN_REWARD", source_rows)
+            row.event_group_id = group_id
+            events.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "UNCERTAIN_REWARD",
+                    "status": "needs_user_decision",
+                    "executed_at": row.executed_at.isoformat() if row.executed_at else None,
+                    "executed_at_end": None,
+                    "account": row.account,
+                    "source_rows": source_rows,
+                    "legs": [
+                        _leg(
+                            "in",
+                            "reward",
+                            row.coin or "",
+                            row.change or Decimal(0),
+                        )
+                    ],
+                    "pairing": {"method": "single_source_row", "ambiguous": False},
+                    "decision_codes": ["dual_savings_confirmation_required"],
+                    "warnings": [],
+                }
+            )
+
+    spot_funding = [
+        r
+        for r in rows
+        if r.operation == "Transfer Between Spot and Funding"
+        and r.status not in {"error", "unsupported"}
+    ]
+    by_time: dict[tuple[datetime | None, str], list[ParsedBinanceRow]] = defaultdict(list)
+    for row in spot_funding:
+        by_time[(row.executed_at, row.coin or "")].append(row)
+    for (executed_at, coin), group in sorted(
+        by_time.items(), key=lambda item: (item[0][0] or datetime.min, item[0][1])
+    ):
+        source_rows = sorted(r.index for r in group)
+        accounts = {r.account for r in group}
+        valid_pair = (
+            len(group) == 2
+            and accounts == {"Spot", "Funding"}
+            and all(r.change is not None for r in group)
+            and sum((r.change or Decimal(0)) for r in group) == 0
+        )
+        if valid_pair:
+            group_id = _event_group_id("INTERNAL_TRANSFER", source_rows)
+            for row in group:
+                row.event_group_id = group_id
+            events.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "INTERNAL_TRANSFER",
+                    "status": "internal_no_ledger",
+                    "executed_at": executed_at.isoformat() if executed_at else None,
+                    "executed_at_end": None,
+                    "account": "Spot ↔ Funding",
+                    "source_rows": source_rows,
+                    "legs": [
+                        _leg(
+                            "in" if (r.change or 0) > 0 else "out",
+                            "internal_transfer",
+                            coin,
+                            r.change or Decimal(0),
+                        )
+                        for r in group
+                    ],
+                    "pairing": {"method": "same_timestamp_opposite_account", "ambiguous": False},
+                    "decision_codes": [],
+                    "warnings": [
+                        "Tek Binance portföy hesabında Spot↔Funding iç transfer olarak "
+                        "ledger dışı bırakıldı (net etki sıfır)."
+                    ],
+                }
+            )
+        else:
+            for row in group:
+                _add_decision(row, "spot_funding_pairing_ambiguous")
+            group_id = _event_group_id("INTERNAL_TRANSFER", source_rows)
+            for row in group:
+                row.event_group_id = group_id
+            events.append(
+                {
+                    "event_group_id": group_id,
+                    "kind": "INTERNAL_TRANSFER",
+                    "status": "needs_user_decision",
+                    "executed_at": executed_at.isoformat() if executed_at else None,
+                    "executed_at_end": None,
+                    "account": "Spot/Funding",
+                    "source_rows": source_rows,
+                    "legs": [
+                        _leg(
+                            "in" if (r.change or 0) > 0 else "out",
+                            "internal_transfer",
+                            coin,
+                            r.change or Decimal(0),
+                        )
+                        for r in group
+                    ],
+                    "pairing": {"method": "spot_funding_pair", "ambiguous": True},
+                    "decision_codes": ["spot_funding_pairing_ambiguous"],
+                    "warnings": [],
+                }
+            )
+    return events
+
+
+def _build_coin_reconciliation(rows: list[ParsedBinanceRow]) -> list[dict]:
+    stats: dict[str, dict] = {}
+    by_coin: dict[str, list[ParsedBinanceRow]] = defaultdict(list)
+    for row in rows:
+        if not row.coin:
+            continue
+        by_coin[row.coin].append(row)
+    for coin, coin_rows in sorted(by_coin.items()):
+        raw_net = sum((r.change for r in coin_rows if r.change is not None), Decimal(0))
+        included_rows = [
+            r
+            for r in coin_rows
+            if r.ledger_effect != "INTERNAL_NO_LEDGER" and r.status not in {"error", "unsupported"}
+        ]
+        ledger_net = sum((r.change for r in included_rows if r.change is not None), Decimal(0))
+        raw_min, raw_first = _min_chronological_balance(coin_rows)
+        ledger_min, ledger_first = _min_chronological_balance(included_rows)
+        raw_required = raw_min < 0
+        ledger_required = ledger_min < 0
+        if ledger_required:
+            note = "Kronolojik ledger simülasyonunda negatif bakiye; açılış bakiyesi gerekli."
+        elif raw_required:
+            note = (
+                "Ham CSV'de kronolojik negatif bakiye yalnız iç transfer/eksik geçmiş kaynaklı; "
+                "açılış bakiyesi ve kaynak geçmişi kontrol edilmeli."
+            )
+        elif raw_net == 0 and ledger_net == 0:
+            note = "Net sıfır; açılış bakiyesi ihtiyacı ledger simülasyonunda yok."
+        elif ledger_net > 0:
+            note = "Net pozitif; açılış bakiyesi ihtiyacı ledger simülasyonunda yok."
+        else:
+            note = "Net negatif; ledger simülasyonunda negatif bakiye var."
+        stats[coin] = {
+            "coin": coin,
+            "row_count": len(coin_rows),
+            "positive_rows": sum(1 for r in coin_rows if (r.change or 0) > 0),
+            "negative_rows": sum(1 for r in coin_rows if (r.change or 0) < 0),
+            "raw_net_quantity": _decimal_text(raw_net) or "0",
+            "raw_net_direction": (
+                "positive" if raw_net > 0 else "negative" if raw_net < 0 else "zero"
+            ),
+            "ledger_net_quantity": _decimal_text(ledger_net) or "0",
+            "ledger_net_direction": (
+                "positive" if ledger_net > 0 else "negative" if ledger_net < 0 else "zero"
+            ),
+            "opening_balance_required": raw_required or ledger_required,
+            "minimum_opening_quantity": _decimal_text(-ledger_min) if ledger_min < 0 else "0",
+            "raw_minimum_opening_quantity": _decimal_text(-raw_min) if raw_min < 0 else "0",
+            "raw_opening_balance_required": raw_required,
+            "ledger_opening_balance_required": ledger_required,
+            "first_negative_at": ledger_first.isoformat() if ledger_first else None,
+            "first_raw_negative_at": raw_first.isoformat() if raw_first else None,
+            "note": note,
+        }
+    return [stats[coin] for coin in sorted(stats)]
+
+
+def _min_chronological_balance(
+    rows: list[ParsedBinanceRow],
+) -> tuple[Decimal, datetime | None]:
+    ordered = sorted(
+        (r for r in rows if r.change is not None),
+        key=lambda r: (r.executed_at or datetime.min, r.index),
+    )
+    balance = Decimal(0)
+    minimum = Decimal(0)
+    first_at: datetime | None = None
+    for row in ordered:
+        assert row.change is not None
+        balance += row.change
+        if balance < minimum:
+            minimum = balance
+            first_at = row.executed_at
+    return minimum, first_at
+
+
+def _mark_within_file_duplicate_candidates(rows: list[ParsedBinanceRow]) -> None:
+    groups: dict[tuple, list[ParsedBinanceRow]] = defaultdict(list)
+    for row in rows:
+        signature = (
+            row.executed_at,
+            row.account,
+            row.operation,
+            row.coin,
+            row.change,
+            row.source_ref_hash or row.remark_safe,
+        )
+        groups[signature].append(row)
+    for group in groups.values():
+        if len(group) <= 1:
+            continue
+        for row in group:
+            row.duplicate_kind = (
+                "strong_ref_candidate"
+                if row.identity_strength == "strong_ref_hash"
+                else "content_candidate"
+            )
+
+
+def build_binance_preview(
+    parsed: ParsedBinanceFile,
+    *,
+    file_name: str | None = None,
+) -> dict:
+    """Build a read-only preview dict; no DB, network or provider access."""
+    rows = parsed.rows
+    _mark_within_file_duplicate_candidates(rows)
+    trade_events = _build_trade_events(rows)
+    swap_events, swap_pairing_notes = _build_swap_events(rows)
+    migration_events, migration_pairing_notes = _build_migration_events(rows)
+    other_events = _build_transfer_and_internal_events(rows)
+    events = [
+        *trade_events,
+        *swap_events,
+        *migration_events,
+        *other_events,
+    ]
+    events.sort(
+        key=lambda event: (
+            event.get("executed_at") or "",
+            event["event_group_id"],
+        )
+    )
+    pairing_notes = [*swap_pairing_notes, *migration_pairing_notes]
+    for event in [*trade_events, *other_events]:
+        if len(event.get("source_rows", [])) > 1 and event["kind"] in {"BUY", "SELL"}:
+            pairing_notes.append(
+                {
+                    "event_group_id": event["event_group_id"],
+                    "kind": event["kind"],
+                    "method": event["pairing"]["method"],
+                    "ambiguous": bool(event["pairing"]["ambiguous"]),
+                    "source_rows": event["source_rows"],
+                    "note": "Aynı timestamp trade grubu "
+                    + (
+                        "belirsiz."
+                        if event["pairing"]["ambiguous"]
+                        else "fiyat/tutar tutarlılığıyla eşleşti."
+                    ),
+                }
+            )
+    pairing_notes.sort(key=lambda item: item["source_rows"][0] if item["source_rows"] else 0)
+
+    classification_counts = Counter(row.classification for row in rows)
+    status_counts = Counter(row.status for row in rows)
+    operation_groups: dict[str, list[ParsedBinanceRow]] = defaultdict(list)
+    for row in rows:
+        operation_groups[row.operation or "(eksik)"].append(row)
+    operation_counts = []
+    for operation, group in sorted(
+        operation_groups.items(), key=lambda item: (-len(item[1]), item[0])
+    ):
+        operation_counts.append(
+            {
+                "operation": operation,
+                "count": len(group),
+                "classification": sorted({r.classification for r in group}),
+                "status_counts": dict(sorted(Counter(r.status for r in group).items())),
+                "decision_required_count": sum(1 for r in group if r.requires_user_decision),
+                "coin_count": len({r.coin for r in group if r.coin}),
+            }
+        )
+
+    coin_reconciliation = _build_coin_reconciliation(rows)
+    decision_items = _build_decision_items(rows, events)
+
+    raw_negative = [
+        item["coin"] for item in coin_reconciliation if item["raw_net_direction"] == "negative"
+    ]
+    raw_zero = [item["coin"] for item in coin_reconciliation if item["raw_net_direction"] == "zero"]
+    raw_positive = [
+        item["coin"] for item in coin_reconciliation if item["raw_net_direction"] == "positive"
+    ]
+    opening_required = [
+        item["coin"] for item in coin_reconciliation if item["opening_balance_required"]
+    ]
+    timezone_hint = _timezone_hint_from_file_name(file_name)
+    file_warnings: list[str] = list(parsed.file_warnings)
+    file_warnings.append(
+        "Timezone: kaynak duvar saati korunuyor; dosya adındaki UTC+3 bilgisi yalnız "
+        "bilgi amaçlı gösteriliyor, UTC dönüşümü açık kullanıcı onayı gerektirir."
+    )
+    file_warnings.append(
+        "Binance CSV'de benzersiz işlem kimliği yoktur. Dosya hash'i aynıysa kesin duplicate; "
+        "Ref hash'i güvenilir olabilir; diğer eşleşmeler yalnız duplicate adayıdır ve "
+        "otomatik silinmez/birleştirilmez."
+    )
+    file_warnings.append(
+        "Bu aşama salt okunur önizlemedir; Binance commit/ledger yazımı kapalıdır."
+    )
+    reconciliation_warnings = [
+        f"Ham CSV net dağılımı: {len(raw_negative)} net-negatif coin, "
+        f"{len(raw_zero)} net-sıfır coin, {len(raw_positive)} net-pozitif coin.",
+        f"Açılış bakiyesi gerektiren coin sayısı: {len(opening_required)} "
+        f"({', '.join(opening_required) if opening_required else 'yok'}).",
+        "Simple Earn subscription/redemption ve Spot↔Funding satırları toplam portföy "
+        "iç hareketi olarak ledger dışı bırakıldı; gelir/gider sayılmadı.",
+        "Belirsiz Convert, token migration, Dual Savings Settlement ve Thirdparty Wallet "
+        "Transfer olayları kullanıcı kararı gerektiriyor.",
+    ]
+
+    binance_summary = {
+        "total_rows": len(rows),
+        "blank_rows": parsed.blank_rows,
+        "operation_count": len(operation_groups),
+        "coin_count": len(coin_reconciliation),
+        "classified": status_counts.get("classified", 0),
+        "needs_user_decision": status_counts.get("needs_user_decision", 0),
+        "internal_no_ledger": status_counts.get("internal_no_ledger", 0),
+        "unsupported": status_counts.get("unsupported", 0),
+        "error": status_counts.get("error", 0),
+        "strong_ref_rows": sum(1 for row in rows if row.identity_strength == "strong_ref_hash"),
+        "duplicate_candidate_rows": sum(1 for row in rows if row.duplicate_kind),
+        "event_count": len(events),
+        "decision_item_count": len(decision_items),
+        "raw_net_negative_coins": len(raw_negative),
+        "raw_net_zero_coins": len(raw_zero),
+        "raw_net_positive_coins": len(raw_positive),
+        "opening_balance_required_coins": len(opening_required),
+        "classified_events": sum(1 for e in events if e["status"] == "classified"),
+    }
+    # Top-level summary keeps existing IBKR-compatible keys and adds Binance
+    # row/event counters; classification row counts sum to total rows.
+    summary = {
+        "total": len(rows),
+        "buy": classification_counts.get("BUY", 0),
+        "sell": classification_counts.get("SELL", 0),
+        "swap": classification_counts.get("SWAP", 0),
+        "swap_events": event_count(events, "SWAP"),
+        "reward": classification_counts.get("REWARD", 0),
+        "trade_leg": sum(
+            classification_counts.get(key, 0)
+            for key in ("TRADE_SPEND", "TRADE_REVENUE", "TRADE_FEE")
+        ),
+        "asset_transfer_in": classification_counts.get("ASSET_TRANSFER_IN", 0),
+        "asset_transfer_out": classification_counts.get("ASSET_TRANSFER_OUT", 0),
+        "internal_no_ledger": status_counts.get("internal_no_ledger", 0),
+        "token_migration": sum(
+            classification_counts.get(key, 0)
+            for key in ("TOKEN_MIGRATION_IN", "TOKEN_MIGRATION_OUT")
+        ),
+        "needs_user_decision": status_counts.get("needs_user_decision", 0),
+        "classified": status_counts.get("classified", 0),
+        "error": status_counts.get("error", 0),
+        "unsupported": status_counts.get("unsupported", 0),
+        "duplicate_possible": binance_summary["duplicate_candidate_rows"],
+    }
+
+    legacy_rows = [_row_to_preview(row) for row in rows]
+    binance_preview = {
+        "broker": "Binance",
+        "format_type": BINANCE_FORMAT_TYPE,
+        "encoding": parsed.encoding,
+        "delimiter": parsed.delimiter,
+        "header": [column for column in parsed.header if column != "User ID"],
+        "source_timezone_hint": timezone_hint,
+        "timezone_applied": False,
+        "timezone_confirmation_required": True,
+        "timezone_note": (
+            "Varsayılan duvar saati korunur; UTC+3 bilgisi dosya adından gelir. "
+            "UTC dönüşümü yalnız açık kullanıcı onayıyla commit aşamasında uygulanabilir."
+        ),
+        "stage1_read_only": True,
+        "commit_enabled": False,
+        "summary": binance_summary,
+        "classification_counts": dict(sorted(classification_counts.items())),
+        "status_counts": dict(sorted(status_counts.items())),
+        "operation_counts": operation_counts,
+        "coin_reconciliation": coin_reconciliation,
+        "events": events,
+        "decision_items": decision_items,
+        "pairing_notes": pairing_notes,
+        "duplicate_policy": [
+            (
+                "Aynı dosya hash'i (ileride batch tablosuyla) kesin duplicate sinyali "
+                "olarak kabul edilebilir."
+            ),
+            (
+                "Ref hash'i güvenilir kimlik varsa güçlü eşleşme adayıdır; yine de "
+                "kullanıcı onayı olmadan silinmez."
+            ),
+            (
+                "Diğer satır eşleşmeleri yalnız duplicate adayıdır; "
+                "source_event_candidate_key evrensel işlem kimliği değildir."
+            ),
+            (
+                "Bu aşamada veritabanı okuma/yazma yapılmaz; duplicate kontrolü yalnız "
+                "dosya içi içerik adaylarıdır."
+            ),
+        ],
+    }
+    return {
+        "broker": "Binance",
+        "format_type": BINANCE_FORMAT_TYPE,
+        "base_currency": "USD",
+        "summary": summary,
+        "currencies": [],
+        "rows": legacy_rows,
+        "estimated_positions": [],
+        "estimated_cash_by_currency": {},
+        "cash_ending_by_currency": {},
+        "open_positions": [],
+        "instrument_info": [],
+        "reconciliation_warnings": reconciliation_warnings,
+        "file_warnings": file_warnings,
+        "binance": binance_preview,
+    }
+
+
+def event_count(events: list[dict], kind: str) -> int:
+    return sum(1 for event in events if event["kind"] == kind)
+
+
+def _build_decision_items(rows: list[ParsedBinanceRow], events: list[dict]) -> list[dict]:
+    items: list[dict] = []
+    seen_event_groups: set[str] = set()
+    rows_by_index = {row.index: row for row in rows}
+    for event in events:
+        codes = event.get("decision_codes") or []
+        if event["status"] != "needs_user_decision" and not codes:
+            continue
+        if not codes:
+            codes = sorted(
+                {
+                    code
+                    for index in event["source_rows"]
+                    for code in rows_by_index[index].decision_codes
+                }
+            )
+        for code in codes:
+            items.append(
+                {
+                    "decision_code": code,
+                    "kind": event["kind"],
+                    "event_group_id": event["event_group_id"],
+                    "source_rows": event["source_rows"],
+                    "coins": sorted(
+                        {
+                            rows_by_index[index].coin or ""
+                            for index in event["source_rows"]
+                            if rows_by_index[index].coin
+                        }
+                    ),
+                    "executed_at": event.get("executed_at"),
+                    "message": _row_decision_message(code),
+                }
+            )
+        seen_event_groups.add(event["event_group_id"])
+    for row in rows:
+        if not row.requires_user_decision:
+            continue
+        if row.event_group_id and row.event_group_id in seen_event_groups:
+            continue
+        for code in row.decision_codes or ["user_decision_required"]:
+            items.append(
+                {
+                    "decision_code": code,
+                    "kind": "ROW",
+                    "event_group_id": row.event_group_id,
+                    "source_rows": [row.index],
+                    "coins": [row.coin] if row.coin else [],
+                    "executed_at": row.executed_at.isoformat() if row.executed_at else None,
+                    "message": _row_decision_message(code),
+                }
+            )
+    items.sort(key=lambda item: (item["source_rows"][0], item["decision_code"]))
+    return items
+
+
+def _row_to_preview(row: ParsedBinanceRow) -> dict:
+    """Adapt a Binance row to the existing preview row shape with safe fields."""
+    warnings = list(row.warnings)
+    for code in row.decision_codes:
+        warnings.append(_row_decision_message(code))
+    return {
+        "index": row.index,
+        "section": row.operation or "Bilinmeyen işlem",
+        "status": row.status,
+        "transaction_type": row.classification[:20],
+        "executed_at": row.executed_at,
+        "symbol": row.coin,
+        "description": row.remark_safe,
+        "quantity": float(abs(row.change)) if row.change is not None else None,
+        "unit_price": None,
+        "fee": 0,
+        "currency": None,
+        "fx_rate_file": None,
+        "cash_amount": None,
+        "ibkr_realized_pl": None,
+        "instrument_id": None,
+        "instrument_symbol": None,
+        "transfer_source_currency": None,
+        "transfer_dest_currency": None,
+        "fee_currency": None,
+        "duplicate_possible": row.duplicate_kind is not None,
+        "warnings": warnings,
+        "errors": list(row.errors),
+        # Never include User ID or raw wallet references; safe fields live below.
+        "raw": {},
+        "source_row_number": row.index,
+        "account": row.account,
+        "operation": row.operation,
+        "coin": row.coin,
+        "change": _decimal_text(row.change),
+        "classification": row.classification,
+        "ledger_effect": row.ledger_effect,
+        "event_group_id": row.event_group_id,
+        "requires_user_decision": row.requires_user_decision,
+        "decision_codes": list(row.decision_codes),
+        "remark_safe": row.remark_safe,
+        "identity_strength": row.identity_strength,
+        "duplicate_kind": row.duplicate_kind,
+    }

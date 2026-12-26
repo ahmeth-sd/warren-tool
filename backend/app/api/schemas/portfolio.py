@@ -381,6 +381,128 @@ class ImportRowRead(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     raw: dict[str, str] = Field(default_factory=dict)
+    # Binance Stage 1 read-only preview fields (additive; absent for IBKR rows).
+    source_row_number: int | None = None
+    account: str | None = None
+    operation: str | None = None
+    coin: str | None = None
+    change: str | None = None
+    classification: str | None = None
+    ledger_effect: str | None = None
+    event_group_id: str | None = None
+    requires_user_decision: bool = False
+    decision_codes: list[str] = Field(default_factory=list)
+    remark_safe: str | None = None
+    identity_strength: str | None = None
+    duplicate_kind: str | None = None
+
+
+class BinanceOperationCountRead(BaseModel):
+    operation: str
+    count: int
+    classification: list[str]
+    status_counts: dict[str, int]
+    decision_required_count: int
+    coin_count: int
+
+
+class BinanceCoinReconciliationRead(BaseModel):
+    coin: str
+    row_count: int
+    positive_rows: int
+    negative_rows: int
+    raw_net_quantity: str
+    raw_net_direction: str
+    ledger_net_quantity: str
+    ledger_net_direction: str
+    opening_balance_required: bool
+    minimum_opening_quantity: str
+    raw_minimum_opening_quantity: str
+    raw_opening_balance_required: bool
+    ledger_opening_balance_required: bool
+    first_negative_at: datetime | None
+    first_raw_negative_at: datetime | None
+    note: str
+
+
+class BinanceLegRead(BaseModel):
+    direction: str
+    role: str
+    coin: str
+    quantity: str
+
+
+class BinancePairingRead(BaseModel):
+    method: str
+    ambiguous: bool
+
+
+class BinanceEventRead(BaseModel):
+    event_group_id: str
+    kind: str
+    status: str
+    executed_at: str | None = None
+    executed_at_end: str | None = None
+    account: str | None = None
+    source_rows: list[int]
+    legs: list[BinanceLegRead]
+    pairing: BinancePairingRead | None = None
+    decision_codes: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    base_coin: str | None = None
+    base_quantity: str | None = None
+    settlement_coin: str | None = None
+    settlement_quantity: str | None = None
+    fee_coin: str | None = None
+    fee_quantity: str | None = None
+    implied_settlement_per_base: str | None = None
+    fee_ratio_to_base: str | None = None
+    related_reward_rows: list[int] = Field(default_factory=list)
+    remark_safe: str | None = None
+    valuation_note: str | None = None
+    identity_strength: str | None = None
+
+
+class BinanceDecisionItemRead(BaseModel):
+    decision_code: str
+    kind: str
+    event_group_id: str | None
+    source_rows: list[int]
+    coins: list[str]
+    executed_at: str | None
+    message: str
+
+
+class BinancePairingNoteRead(BaseModel):
+    event_group_id: str
+    kind: str
+    method: str
+    ambiguous: bool
+    source_rows: list[int]
+    note: str
+
+
+class BinancePreviewRead(BaseModel):
+    broker: str
+    format_type: str
+    encoding: str
+    delimiter: str
+    header: list[str]
+    source_timezone_hint: str
+    timezone_applied: bool
+    timezone_confirmation_required: bool
+    timezone_note: str
+    stage1_read_only: bool
+    commit_enabled: bool
+    summary: dict[str, int]
+    classification_counts: dict[str, int]
+    status_counts: dict[str, int]
+    operation_counts: list[BinanceOperationCountRead]
+    coin_reconciliation: list[BinanceCoinReconciliationRead]
+    events: list[BinanceEventRead]
+    decision_items: list[BinanceDecisionItemRead]
+    pairing_notes: list[BinancePairingNoteRead]
+    duplicate_policy: list[str]
 
 
 class ImportEstimatedPosition(BaseModel):
@@ -407,6 +529,7 @@ class ImportPreviewResponse(BaseModel):
     open_positions: list[dict]
     reconciliation_warnings: list[str] = Field(default_factory=list)
     file_warnings: list[str] = Field(default_factory=list)
+    binance: BinancePreviewRead | None = None
 
 
 class ImportRowDecision(BaseModel):

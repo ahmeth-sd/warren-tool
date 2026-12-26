@@ -42,7 +42,7 @@ from app.api.schemas.portfolio import (
 )
 from app.db.models import FxRate, ManualAsset, ManualAssetValuation, PortfolioTransaction
 from app.portfolio_constants import DEFAULT_DISPLAY_CURRENCY
-from app.services import broker_import
+from app.services import binance_import, broker_import
 from app.services import portfolio as portfolio_service
 from app.services.portfolio import (
     PortfolioConflictError,
@@ -537,11 +537,15 @@ async def preview_broker_import(
     db: Annotated[Session, Depends(get_db)],
     file: Annotated[UploadFile, File()],
 ) -> ImportPreviewResponse:
-    """Parse an IBKR CSV in memory and return a preview; writes nothing."""
+    """Parse a supported CSV in memory and return a preview; writes nothing."""
     try:
         name, data = await _read_upload(file)
-        parsed, file_hash = broker_import.parse_broker_csv(data)
-        preview = broker_import.build_preview(db, parsed)
+        if binance_import.is_binance_csv(data):
+            _parsed, file_hash = binance_import.parse_binance_csv(data)
+            preview = binance_import.build_binance_preview(_parsed, file_name=name)
+        else:
+            parsed, file_hash = broker_import.parse_broker_csv(data)
+            preview = broker_import.build_preview(db, parsed)
     except PortfolioError as exc:
         db.rollback()
         _raise_http(exc)
@@ -562,6 +566,12 @@ async def commit_broker_import(
     """Re-parse the same file (hash must match preview) and import atomically."""
     try:
         _name, data = await _read_upload(file)
+        name = _name
+        if binance_import.is_binance_csv(data):
+            raise binance_import.BinanceImportError(
+                "Binance CSV içe aktarma Aşama 1'de salt okunur önizleme ile sınırlıdır; "
+                "commit henüz desteklenmiyor."
+            )
         parsed, file_hash = broker_import.parse_broker_csv(data)
         body = ImportCommitPayload.model_validate_json(payload)
         if body.file_hash.lower() != file_hash:
