@@ -554,6 +554,20 @@ describe("AIReportPanel", () => {
     expect(screen.getByRole("alert")).toBeTruthy();
   });
 
+  it("shows the backend validation/provider detail on 502", async () => {
+    stubFetch({
+      postStatus: 502,
+      postDetail: "AI yanıtı doğrulanamadı; lütfen raporu yeniden üretin.",
+    });
+    renderPanel();
+
+    fireEvent.click(screen.getByRole("button", { name: "AI Raporu Üret" }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/AI yanıtı doğrulanamadı/)).toBeTruthy();
+    });
+  });
+
   it("lists archived reports and opens a v2 report detail on click", async () => {
     stubFetch({ listItems: [makeSummary()] });
     renderPanel();

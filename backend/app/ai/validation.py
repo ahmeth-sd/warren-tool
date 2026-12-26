@@ -283,6 +283,29 @@ def _validate_v2(
         raise ReportValidationError(problems)
 
 
+_GAP_SCOPE_MARKERS = (
+    "sonrası",
+    "sonraki",
+    " sonra ",
+    "güncel veri",
+    "güncel piyasa",
+    "güncellenmemiş veri",
+    "piyasa hareket",
+    "analize dahil değil",
+    "yeni veri",
+)
+
+
+def _sentences(text: str) -> list[str]:
+    return [part.strip() for part in re.split(r"[.!?\n]+", text) if part.strip()]
+
+
+def _is_gap_scoped_sentence(sentence: str) -> bool:
+    """True when a sentence describes the post-bar data gap, not horizon readiness."""
+    padded = f" {sentence} "
+    return any(marker in padded for marker in _GAP_SCOPE_MARKERS)
+
+
 def _check_horizons(
     content: AIReportContent,
     context: ReportInputContext,
@@ -331,22 +354,32 @@ def _check_horizons(
                     assessment.what_could_change,
                 )
             ).casefold()
-            if any(
-                phrase in horizon_text
-                for phrase in (
-                    "yeterli tarihsel veri bulunmuyor",
-                    "yeterli veri bulunmuyor",
-                    "yeterli veri yok",
+            for sentence in _sentences(horizon_text):
+                if _is_gap_scoped_sentence(sentence):
+                    continue
+                matched = next(
+                    (
+                        phrase
+                        for phrase in (
+                            "yeterli tarihsel veri bulunmuyor",
+                            "yeterli veri bulunmuyor",
+                            "yeterli veri yok",
+                        )
+                        if phrase in sentence
+                    ),
+                    None,
                 )
-            ):
-                problems.append(
-                    ValidationProblem(
-                        code="contradictory_insufficient_data_statement",
-                        message=(
-                            f"{key}: veri yeterliyken veri yetersizliği ifadesi kullanılamaz."
-                        ),
+                if matched is not None:
+                    problems.append(
+                        ValidationProblem(
+                            code="contradictory_insufficient_data_statement",
+                            message=(
+                                f"{key}: veri yeterliyken veri yetersizliği ifadesi "
+                                f"kullanılamaz ('{matched}')."
+                            ),
+                        )
                     )
-                )
+                    break
 
     overall = content.overall_technical_outlook
     if not any_sufficient and overall != "insufficient_data":

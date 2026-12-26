@@ -218,7 +218,10 @@ export function aiReportErrorMessage(error: unknown): string {
           "Rapor üretmek için yeterli saklı günlük veri yok. Önce verilerin senkronize edildiğinden emin olun."
         );
       case 502:
-        return "AI yanıtı doğrulanamadı veya sağlayıcı isteği tamamlayamadı. Lütfen raporu yeniden üretin.";
+        return (
+          error.detail ??
+          "AI yanıtı doğrulanamadı veya sağlayıcı isteği tamamlayamadı. Lütfen raporu yeniden üretin."
+        );
       case 503:
         return (
           error.detail ??

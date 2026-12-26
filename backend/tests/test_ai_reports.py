@@ -299,7 +299,7 @@ def test_payload_contains_daily_and_weekly_verified_fields() -> None:
     }
     assert payload["as_of_bar_date"] == "2024-06-03"
     assert payload["pack_version"] == "2.0.0"
-    assert payload["prompt_version"] == "m4.1-report-v4"
+    assert payload["prompt_version"] == "m4.1-report-v5"
     assert payload["report_schema_version"] == REPORT_SCHEMA_VERSION
     daily_payload = payload["daily_analysis"]
     weekly_payload = payload["weekly_analysis"]
@@ -675,6 +675,19 @@ def test_sufficient_long_term_rejects_insufficient_data_claim() -> None:
     )
     tampered = AIReportContent.model_validate(data)
     assert "contradictory_insufficient_data_statement" in problems_for(tampered, daily, weekly)
+
+
+def test_sufficient_long_term_allows_gap_scoped_insufficiency_statement() -> None:
+    daily = make_snapshot()
+    weekly = make_weekly_snapshot()
+    content = make_content(daily, weekly)
+    data = content.model_dump(mode="json")
+    data["time_horizon_analysis"]["long_term"]["what_could_change"] = (
+        "Son tamamlanmış bar sonrasındaki fiyat hareketleri analize dahil değildir; "
+        "bu dönem için yeterli veri yok."
+    )
+    tampered = AIReportContent.model_validate(data)
+    validate_report_content(tampered, daily, weekly)
 
 
 def test_as_of_date_mismatch_is_rejected() -> None:

@@ -27,7 +27,7 @@ from app.analysis.snapshot import (
 )
 
 INPUT_PACK_VERSION = "2.0.0"
-PROMPT_VERSION = "m4.1-report-v4"
+PROMPT_VERSION = "m4.1-report-v5"
 
 DAILY_STALE_AFTER_DAYS = 5
 WEEKLY_STALE_AFTER_DAYS = 14
