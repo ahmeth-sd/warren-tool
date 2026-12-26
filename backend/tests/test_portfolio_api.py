@@ -3005,3 +3005,135 @@ def test_put_cannot_convert_legacy_transaction_to_transfer_or_advanced_payload(
 
     deleted = client.delete(f"{BASE}/transactions/{simple['id']}")
     assert deleted.status_code == 204, deleted.text
+
+
+def test_reward_income_overview_keeps_closed_history_and_zero_distinct(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, _ids = portfolio_context
+    account_a = make_account(client, "Reward A USD", "USD")
+    account_b = make_account(client, "Reward B USD", "USD")
+    btc_id = _add_crypto_instrument(factory, "RWBTC", "Reward Bitcoin")
+    eth_id = _add_crypto_instrument(factory, "RWETH", "Reward Ethereum")
+    zero_id = _add_crypto_instrument(factory, "RWZERO", "Reward Zero")
+    base_a = {"account_id": account_a["id"], "currency": "USD", "fee": 0}
+    base_b = {"account_id": account_b["id"], "currency": "USD", "fee": 0}
+
+    post_tx(
+        client,
+        **base_a,
+        transaction_type="REWARD",
+        executed_at="2026-01-01T10:00:00",
+        quantity=5,
+        unit_price=50,
+        instrument_id=btc_id,
+        total_value=250,
+        valuation_method="manual_value",
+    )
+    post_tx(
+        client,
+        **base_a,
+        transaction_type="REWARD",
+        executed_at="2026-01-01T10:05:00",
+        quantity=2,
+        unit_price=60,
+        instrument_id=eth_id,
+        total_value=120,
+        valuation_method="manual_value",
+    )
+    post_tx(
+        client,
+        **base_a,
+        transaction_type="REWARD",
+        executed_at="2026-01-01T10:10:00",
+        quantity=10,
+        unit_price=0,
+        instrument_id=zero_id,
+        total_value=0,
+        valuation_method="zero_cost",
+    )
+    post_tx(
+        client,
+        **base_b,
+        transaction_type="REWARD",
+        executed_at="2026-01-01T10:15:00",
+        quantity=3,
+        unit_price=30,
+        instrument_id=btc_id,
+        total_value=90,
+        valuation_method="manual_value",
+    )
+    post_tx(
+        client,
+        **base_a,
+        transaction_type="SELL",
+        executed_at="2026-01-02T10:00:00",
+        quantity=2,
+        unit_price=60,
+        instrument_id=eth_id,
+    )
+
+    overview = get_overview(client, "USD")
+    positions = {position["symbol"]: position for position in overview["positions"]}
+    accounts = {account["account_id"]: account for account in overview["accounts"]}
+    assert "RWETH" not in positions
+    assert positions["RWBTC"]["reward_income"] == pytest.approx(340)
+    assert positions["RWBTC"]["reward_income_display"] == pytest.approx(340)
+    assert positions["RWBTC"]["reward_income_reporting"] == pytest.approx(340)
+    assert positions["RWBTC"]["quantity"] == pytest.approx(8)
+    assert positions["RWBTC"]["realized_pnl"] == pytest.approx(0)
+    assert positions["RWZERO"]["reward_income"] == pytest.approx(0)
+    assert positions["RWZERO"]["reward_income_display"] == pytest.approx(0)
+    assert positions["RWZERO"]["reward_income_reporting"] == pytest.approx(0)
+    assert accounts[account_a["id"]]["reward_income"] == pytest.approx(370)
+    assert accounts[account_a["id"]]["reward_income_display"] == pytest.approx(370)
+    assert accounts[account_a["id"]]["reward_income_reporting"] == pytest.approx(370)
+    assert accounts[account_b["id"]]["reward_income"] == pytest.approx(90)
+    summary = overview["summary"]
+    assert summary["reward_income"] == pytest.approx(460)
+    assert summary["reward_income_reporting"] == pytest.approx(460)
+    assert summary["total_cash_value"] == pytest.approx(120)
+    assert summary["realized_pnl"] == pytest.approx(0)
+    assert summary["dividend_income"] == pytest.approx(0)
+    assert summary["reward_income_reporting"] != summary["realized_pnl"]
+
+
+def test_reward_income_missing_fx_is_null_with_warning_via_api(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, _ids = portfolio_context
+    account = make_account(client, "Reward TRY", "TRY")
+    btc_id = _add_crypto_instrument(factory, "FXRW", "FX Reward")
+    post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="REWARD",
+        executed_at="2026-01-01T10:00:00",
+        quantity=5,
+        unit_price=20,
+        fee=0,
+        currency="USD",
+        fx_rate=32.5,
+        instrument_id=btc_id,
+        total_value=100,
+        valuation_method="manual_value",
+    )
+
+    overview = get_overview(client, "EUR")
+    position = overview["positions"][0]
+    account_view = overview["accounts"][0]
+    summary = overview["summary"]
+    assert position["reward_income"] == pytest.approx(100)
+    assert position["reward_income_display"] is None
+    assert position["reward_income_reporting"] is None
+    assert "missing_fx" in position["warnings"]
+    assert "missing_historical_fx" in position["warnings"]
+    assert account_view["reward_income"] == pytest.approx(3250)
+    assert account_view["reward_income_display"] is None
+    assert account_view["reward_income_reporting"] is None
+    assert "missing_fx" in account_view["warnings"]
+    assert "missing_historical_fx" in account_view["warnings"]
+    assert summary["reward_income"] is None
+    assert summary["reward_income_reporting"] is None
+    assert "missing_fx" in summary["warnings"]
+    assert "missing_historical_fx" in summary["warnings"]

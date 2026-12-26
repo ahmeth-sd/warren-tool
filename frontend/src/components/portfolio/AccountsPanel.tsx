@@ -383,6 +383,7 @@ export function AccountsPanel({ accounts, displayCurrency }: AccountsPanelProps)
                 <th className="px-3 py-2 font-medium">Tür</th>
                 <th className="px-3 py-2 font-medium">Para Birimi</th>
                 <th className="px-3 py-2 text-right font-medium">Nakit Bakiye</th>
+                <th className="px-3 py-2 text-right font-medium">Ödül Geliri</th>
                 <th className="px-3 py-2 text-right font-medium">İşlem</th>
                 <th className="px-3 py-2 font-medium">Durum</th>
                 <th className="px-3 py-2 font-medium">İşlemler</th>
@@ -410,6 +411,16 @@ export function AccountsPanel({ accounts, displayCurrency }: AccountsPanelProps)
                       {account.cash_balance_display == null
                         ? "Görüntüleme kuru yok"
                         : formatMoney(account.cash_balance_display, displayCurrency)}
+                    </div>
+                  </td>
+                  <td className="px-3 py-2.5 text-right">
+                    <div className="font-medium">
+                      {formatMoney(account.reward_income, account.currency)}
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      {account.reward_income_display == null
+                        ? "Görüntüleme kuru yok"
+                        : formatMoney(account.reward_income_display, displayCurrency)}
                     </div>
                   </td>
                   <td className="px-3 py-2.5 text-right text-slate-600">

@@ -967,4 +967,110 @@ describe("PortfolioPage", () => {
     expect(screen.getByTestId("stale-fx-EUR-TRY")).toHaveTextContent("Eski veri (14 gün)");
     expect(screen.getByTestId("summary-data-quality")).toHaveTextContent("Fiyatı eski pozisyon");
   });
+
+  it("shows reward income separately in summary, positions, and accounts", async () => {
+    const overview = makeOverview({
+      summary: { reward_income: 460, reward_income_reporting: 460 },
+      positions: [
+        makePosition({
+          symbol: "BTC",
+          name: "Bitcoin",
+          reward_income: 340,
+          reward_income_display: 340,
+          reward_income_reporting: 340,
+        }),
+      ],
+      accounts: [
+        makeAccountView({
+          account_id: 1,
+          name: "Ana Hesap",
+          reward_income: 370,
+          reward_income_display: 370,
+          reward_income_reporting: 370,
+        }),
+        makeAccountView({
+          account_id: 2,
+          name: "İkinci Hesap",
+          reward_income: 90,
+          reward_income_display: 90,
+          reward_income_reporting: 90,
+        }),
+      ],
+    });
+    const state = createState({ overview });
+    installFetch(state);
+    renderPortfolio();
+
+    const summaryCard = await screen.findByTestId("summary-reward-income");
+    expect(summaryCard).toHaveTextContent("Ödül Geliri (nakit dışı)");
+    expect(summaryCard).toHaveTextContent("460,00");
+    expect(screen.getByTestId("summary-total-value")).toHaveTextContent("109.488,00");
+    expect(screen.getByTestId("summary-realized")).toHaveTextContent("3.998,00");
+
+    const positionRow = await screen.findByTestId("position-row-BTC");
+    expect(positionRow).toHaveTextContent("340,00");
+
+    const accountOne = await screen.findByTestId("account-row-1");
+    expect(accountOne).toHaveTextContent("370,00");
+    const accountTwo = await screen.findByTestId("account-row-2");
+    expect(accountTwo).toHaveTextContent("90,00");
+    expect(screen.getAllByRole("columnheader", { name: "Ödül Geliri" })).toHaveLength(2);
+  });
+
+  it("distinguishes zero and missing-FX reward income in the UI", async () => {
+    const overview = makeOverview({
+      summary: { reward_income: null, reward_income_reporting: null },
+      positions: [
+        makePosition({
+          symbol: "ZERO",
+          name: "Zero Reward",
+          reward_income: 0,
+          reward_income_display: 0,
+          reward_income_reporting: 0,
+        }),
+        makePosition({
+          instrument_id: 2,
+          symbol: "MISSING",
+          name: "Missing FX Reward",
+          reward_income: 100,
+          reward_income_display: null,
+          reward_income_reporting: null,
+        }),
+      ],
+      accounts: [
+        makeAccountView({
+          account_id: 1,
+          name: "Zero Hesap",
+          reward_income: 0,
+          reward_income_display: 0,
+          reward_income_reporting: 0,
+        }),
+        makeAccountView({
+          account_id: 2,
+          name: "FX Yok Hesap",
+          reward_income: 100,
+          reward_income_display: null,
+          reward_income_reporting: null,
+        }),
+      ],
+    });
+    const state = createState({ overview });
+    installFetch(state);
+    renderPortfolio();
+
+    const summaryCard = await screen.findByTestId("summary-reward-income");
+    expect(within(summaryCard).getByTestId("reward-income-missing")).toHaveTextContent("—");
+    expect(summaryCard).toHaveTextContent("Eksik döviz kuru nedeniyle ödül geliri hesaplanamıyor");
+
+    const zeroRow = await screen.findByTestId("position-row-ZERO");
+    expect(zeroRow).toHaveTextContent("0,00");
+    const missingRow = await screen.findByTestId("position-row-MISSING");
+    expect(missingRow).toHaveTextContent("100,00");
+    expect(missingRow).toHaveTextContent("Raporlama kuru yok");
+
+    const zeroAccount = await screen.findByTestId("account-row-1");
+    expect(zeroAccount).toHaveTextContent("0,00");
+    const missingAccount = await screen.findByTestId("account-row-2");
+    expect(missingAccount).toHaveTextContent("Görüntüleme kuru yok");
+  });
 });

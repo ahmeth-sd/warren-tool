@@ -183,6 +183,27 @@ export function PortfolioSummaryCards({ summary }: PortfolioSummaryCardsProps) {
         </dl>
       </SummaryCard>
 
+      <SummaryCard title="Ödül Geliri (nakit dışı)" testId="summary-reward-income">
+        {summary.reward_income_reporting == null ? (
+          <p className="text-2xl font-semibold text-slate-400" data-testid="reward-income-missing">
+            —
+          </p>
+        ) : (
+          <p className="text-2xl font-semibold text-slate-900">
+            {formatMoney(summary.reward_income_reporting, currency)}
+          </p>
+        )}
+        <p className="mt-1 text-xs text-slate-500">
+          Nakit, piyasa değeri, K/Z veya getiri yüzdesine dahil edilmez. Eksik döviz kuru
+          tahmin edilmediğinde değer gösterilmez.
+        </p>
+        {summary.reward_income_reporting == null ? (
+          <p className="mt-2 text-xs text-amber-700">
+            Eksik döviz kuru nedeniyle ödül geliri hesaplanamıyor; eksik veriler tahmin edilmez.
+          </p>
+        ) : null}
+      </SummaryCard>
+
       <SummaryCard
         title="Veri Kalitesi"
         tone={hasMissingData ? "warning" : "default"}

@@ -320,6 +320,8 @@ class PortfolioSummaryRead(BaseModel):
     realized_price_effect: DecimalJSON | None
     realized_fx_effect: DecimalJSON | None
     dividend_income: DecimalJSON | None
+    reward_income: DecimalJSON | None = None
+    reward_income_reporting: DecimalJSON | None = None
     fees: DecimalJSON | None
     total_value_reporting: DecimalJSON | None = None
     total_positions_value_reporting: DecimalJSON | None = None
@@ -362,6 +364,9 @@ class PortfolioAccountRead(BaseModel):
     withdrawals: DecimalJSON
     fees_total: DecimalJSON
     dividends_net: DecimalJSON
+    reward_income: DecimalJSON
+    reward_income_display: DecimalJSON | None
+    reward_income_reporting: DecimalJSON | None = None
     transfer_in: DecimalJSON
     transfer_out: DecimalJSON
     transaction_count: int
@@ -385,6 +390,7 @@ class PortfolioPositionRead(BaseModel):
     unrealized_pnl: DecimalJSON | None
     realized_pnl: DecimalJSON | None
     dividends: DecimalJSON
+    reward_income: DecimalJSON
     fees: DecimalJSON
     current_price: DecimalJSON | None
     price_date: date | None
@@ -396,12 +402,14 @@ class PortfolioPositionRead(BaseModel):
     fx_effect_display: DecimalJSON | None
     realized_pnl_display: DecimalJSON | None
     dividends_display: DecimalJSON | None
+    reward_income_display: DecimalJSON | None
     fees_display: DecimalJSON | None
     market_value_reporting: DecimalJSON | None = None
     cost_basis_reporting: DecimalJSON | None = None
     unrealized_pnl_reporting: DecimalJSON | None = None
     price_effect_reporting: DecimalJSON | None = None
     fx_effect_reporting: DecimalJSON | None = None
+    reward_income_reporting: DecimalJSON | None = None
     return_pct_reporting: DecimalJSON | None = None
     warnings: list[str] = Field(default_factory=list)
     warning_details: list[WarningDetailRead] = Field(default_factory=list)

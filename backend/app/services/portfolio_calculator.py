@@ -1507,6 +1507,7 @@ class PositionView:
     unrealized_pnl: Decimal | None
     realized_pnl: Decimal | None
     dividends: Decimal
+    reward_income: Decimal
     fees: Decimal
     current_price: Decimal | None
     price_date: date | None
@@ -1518,12 +1519,14 @@ class PositionView:
     fx_effect_display: Decimal | None
     realized_pnl_display: Decimal | None
     dividends_display: Decimal | None
+    reward_income_display: Decimal | None
     fees_display: Decimal | None
     market_value_reporting: Decimal | None = None
     cost_basis_reporting: Decimal | None = None
     unrealized_pnl_reporting: Decimal | None = None
     price_effect_reporting: Decimal | None = None
     fx_effect_reporting: Decimal | None = None
+    reward_income_reporting: Decimal | None = None
     return_pct_reporting: Decimal | None = None
     warnings: list[str] = field(default_factory=list)
     warning_details: list[WarningDetail] = field(default_factory=list)
@@ -1540,9 +1543,12 @@ class AccountPortfolioView:
     withdrawals: Decimal
     fees_total: Decimal
     dividends_net: Decimal
+    reward_income: Decimal
+    reward_income_display: Decimal | None
     transfer_in: Decimal
     transfer_out: Decimal
     transaction_count: int
+    reward_income_reporting: Decimal | None = None
     cash_balance_reporting: Decimal | None = None
     warnings: list[str] = field(default_factory=list)
     warning_details: list[WarningDetail] = field(default_factory=list)
@@ -1562,6 +1568,8 @@ class PortfolioSummaryView:
     realized_price_effect: Decimal | None
     realized_fx_effect: Decimal | None
     dividend_income: Decimal | None
+    reward_income: Decimal | None
+    reward_income_reporting: Decimal | None
     fees: Decimal | None
     position_count: int
     account_count: int
@@ -1726,6 +1734,7 @@ def build_portfolio_view(
                 ZERO,
             )
         dividends_asset = sum((state.dividends_asset for state in states), ZERO)
+        reward_asset = sum((state.reward_income_asset for state in states), ZERO)
         fees_asset = sum((state.fees_asset for state in states), ZERO)
         total_bought = sum((state.total_bought_quantity for state in states), ZERO)
         market_value = total_quantity * price if price is not None else None
@@ -1955,12 +1964,59 @@ def build_portfolio_view(
         dividends_display, dividends_missing = _display_for_states(
             states, ledger, fx, display, attribute="dividends_account"
         )
+        reward_display, reward_missing = _display_for_states(
+            states, ledger, fx, display, attribute="reward_income_account"
+        )
         fees_display, fees_missing = _display_for_states(
             states, ledger, fx, display, attribute="fees_account"
         )
-        if realized_missing or dividends_missing or fees_missing:
+        if realized_missing or dividends_missing or reward_missing or fees_missing:
             warnings.add("missing_fx")
             global_warnings.add("missing_fx")
+
+        reward_reporting: Decimal | None = None
+        if reporting is not None:
+            if any(state.reward_income_reporting is None for state in states):
+                warnings.update(("missing_fx", "missing_historical_fx"))
+                global_warnings.update(("missing_fx", "missing_historical_fx"))
+                for state in states:
+                    if state.reward_income_reporting is None:
+                        for (
+                            base_ccy,
+                            quote_ccy,
+                            required_date,
+                        ) in state.missing_historical_fx_details:
+                            detail = WarningDetail(
+                                code="missing_historical_fx",
+                                base_currency=base_ccy,
+                                quote_currency=quote_ccy,
+                                required_date=required_date,
+                                context="reward_income",
+                            )
+                            if detail not in warning_details:
+                                warning_details.append(detail)
+                if not any(
+                    detail.code == "missing_historical_fx" and detail.context == "reward_income"
+                    for detail in warning_details
+                ):
+                    warning_details.append(
+                        WarningDetail(
+                            code="missing_historical_fx",
+                            base_currency=meta.currency,
+                            quote_currency=reporting,
+                            required_date=None,
+                            context="reward_income",
+                        )
+                    )
+            else:
+                reward_reporting = sum(
+                    (
+                        state.reward_income_reporting
+                        for state in states
+                        if state.reward_income_reporting is not None
+                    ),
+                    ZERO,
+                )
 
         warning_order = {
             "missing_price": 0,
@@ -1991,6 +2047,7 @@ def build_portfolio_view(
                     quantize_output(realized_asset) if realized_asset is not None else None
                 ),
                 dividends=quantize_output(dividends_asset),
+                reward_income=quantize_output(reward_asset),
                 fees=quantize_output(fees_asset),
                 current_price=quantize_output(price) if price is not None else None,
                 price_date=quote.price_date,
@@ -2018,6 +2075,9 @@ def build_portfolio_view(
                 dividends_display=(
                     quantize_output(dividends_display) if dividends_display is not None else None
                 ),
+                reward_income_display=(
+                    quantize_output(reward_display) if reward_display is not None else None
+                ),
                 fees_display=(quantize_output(fees_display) if fees_display is not None else None),
                 market_value_reporting=(
                     quantize_output(mv_reporting) if mv_reporting is not None else None
@@ -2039,6 +2099,9 @@ def build_portfolio_view(
                     quantize_output(fx_effect_reporting)
                     if fx_effect_reporting is not None
                     else None
+                ),
+                reward_income_reporting=(
+                    quantize_output(reward_reporting) if reward_reporting is not None else None
                 ),
                 return_pct_reporting=(
                     return_pct_reporting if return_pct_reporting is not None else None
@@ -2095,6 +2158,49 @@ def build_portfolio_view(
                         )
                         if detail not in account_warning_details:
                             account_warning_details.append(detail)
+        reward_display, reward_display_missing = _convert_nonzero(account.reward_income, rate)
+        if reward_display_missing:
+            if "missing_fx" not in account_warnings:
+                account_warnings.append("missing_fx")
+            global_warnings.add("missing_fx")
+        reward_reporting: Decimal | None = None
+        if reporting is not None:
+            reward_reporting = account.reward_income_reporting
+            if reward_reporting is None:
+                for code in ("missing_fx", "missing_historical_fx"):
+                    if code not in account_warnings:
+                        account_warnings.append(code)
+                    global_warnings.add(code)
+                reward_states = [
+                    state
+                    for state in ledger.asset_states.values()
+                    if state.account_id == account.account_id
+                    and state.reward_income_reporting is None
+                ]
+                for state in reward_states:
+                    for base_ccy, quote_ccy, required_date in state.missing_historical_fx_details:
+                        detail = WarningDetail(
+                            code="missing_historical_fx",
+                            base_currency=base_ccy,
+                            quote_currency=quote_ccy,
+                            required_date=required_date,
+                            context="reward_income",
+                        )
+                        if detail not in account_warning_details:
+                            account_warning_details.append(detail)
+                if not any(
+                    detail.code == "missing_historical_fx" and detail.context == "reward_income"
+                    for detail in account_warning_details
+                ):
+                    account_warning_details.append(
+                        WarningDetail(
+                            code="missing_historical_fx",
+                            base_currency=account.currency,
+                            quote_currency=reporting,
+                            required_date=None,
+                            context="reward_income",
+                        )
+                    )
         account_views.append(
             AccountPortfolioView(
                 account_id=account.account_id,
@@ -2108,6 +2214,13 @@ def build_portfolio_view(
                 withdrawals=quantize_output(account.withdrawals),
                 fees_total=quantize_output(account.fees_total),
                 dividends_net=quantize_output(account.dividends_net),
+                reward_income=quantize_output(account.reward_income),
+                reward_income_display=(
+                    quantize_output(reward_display) if reward_display is not None else None
+                ),
+                reward_income_reporting=(
+                    quantize_output(reward_reporting) if reward_reporting is not None else None
+                ),
                 transfer_in=quantize_output(account.transfer_in),
                 transfer_out=quantize_output(account.transfer_out),
                 transaction_count=account.transaction_count,
@@ -2231,16 +2344,30 @@ def build_portfolio_view(
         }
 
     dividend_income_display: Decimal | None = ZERO
+    reward_income_display: Decimal | None = ZERO
+    reward_income_reporting: Decimal | None = ZERO if reporting is not None else None
     fees_display: Decimal | None = ZERO
     for account_state in ledger.accounts.values():
         rate = fx.rate(account_state.currency, display)
         dividends_converted, dividends_failed = _convert_nonzero(account_state.dividends_net, rate)
+        reward_converted, reward_failed = _convert_nonzero(account_state.reward_income, rate)
         fees_converted, fees_failed = _convert_nonzero(account_state.fees_total, rate)
         if dividends_failed:
             dividend_income_display = None
             global_warnings.add("missing_fx")
         elif dividend_income_display is not None and dividends_converted is not None:
             dividend_income_display += dividends_converted
+        if reward_failed:
+            reward_income_display = None
+            global_warnings.add("missing_fx")
+        elif reward_income_display is not None and reward_converted is not None:
+            reward_income_display += reward_converted
+        if reporting is not None:
+            if account_state.reward_income_reporting is None:
+                reward_income_reporting = None
+                global_warnings.update(("missing_fx", "missing_historical_fx"))
+            elif reward_income_reporting is not None:
+                reward_income_reporting += account_state.reward_income_reporting
         if fees_failed:
             fees_display = None
             global_warnings.add("missing_fx")
@@ -2300,6 +2427,8 @@ def build_portfolio_view(
         realized_price_effect=_q_opt(realized_price_display),
         realized_fx_effect=_q_opt(realized_fx_display),
         dividend_income=_q_opt(dividend_income_display),
+        reward_income=_q_opt(reward_income_display),
+        reward_income_reporting=_q_opt(reward_income_reporting),
         fees=_q_opt(fees_display),
         position_count=len(positions),
         account_count=len(account_views),

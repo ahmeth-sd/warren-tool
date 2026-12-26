@@ -85,6 +85,8 @@ export interface PortfolioSummary {
   realized_price_effect: number | null;
   realized_fx_effect: number | null;
   dividend_income: number | null;
+  reward_income: number | null;
+  reward_income_reporting: number | null;
   fees: number | null;
   total_value_reporting: number | null;
   total_positions_value_reporting: number | null;
@@ -127,6 +129,9 @@ export interface PortfolioAccountView {
   withdrawals: number;
   fees_total: number;
   dividends_net: number;
+  reward_income: number;
+  reward_income_display: number | null;
+  reward_income_reporting: number | null;
   transfer_in: number;
   transfer_out: number;
   transaction_count: number;
@@ -150,6 +155,7 @@ export interface PortfolioPosition {
   unrealized_pnl: number | null;
   realized_pnl: number | null;
   dividends: number;
+  reward_income: number;
   fees: number;
   current_price: number | null;
   price_date: string | null;
@@ -161,12 +167,14 @@ export interface PortfolioPosition {
   fx_effect_display: number | null;
   realized_pnl_display: number | null;
   dividends_display: number | null;
+  reward_income_display: number | null;
   fees_display: number | null;
   market_value_reporting: number | null;
   cost_basis_reporting: number | null;
   unrealized_pnl_reporting: number | null;
   price_effect_reporting: number | null;
   fx_effect_reporting: number | null;
+  reward_income_reporting: number | null;
   return_pct_reporting: number | null;
   warnings: string[];
   warning_details: WarningDetail[];

@@ -2347,6 +2347,218 @@ def test_internal_asset_transfer_preserves_unknown_and_known_zero_cost() -> None
     assert zero_ledger.asset_states[(OLD_TOKEN, 2)].avg_cost_asset == ZERO
 
 
+def test_reward_income_views_keep_closed_history_and_do_not_change_valuation_metrics() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD"), (2, "USD")),
+        [
+            crypto_tx(
+                1,
+                "REWARD",
+                1,
+                "5",
+                "50",
+                instrument_id=1,
+                total_value="250",
+                valuation_method="manual_value",
+                account_id=1,
+            ),
+            crypto_tx(
+                2,
+                "REWARD",
+                1,
+                "2",
+                "60",
+                instrument_id=2,
+                total_value="120",
+                valuation_method="manual_value",
+                account_id=1,
+            ),
+            crypto_tx(
+                3,
+                "REWARD",
+                1,
+                "3",
+                "30",
+                instrument_id=1,
+                total_value="90",
+                valuation_method="manual_value",
+                account_id=2,
+            ),
+            crypto_tx(4, "SELL", 2, "5", "50", instrument_id=1, account_id=1),
+            crypto_tx(5, "SELL", 2, "2", "60", instrument_id=2, account_id=1),
+        ],
+        {BTC: "USD", ETH: "USD"},
+        reporting_currency="USD",
+    )
+    view = build_portfolio_view(
+        ledger,
+        display_currency="USD",
+        asset_meta={
+            BTC: AssetMeta(
+                key=BTC,
+                symbol="BTC",
+                name="Bitcoin",
+                asset_kind="instrument",
+                currency="USD",
+                detail="CRYPTO",
+            ),
+            ETH: AssetMeta(
+                key=ETH,
+                symbol="ETH",
+                name="Ethereum",
+                asset_kind="instrument",
+                currency="USD",
+                detail="CRYPTO",
+            ),
+        },
+        quotes={
+            BTC: AssetQuote(price=D("60"), price_date=days(2).date(), source="test"),
+            ETH: AssetQuote(price=D("70"), price_date=days(2).date(), source="test"),
+        },
+        fx=FxTable({}),
+        as_of_date=days(2).date(),
+    )
+    assert [position.symbol for position in view.positions] == ["BTC"]
+    btc = view.positions[0]
+    assert btc.quantity == D("3")
+    assert btc.reward_income == D("340")
+    assert btc.reward_income_display == D("340")
+    assert btc.reward_income_reporting == D("340")
+    assert btc.cost_basis == D("90")
+    assert btc.market_value == D("180")
+    assert btc.realized_pnl == ZERO
+
+    account_views = {account.account_id: account for account in view.accounts}
+    assert account_views[1].reward_income == D("370")
+    assert account_views[1].reward_income_display == D("370")
+    assert account_views[1].reward_income_reporting == D("370")
+    assert account_views[2].reward_income == D("90")
+    assert account_views[2].reward_income_display == D("90")
+    assert account_views[2].reward_income_reporting == D("90")
+
+    summary = view.summary
+    assert summary.reward_income == D("460")
+    assert summary.reward_income_reporting == D("460")
+    assert summary.total_cash_value == D("370")
+    assert summary.total_positions_value == D("180")
+    assert summary.total_value == D("550")
+    assert summary.total_cost_basis == D("90")
+    assert summary.realized_pnl == ZERO
+    assert summary.dividend_income == ZERO
+    assert summary.return_pct_reporting == D("100")
+
+
+def test_zero_reward_income_stays_numeric_zero_in_all_views() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "REWARD",
+                1,
+                "10",
+                "0",
+                instrument_id=1,
+                total_value="0",
+                valuation_method="zero_cost",
+            )
+        ],
+        {BTC: "USD"},
+        reporting_currency="USD",
+    )
+    view = build_portfolio_view(
+        ledger,
+        display_currency="USD",
+        asset_meta={
+            BTC: AssetMeta(
+                key=BTC,
+                symbol="BTC",
+                name="Bitcoin",
+                asset_kind="instrument",
+                currency="USD",
+                detail="CRYPTO",
+            )
+        },
+        quotes={BTC: AssetQuote(price=D("1"), price_date=days(1).date(), source="test")},
+        fx=FxTable({}),
+        as_of_date=days(1).date(),
+    )
+    position = view.positions[0]
+    account_view = view.accounts[0]
+    assert position.reward_income == ZERO
+    assert position.reward_income_display == ZERO
+    assert position.reward_income_reporting == ZERO
+    assert account_view.reward_income == ZERO
+    assert account_view.reward_income_display == ZERO
+    assert account_view.reward_income_reporting == ZERO
+    assert view.summary.reward_income == ZERO
+    assert view.summary.reward_income_reporting == ZERO
+
+
+def test_missing_reward_fx_remains_null_with_warnings() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            crypto_tx(
+                1,
+                "REWARD",
+                1,
+                "5",
+                "20",
+                instrument_id=1,
+                total_value="100",
+                valuation_method="manual_value",
+                fx_rate="32.5",
+            )
+        ],
+        {BTC: "USD"},
+        reporting_currency="EUR",
+        reporting_fx=FxTable({}),
+    )
+    view = build_portfolio_view(
+        ledger,
+        display_currency="EUR",
+        asset_meta={
+            BTC: AssetMeta(
+                key=BTC,
+                symbol="BTC",
+                name="Bitcoin",
+                asset_kind="instrument",
+                currency="USD",
+                detail="CRYPTO",
+            )
+        },
+        quotes={BTC: AssetQuote(price=D("30"), price_date=days(1).date(), source="test")},
+        fx=FxTable({}),
+        as_of_date=days(1).date(),
+    )
+    position = view.positions[0]
+    account_view = view.accounts[0]
+    summary = view.summary
+    assert position.reward_income == D("100")
+    assert position.reward_income_display is None
+    assert position.reward_income_reporting is None
+    assert "missing_fx" in position.warnings
+    assert "missing_historical_fx" in position.warnings
+    assert any(
+        detail.code == "missing_historical_fx" and detail.context == "reward_income"
+        for detail in position.warning_details
+    )
+    assert account_view.reward_income == D("3250")
+    assert account_view.reward_income_display is None
+    assert account_view.reward_income_reporting is None
+    assert "missing_fx" in account_view.warnings
+    assert "missing_historical_fx" in account_view.warnings
+    assert any(
+        detail.code == "missing_historical_fx" and detail.context == "reward_income"
+        for detail in account_view.warning_details
+    )
+    assert summary.reward_income is None
+    assert summary.reward_income_reporting is None
+    assert "missing_fx" in summary.warnings
+    assert "missing_historical_fx" in summary.warnings
+
+
 def test_internal_asset_transfer_rejects_invalid_pairs() -> None:
     opening = crypto_tx(
         1,

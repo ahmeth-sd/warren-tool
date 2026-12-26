@@ -97,6 +97,7 @@ export function PositionsTable({ positions, displayCurrency }: PositionsTablePro
                 </th>
                 <th className="px-4 py-2 text-right font-medium">Gerçekleşmiş K/Z</th>
                 <th className="px-4 py-2 text-right font-medium">Temettü</th>
+                <th className="px-4 py-2 text-right font-medium">Ödül Geliri</th>
                 <th className="px-4 py-2 text-right font-medium">Ücret</th>
                 <th className="px-4 py-2 font-medium">Detay</th>
                 <th className="px-4 py-2 font-medium">Uyarılar</th>
@@ -195,6 +196,14 @@ export function PositionsTable({ positions, displayCurrency }: PositionsTablePro
                       <ValueWithDisplay
                         original={position.dividends}
                         display={position.dividends_display}
+                        currency={position.currency}
+                        displayCurrency={displayCurrency}
+                      />
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <ValueWithDisplay
+                        original={position.reward_income}
+                        display={position.reward_income_display}
                         currency={position.currency}
                         displayCurrency={displayCurrency}
                       />
