@@ -1,7 +1,9 @@
-import type {
-  ManualAssetType,
-  PortfolioPosition,
-  TransactionType,
+import {
+  TRANSACTION_TYPES,
+  type ManualAssetType,
+  type PortfolioPosition,
+  type TransactionRecord,
+  type TransactionType,
 } from "../../api/portfolio";
 import { formatIsoDateTime } from "../chart/timeFormat";
 
@@ -19,6 +21,15 @@ export const TRANSACTION_TYPE_LABELS: Record<TransactionType, string> = {
   FEE: "Ücret",
   DIVIDEND: "Temettü",
   TRANSFER: "Hesaplar Arası Transfer",
+  OPENING_BALANCE: "Açılış Bakiyesi",
+  SWAP: "Takas (Swap)",
+  REWARD: "Ödül Geliri",
+  ASSET_TRANSFER_IN: "Varlık Transferi (Giriş)",
+  ASSET_TRANSFER_OUT: "Varlık Transferi (Çıkış)",
+  EXTERNAL_TRANSFER_IN: "Dış Cüzdan Transferi (Giriş)",
+  EXTERNAL_TRANSFER_OUT: "Dış Cüzdan Transferi (Çıkış)",
+  TOKEN_MIGRATION_IN: "Token Migration (Giriş)",
+  TOKEN_MIGRATION_OUT: "Token Migration (Çıkış)",
 };
 
 export const ACCOUNT_TYPE_LABELS: Record<string, string> = {
@@ -54,10 +65,45 @@ export const PORTFOLIO_WARNING_LABELS: Record<string, string> = {
 export const TRANSACTION_TYPE_OPTIONS: {
   value: TransactionType;
   label: string;
-}[] = (Object.keys(TRANSACTION_TYPE_LABELS) as TransactionType[]).map((value) => ({
+}[] = TRANSACTION_TYPES.map((value) => ({
   value,
   label: TRANSACTION_TYPE_LABELS[value],
 }));
+
+export const LEGACY_EDITABLE_TRANSACTION_TYPES: ReadonlySet<TransactionType> = new Set([
+  "BUY",
+  "SELL",
+  "DEPOSIT",
+  "WITHDRAWAL",
+  "FEE",
+  "DIVIDEND",
+]);
+
+const ADVANCED_TRANSACTION_FIELDS = [
+  "transfer_account_id",
+  "secondary_instrument_id",
+  "secondary_manual_asset_id",
+  "secondary_quantity",
+  "fee_instrument_id",
+  "fee_manual_asset_id",
+  "fee_quantity",
+  "total_value",
+  "valuation_method",
+  "transfer_group_id",
+] as const satisfies readonly (keyof TransactionRecord)[];
+
+export function transactionReadOnlyReason(transaction: TransactionRecord): string | null {
+  if (transaction.transaction_type === "TRANSFER") {
+    return "Hesaplar arası transferler iki hesabı birlikte etkilediği için bu akıştan düzenlenemez veya silinemez.";
+  }
+  if (!LEGACY_EDITABLE_TRANSACTION_TYPES.has(transaction.transaction_type)) {
+    return "Bu gelişmiş işlem türü genel düzenleme/silme akışında salt okunurdur.";
+  }
+  if (ADVANCED_TRANSACTION_FIELDS.some((field) => transaction[field] != null)) {
+    return "Bu kayıt gelişmiş muhasebe alanları içerdiği için genel düzenleme/silme akışında salt okunurdur.";
+  }
+  return null;
+}
 
 export const CASH_ONLY_TRANSACTION_TYPES: ReadonlySet<TransactionType> = new Set([
   "DEPOSIT",

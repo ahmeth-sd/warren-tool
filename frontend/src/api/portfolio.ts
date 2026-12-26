@@ -12,6 +12,7 @@ import { buildApiUrl } from "./config";
 export const SUPPORTED_CURRENCIES = ["TRY", "USD", "EUR"] as const;
 export type Currency = (typeof SUPPORTED_CURRENCIES)[number];
 
+// Types selectable in the existing manual transaction and IBKR import flows.
 export const TRANSACTION_TYPES = [
   "BUY",
   "SELL",
@@ -21,7 +22,22 @@ export const TRANSACTION_TYPES = [
   "DIVIDEND",
   "TRANSFER",
 ] as const;
-export type TransactionType = (typeof TRANSACTION_TYPES)[number];
+export const ADVANCED_TRANSACTION_TYPES = [
+  "OPENING_BALANCE",
+  "SWAP",
+  "REWARD",
+  "ASSET_TRANSFER_IN",
+  "ASSET_TRANSFER_OUT",
+  "EXTERNAL_TRANSFER_IN",
+  "EXTERNAL_TRANSFER_OUT",
+  "TOKEN_MIGRATION_IN",
+  "TOKEN_MIGRATION_OUT",
+] as const;
+export const ALL_TRANSACTION_TYPES = [
+  ...TRANSACTION_TYPES,
+  ...ADVANCED_TRANSACTION_TYPES,
+] as const;
+export type TransactionType = (typeof ALL_TRANSACTION_TYPES)[number];
 
 export const MANUAL_ASSET_TYPES = ["gold", "ppf", "other"] as const;
 export type ManualAssetType = (typeof MANUAL_ASSET_TYPES)[number];
@@ -226,6 +242,15 @@ export interface TransactionRecord {
   asset_name: string | null;
   transfer_account_id: number | null;
   transfer_account_name: string | null;
+  secondary_instrument_id: number | null;
+  secondary_manual_asset_id: number | null;
+  secondary_quantity: number | null;
+  fee_instrument_id: number | null;
+  fee_manual_asset_id: number | null;
+  fee_quantity: number | null;
+  total_value: number | null;
+  valuation_method: string | null;
+  transfer_group_id: string | null;
   note: string | null;
   created_at: string;
   updated_at: string;
@@ -243,6 +268,15 @@ export interface TransactionPayload {
   instrument_id?: number | null;
   manual_asset_id?: number | null;
   transfer_account_id?: number | null;
+  secondary_instrument_id?: number | null;
+  secondary_manual_asset_id?: number | null;
+  secondary_quantity?: number | null;
+  fee_instrument_id?: number | null;
+  fee_manual_asset_id?: number | null;
+  fee_quantity?: number | null;
+  total_value?: number | null;
+  valuation_method?: string | null;
+  transfer_group_id?: string | null;
   note?: string | null;
 }
 

@@ -83,7 +83,7 @@ def test_full_schema_upgrade_and_downgrade(
             version = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert version == "0008_crypto_ledger_audit"
+        assert version == "0009_transfer_semantics"
 
     finally:
         engine.dispose()
@@ -370,7 +370,7 @@ def test_0006_investor_migration_round_trip_preserves_m8_data(
             count = connection.execute(
                 text("SELECT COUNT(*) FROM portfolio_transactions")
             ).scalar_one()
-        assert version == "0008_crypto_ledger_audit"
+        assert version == "0009_transfer_semantics"
         assert count == 1
     finally:
         engine.dispose()
@@ -444,7 +444,7 @@ def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
             profiles = connection.execute(
                 text("SELECT COUNT(*) FROM investor_profile_revisions")
             ).scalar_one()
-        assert version == "0008_crypto_ledger_audit"
+        assert version == "0009_transfer_semantics"
         assert accounts == 1
         assert profiles == 1
     finally:
@@ -479,7 +479,7 @@ def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
             symbols = connection.execute(text("SELECT symbol FROM instruments")).all()
-        assert version == "0008_crypto_ledger_audit"
+        assert version == "0009_transfer_semantics"
         assert symbols == [("AAPL",)]
     finally:
         engine.dispose()
@@ -767,5 +767,216 @@ def test_0008_schema_allows_unknown_opening_but_rejects_inconsistent_valuation(
             fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
         assert rows == [(2, None, None), (3, 0, "cost_basis")]
         assert fk_check == []
+    finally:
+        engine.dispose()
+
+
+def _transaction_snapshot(url: str) -> list[tuple]:
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            return connection.execute(
+                text(
+                    "SELECT id, account_id, transaction_type, quantity, unit_price, fee, "
+                    "currency, fx_rate, instrument_id, note, fingerprint "
+                    "FROM portfolio_transactions ORDER BY id"
+                )
+            ).all()
+    finally:
+        engine.dispose()
+
+
+def _assert_0009_integrity(url: str) -> None:
+    engine = _create_engine(url)
+    try:
+        indexes = {index["name"] for index in inspect(engine).get_indexes("portfolio_transactions")}
+        with engine.connect() as connection:
+            fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
+            instruments = connection.execute(text("SELECT symbol FROM instruments")).all()
+            accounts = connection.execute(
+                text("SELECT id, name, currency FROM portfolio_accounts ORDER BY id")
+            ).all()
+        assert {
+            "ix_portfolio_transactions_fingerprint",
+            "ix_portfolio_transactions_account_executed",
+            "ix_portfolio_transactions_executed_id",
+            "ix_portfolio_transactions_transfer_group",
+        }.issubset(indexes)
+        assert fk_check == []
+        assert instruments == [("AAPL",)]
+        assert accounts == [(1, "Ana Hesap", "USD")]
+    finally:
+        engine.dispose()
+
+
+def test_0009_transfer_chain_round_trip_preserves_data_indexes_and_fks(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0007_portfolio_reviews")
+    _seed_0007_ledger(url)
+    expected = _transaction_snapshot(url)
+
+    command.upgrade(config, "0008_crypto_ledger_audit")
+    assert _transaction_snapshot(url) == expected
+    command.upgrade(config, "0009_transfer_semantics")
+    assert _transaction_snapshot(url) == expected
+    _assert_0009_integrity(url)
+
+    command.downgrade(config, "0008_crypto_ledger_audit")
+    assert _transaction_snapshot(url) == expected
+    _assert_0009_integrity(url)
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert version == "0008_crypto_ledger_audit"
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "0009_transfer_semantics")
+    assert _transaction_snapshot(url) == expected
+    _assert_0009_integrity(url)
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert version == "0009_transfer_semantics"
+    finally:
+        engine.dispose()
+
+
+def test_0009_upgrade_rejects_existing_asset_transfer_rows(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0008_crypto_ledger_audit")
+    _seed_0007_ledger(url)
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, transfer_group_id, fingerprint) "
+                    "VALUES (2, 1, 'ASSET_TRANSFER_OUT', '2026-06-02 10:00:00', 100000000, "
+                    "100000000, 0, 'USD', 1, 1, 'legacy-pair', 'fp-legacy-transfer')"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    with pytest.raises(RuntimeError, match="0009 upgrade reddedildi"):
+        command.upgrade(config, "0009_transfer_semantics")
+
+    snapshot = _transaction_snapshot(url)
+    assert snapshot == [
+        (1, 1, "BUY", 100000000, 10000000000, 0, "USD", 1, 1, "seed", "fp-1"),
+        (
+            2,
+            1,
+            "ASSET_TRANSFER_OUT",
+            100000000,
+            100000000,
+            0,
+            "USD",
+            1,
+            1,
+            None,
+            "fp-legacy-transfer",
+        ),
+    ]
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert version == "0008_crypto_ledger_audit"
+    finally:
+        engine.dispose()
+
+
+def test_0009_constraints_and_downgrade_guard_for_transfer_semantics(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0009_transfer_semantics")
+    _seed_0007_ledger(url)
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, total_value, valuation_method, "
+                    "fingerprint) "
+                    "VALUES (2, 1, 'EXTERNAL_TRANSFER_IN', '2026-06-02 10:00:00', 100000000, "
+                    "100000000, 0, 'USD', 1, 1, 0, 'cost_basis', 'fp-external')"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, transfer_group_id, fingerprint) "
+                    "VALUES (3, 1, 'TOKEN_MIGRATION_OUT', '2026-06-03 10:00:00', 100000000, "
+                    "100000000, 0, 'USD', 1, 1, 'migration-1', 'fp-migration')"
+                )
+            )
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, total_value, fingerprint) "
+                    "VALUES (4, 1, 'EXTERNAL_TRANSFER_IN', '2026-06-04 10:00:00', 100000000, "
+                    "100000000, 0, 'USD', 1, 1, 100000000, 'fp-bad-external')"
+                )
+            )
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, transfer_group_id, fingerprint) "
+                    "VALUES (5, 1, 'EXTERNAL_TRANSFER_OUT', '2026-06-05 10:00:00', 100000000, "
+                    "100000000, 0, 'USD', 1, 1, 'forbidden-group', 'fp-bad-group')"
+                )
+            )
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, transfer_group_id, total_value, "
+                    "valuation_method, fingerprint) "
+                    "VALUES (6, 1, 'TOKEN_MIGRATION_IN', '2026-06-06 10:00:00', 100000000, "
+                    "100000000, 0, 'USD', 1, 1, 'migration-1', 0, 'cost_basis', 'fp-bad-mig')"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    with pytest.raises(RuntimeError, match="0009 downgrade reddedildi"):
+        command.downgrade(config, "0008_crypto_ledger_audit")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            count = connection.execute(
+                text("SELECT COUNT(*) FROM portfolio_transactions")
+            ).scalar_one()
+        assert version == "0009_transfer_semantics"
+        assert count == 3
     finally:
         engine.dispose()

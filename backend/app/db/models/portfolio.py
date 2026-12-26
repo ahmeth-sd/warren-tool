@@ -46,11 +46,15 @@ def _sql_in(column: str, values: tuple[str, ...]) -> str:
 _TRANSACTION_TYPE_SQL = _sql_in("transaction_type", TRANSACTION_TYPES)
 _ACCOUNT_ASSET_TYPES_SQL = (
     "('BUY', 'SELL', 'DIVIDEND', 'OPENING_BALANCE', 'SWAP', 'REWARD', "
-    "'ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT')"
+    "'ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT', "
+    "'EXTERNAL_TRANSFER_IN', 'EXTERNAL_TRANSFER_OUT', "
+    "'TOKEN_MIGRATION_IN', 'TOKEN_MIGRATION_OUT')"
 )
 _ASSET_REQUIRED_TYPES_SQL = (
     "('BUY', 'SELL', 'OPENING_BALANCE', 'SWAP', 'REWARD', "
-    "'ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT')"
+    "'ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT', "
+    "'EXTERNAL_TRANSFER_IN', 'EXTERNAL_TRANSFER_OUT', "
+    "'TOKEN_MIGRATION_IN', 'TOKEN_MIGRATION_OUT')"
 )
 _REWARD_METHODS_SQL = "(" + ", ".join(f"'{value}'" for value in REWARD_VALUATION_METHODS) + ")"
 
@@ -182,7 +186,8 @@ class PortfolioTransaction(Base):
             name="total_value_non_negative",
         ),
         CheckConstraint(
-            "total_value IS NULL OR transaction_type IN ('OPENING_BALANCE', 'REWARD')",
+            "total_value IS NULL OR transaction_type IN "
+            "('OPENING_BALANCE', 'REWARD', 'EXTERNAL_TRANSFER_IN')",
             name="total_value_only_for_valuation_types",
         ),
         CheckConstraint(
@@ -193,7 +198,10 @@ class PortfolioTransaction(Base):
             f"(transaction_type = 'REWARD' AND valuation_method IN {_REWARD_METHODS_SQL}) "
             "OR (transaction_type = 'OPENING_BALANCE' "
             "AND (valuation_method IS NULL OR valuation_method = 'cost_basis')) "
-            "OR (transaction_type NOT IN ('OPENING_BALANCE', 'REWARD') "
+            "OR (transaction_type = 'EXTERNAL_TRANSFER_IN' "
+            "AND (valuation_method IS NULL OR valuation_method = 'cost_basis')) "
+            "OR (transaction_type NOT IN "
+            "('OPENING_BALANCE', 'REWARD', 'EXTERNAL_TRANSFER_IN') "
             "AND valuation_method IS NULL)",
             name="valuation_method_consistency",
         ),
@@ -203,15 +211,25 @@ class PortfolioTransaction(Base):
             name="opening_unknown_cost_no_valuation",
         ),
         CheckConstraint(
+            "transaction_type != 'EXTERNAL_TRANSFER_IN' "
+            "OR (total_value IS NULL AND valuation_method IS NULL) "
+            "OR (total_value IS NOT NULL AND COALESCE(valuation_method, '') = 'cost_basis')",
+            name="external_transfer_in_valuation_consistency",
+        ),
+        CheckConstraint(
             "transaction_type != 'REWARD' "
             "OR (valuation_method = 'zero_cost' AND total_value = 0) "
             "OR (valuation_method IN ('verified_price', 'manual_value') AND total_value > 0)",
             name="reward_valuation_amount_consistency",
         ),
         CheckConstraint(
-            "(transaction_type IN ('ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT') "
+            "(transaction_type IN "
+            "('ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT', "
+            "'TOKEN_MIGRATION_IN', 'TOKEN_MIGRATION_OUT') "
             "AND transfer_group_id IS NOT NULL) "
-            "OR (transaction_type NOT IN ('ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT') "
+            "OR (transaction_type NOT IN "
+            "('ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT', "
+            "'TOKEN_MIGRATION_IN', 'TOKEN_MIGRATION_OUT') "
             "AND transfer_group_id IS NULL)",
             name="transfer_group_consistency",
         ),

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
 
@@ -89,6 +89,43 @@ class TransactionCreate(BaseModel):
 
 
 class AssetTransferCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_account_id: Annotated[int, Field(ge=1)]
+    destination_account_id: Annotated[int, Field(ge=1)]
+    out_instrument_id: Annotated[int | None, Field(ge=1)] = None
+    out_manual_asset_id: Annotated[int | None, Field(ge=1)] = None
+    out_quantity: PositiveDecimal
+    in_instrument_id: Annotated[int | None, Field(ge=1)] = None
+    in_manual_asset_id: Annotated[int | None, Field(ge=1)] = None
+    in_quantity: PositiveDecimal
+    out_executed_at: datetime
+    in_executed_at: datetime
+    currency: Annotated[str, Field(min_length=3, max_length=3)]
+    fx_rate: PositiveDecimal | None = None
+    transfer_group_id: Annotated[str, Field(min_length=1, max_length=64)]
+    note: str | None = None
+
+
+class ExternalTransferCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: Annotated[int, Field(ge=1)]
+    direction: Literal["in", "out"]
+    instrument_id: Annotated[int | None, Field(ge=1)] = None
+    manual_asset_id: Annotated[int | None, Field(ge=1)] = None
+    quantity: PositiveDecimal
+    executed_at: datetime
+    currency: Annotated[str, Field(min_length=3, max_length=3)]
+    fx_rate: PositiveDecimal | None = None
+    total_value: NonNegativeDecimal | None = None
+    valuation_method: Annotated[str | None, Field(max_length=20)] = None
+    note: str | None = None
+
+
+class TokenMigrationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     account_id: Annotated[int, Field(ge=1)]
     out_instrument_id: Annotated[int | None, Field(ge=1)] = None
     out_manual_asset_id: Annotated[int | None, Field(ge=1)] = None

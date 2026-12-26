@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -25,17 +25,20 @@ from app.db.models import (
 )
 from app.portfolio_constants import (
     ACCOUNT_TYPES,
-    ASSET_TRANSFER_TYPES,
     DECIMAL_SCALE,
     DUAL_ASSET_TRANSACTION_TYPES,
+    EXTERNAL_TRANSFER_TYPES,
     FEE_ASSET_TRANSACTION_TYPES,
     FX_PROVIDER_PAIRS,
     FX_SCALE,
+    LEGACY_EDITABLE_TRANSACTION_TYPES,
     MANUAL_ASSET_TYPES,
+    PAIRED_TRANSFER_TYPES,
     PORTFOLIO_STALE_AFTER_DAYS,
     REWARD_VALUATION_METHODS,
     SUPPORTED_CURRENCIES,
     TRANSACTION_TYPES,
+    TRANSFER_SEMANTIC_TYPES,
 )
 from app.providers.base import MarketDataProvider, MarketDataProviderError
 from app.services.portfolio_calculator import (
@@ -94,6 +97,43 @@ class TransactionInput:
     valuation_method: str | None = None
     transfer_group_id: str | None = None
     note: str | None = None
+
+
+_LEGACY_EDITABLE_TRANSACTION_FIELDS = frozenset(
+    {
+        "account_id",
+        "transaction_type",
+        "executed_at",
+        "quantity",
+        "unit_price",
+        "fee",
+        "currency",
+        "fx_rate",
+        "instrument_id",
+        "manual_asset_id",
+        "note",
+    }
+)
+_NON_ACCOUNTING_TRANSACTION_FIELDS = frozenset({"id", "fingerprint", "created_at", "updated_at"})
+# Any persisted or payload field outside the explicit legacy-editable set is
+# treated as an advanced accounting field.  Building this from the ORM model
+# and payload dataclass fails closed when new accounting columns are added.
+_ADVANCED_TRANSACTION_FIELDS = tuple(
+    sorted(
+        (
+            {column.name for column in PortfolioTransaction.__table__.columns}
+            | {item.name for item in fields(TransactionInput)}
+        )
+        - _LEGACY_EDITABLE_TRANSACTION_FIELDS
+        - _NON_ACCOUNTING_TRANSACTION_FIELDS
+    )
+)
+_READ_ONLY_TRANSACTION_MESSAGE = (
+    "Bu işlem salt okunurdur: genel düzenleme/silme yalnız BUY, SELL, DEPOSIT, "
+    "WITHDRAWAL, FEE ve DIVIDEND türlerinde, gelişmiş muhasebe alanları boşken "
+    "kullanılabilir. TRANSFER ve gelişmiş işlem kayıtları bu akıştan değiştirilemez "
+    "veya silinemez."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +203,32 @@ def _clean_text(value: str | None) -> str | None:
         return None
     cleaned = value.strip()
     return cleaned or None
+
+
+def _is_legacy_editable_transaction(transaction: PortfolioTransaction) -> bool:
+    transaction_type = transaction.transaction_type.strip().upper()
+    if transaction_type not in LEGACY_EDITABLE_TRANSACTION_TYPES:
+        return False
+    return all(getattr(transaction, field) is None for field in _ADVANCED_TRANSACTION_FIELDS)
+
+
+def _is_legacy_editable_payload(payload: TransactionInput) -> bool:
+    transaction_type = payload.transaction_type.strip().upper()
+    if transaction_type not in LEGACY_EDITABLE_TRANSACTION_TYPES:
+        return False
+    return all(getattr(payload, field, None) is None for field in _ADVANCED_TRANSACTION_FIELDS)
+
+
+def _require_legacy_editable_transaction(transaction: PortfolioTransaction) -> None:
+    if not _is_legacy_editable_transaction(transaction):
+        raise PortfolioConflictError(_READ_ONLY_TRANSACTION_MESSAGE)
+
+
+def _require_legacy_editable_payload(payload: TransactionInput) -> None:
+    if not _is_legacy_editable_payload(payload):
+        raise PortfolioConflictError(
+            _READ_ONLY_TRANSACTION_MESSAGE + " Yeni işlem verisi de bu kurala uygun değil."
+        )
 
 
 def _compute_fingerprint(
@@ -1063,30 +1129,60 @@ def _validate_transaction_payload(
                 raise PortfolioValidationError("Sıfır maliyetli ödülde toplam değer 0 olmalıdır.")
         elif total_value <= ZERO:
             raise PortfolioValidationError("Değerlenmiş ödülde toplam değer pozitif olmalıdır.")
+    elif tx_type == "EXTERNAL_TRANSFER_IN":
+        if fee != ZERO:
+            raise PortfolioValidationError("Dış transferde ücret alanı 0 olmalıdır.")
+        if total_value is not None:
+            if total_value < ZERO:
+                raise PortfolioValidationError("Toplam değer negatif olamaz.")
+            _check_scale(total_value, DECIMAL_SCALE, "Toplam değer")
+            if valuation_method != "cost_basis":
+                raise PortfolioValidationError(
+                    "Dış transfer girişinde bilinen maliyet için cost_basis gereklidir."
+                )
+        elif valuation_method is not None:
+            raise PortfolioValidationError(
+                "Maliyet tabanı bilinmeyen dış transfer girişinde değerleme yöntemi belirtilemez."
+            )
+    elif tx_type in TRANSFER_SEMANTIC_TYPES:
+        if fee != ZERO:
+            raise PortfolioValidationError(
+                "Transfer ve token migration işlemlerinde ücret alanı 0 olmalıdır."
+            )
+        if total_value is not None or valuation_method is not None:
+            raise PortfolioValidationError(
+                "Toplam değer/değerleme yöntemi transfer ve token migration işlemlerinde "
+                "kullanılamaz."
+            )
     elif total_value is not None or valuation_method is not None:
         raise PortfolioValidationError(
-            "Toplam değer/değerleme yöntemi yalnız OPENING_BALANCE/REWARD içindir."
+            "Toplam değer/değerleme yöntemi yalnız OPENING_BALANCE, REWARD ve "
+            "EXTERNAL_TRANSFER_IN içindir."
         )
 
     transfer_group_id = payload.transfer_group_id
-    if tx_type in ASSET_TRANSFER_TYPES:
+    if tx_type in PAIRED_TRANSFER_TYPES:
         cleaned_group = _clean_text(transfer_group_id)
         if cleaned_group is None:
             raise PortfolioValidationError("Varlık transferi transfer_group_id gerektirir.")
         if len(cleaned_group) > 64:
             raise PortfolioValidationError("transfer_group_id en fazla 64 karakter olabilir.")
-        if fee != ZERO:
-            raise PortfolioValidationError("Varlık transferinde ücret alanı 0 olmalıdır.")
         transfer_group_id = cleaned_group
     else:
         if transfer_group_id is not None:
             raise PortfolioValidationError(
-                "transfer_group_id yalnız varlık transferlerinde kullanılabilir."
+                "transfer_group_id yalnız iç transfer ve token migration işlemlerinde "
+                "kullanılabilir."
             )
         transfer_group_id = None
 
+    if tx_type in TRANSFER_SEMANTIC_TYPES and unit_price != Decimal("1"):
+        raise PortfolioValidationError(
+            "Transfer ve token migration işlemlerinde birim fiyat 1 olmalıdır."
+        )
+
     destination: PortfolioAccount | None = None
-    if tx_type in (
+    if tx_type in {
         "BUY",
         "SELL",
         "SWAP",
@@ -1094,7 +1190,11 @@ def _validate_transaction_payload(
         "REWARD",
         "ASSET_TRANSFER_IN",
         "ASSET_TRANSFER_OUT",
-    ):
+        "EXTERNAL_TRANSFER_IN",
+        "EXTERNAL_TRANSFER_OUT",
+        "TOKEN_MIGRATION_IN",
+        "TOKEN_MIGRATION_OUT",
+    }:
         if asset_currency is None:
             raise PortfolioValidationError(
                 "Varlık gerektiren işlemler bir varlık referansı gerektirir."
@@ -1262,18 +1362,19 @@ def create_transaction(
     return transaction
 
 
-def create_asset_transfer_pair(
+def _create_paired_transactions(
     session: Session,
     out_payload: TransactionInput,
     in_payload: TransactionInput,
+    *,
+    out_type: str,
+    in_type: str,
+    label: str,
 ) -> tuple[PortfolioTransaction, PortfolioTransaction]:
-    """Create a paired ASSET_TRANSFER_OUT/IN atomically after full replay."""
-    out_type = out_payload.transaction_type.strip().upper()
-    in_type = in_payload.transaction_type.strip().upper()
-    if out_type != "ASSET_TRANSFER_OUT" or in_type != "ASSET_TRANSFER_IN":
-        raise PortfolioValidationError(
-            "Varlık transferi çifti bir ASSET_TRANSFER_OUT ve bir ASSET_TRANSFER_IN gerektirir."
-        )
+    actual_out = out_payload.transaction_type.strip().upper()
+    actual_in = in_payload.transaction_type.strip().upper()
+    if actual_out != out_type or actual_in != in_type:
+        raise PortfolioValidationError(f"{label} çifti bir {out_type} ve bir {in_type} gerektirir.")
     out_values, out_fingerprint = _validate_transaction_payload(
         session,
         out_payload,
@@ -1290,7 +1391,7 @@ def create_asset_transfer_pair(
     )
     if out_values["transfer_group_id"] != in_values["transfer_group_id"]:
         raise PortfolioValidationError(
-            "Varlık transferi çifti aynı transfer_group_id değerini taşımalıdır."
+            f"{label} çifti aynı transfer_group_id değerini taşımalıdır."
         )
     accounts = {account.id: account for account in list_accounts(session)}
     instruments = _load_instruments(session)
@@ -1314,6 +1415,50 @@ def create_asset_transfer_pair(
     return out_transaction, in_transaction
 
 
+def create_asset_transfer_pair(
+    session: Session,
+    out_payload: TransactionInput,
+    in_payload: TransactionInput,
+) -> tuple[PortfolioTransaction, PortfolioTransaction]:
+    """Create an internal account-to-account ASSET_TRANSFER pair atomically."""
+    return _create_paired_transactions(
+        session,
+        out_payload,
+        in_payload,
+        out_type="ASSET_TRANSFER_OUT",
+        in_type="ASSET_TRANSFER_IN",
+        label="Varlık transferi",
+    )
+
+
+def create_token_migration_pair(
+    session: Session,
+    out_payload: TransactionInput,
+    in_payload: TransactionInput,
+) -> tuple[PortfolioTransaction, PortfolioTransaction]:
+    """Create a same-account TOKEN_MIGRATION pair atomically."""
+    return _create_paired_transactions(
+        session,
+        out_payload,
+        in_payload,
+        out_type="TOKEN_MIGRATION_OUT",
+        in_type="TOKEN_MIGRATION_IN",
+        label="Token migration",
+    )
+
+
+def create_external_transfer(
+    session: Session,
+    payload: TransactionInput,
+) -> PortfolioTransaction:
+    """Create one one-sided external wallet movement."""
+    if payload.transaction_type.strip().upper() not in EXTERNAL_TRANSFER_TYPES:
+        raise PortfolioValidationError(
+            "Dış transfer bir EXTERNAL_TRANSFER_IN veya EXTERNAL_TRANSFER_OUT gerektirir."
+        )
+    return create_transaction(session, payload, allow_duplicate=False)
+
+
 def get_transaction(session: Session, transaction_id: int) -> PortfolioTransaction:
     transaction = session.get(PortfolioTransaction, transaction_id)
     if transaction is None:
@@ -1329,6 +1474,10 @@ def update_transaction(
     allow_duplicate: bool = False,
 ) -> PortfolioTransaction:
     transaction = get_transaction(session, transaction_id)
+    # Validate both the stored record and the proposed replacement before any
+    # field is mutated, so advanced records cannot be overwritten or converted.
+    _require_legacy_editable_transaction(transaction)
+    _require_legacy_editable_payload(payload)
     values, fingerprint = _validate_transaction_payload(
         session, payload, existing_tx_id=transaction_id, allow_duplicate=allow_duplicate
     )
@@ -1342,6 +1491,7 @@ def update_transaction(
 
 def delete_transaction(session: Session, transaction_id: int) -> None:
     transaction = get_transaction(session, transaction_id)
+    _require_legacy_editable_transaction(transaction)
     accounts = {account.id: account for account in list_accounts(session)}
     instruments = _load_instruments(session)
     manual_assets = _load_manual_assets_map(session)

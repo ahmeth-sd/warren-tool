@@ -26,10 +26,29 @@ TRANSACTION_TYPES: Final[tuple[str, ...]] = (
     "REWARD",
     "ASSET_TRANSFER_IN",
     "ASSET_TRANSFER_OUT",
+    "EXTERNAL_TRANSFER_IN",
+    "EXTERNAL_TRANSFER_OUT",
+    "TOKEN_MIGRATION_IN",
+    "TOKEN_MIGRATION_OUT",
+)
+LEGACY_EDITABLE_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset(
+    {"BUY", "SELL", "DEPOSIT", "WITHDRAWAL", "FEE", "DIVIDEND"}
 )
 CASH_ONLY_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset({"DEPOSIT", "WITHDRAWAL", "FEE"})
 ASSET_REQUIRED_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset(
-    {"BUY", "SELL", "OPENING_BALANCE", "SWAP", "REWARD", "ASSET_TRANSFER_IN", "ASSET_TRANSFER_OUT"}
+    {
+        "BUY",
+        "SELL",
+        "OPENING_BALANCE",
+        "SWAP",
+        "REWARD",
+        "ASSET_TRANSFER_IN",
+        "ASSET_TRANSFER_OUT",
+        "EXTERNAL_TRANSFER_IN",
+        "EXTERNAL_TRANSFER_OUT",
+        "TOKEN_MIGRATION_IN",
+        "TOKEN_MIGRATION_OUT",
+    }
 )
 DUAL_ASSET_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset({"BUY", "SELL", "SWAP"})
 FEE_ASSET_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset({"BUY", "SELL", "SWAP"})
@@ -38,7 +57,18 @@ REWARD_VALUATION_METHODS: Final[tuple[str, ...]] = (
     "manual_value",
     "zero_cost",
 )
+# Internal account-to-account asset transfer pair.
 ASSET_TRANSFER_TYPES: Final[frozenset[str]] = frozenset({"ASSET_TRANSFER_IN", "ASSET_TRANSFER_OUT"})
+EXTERNAL_TRANSFER_TYPES: Final[frozenset[str]] = frozenset(
+    {"EXTERNAL_TRANSFER_IN", "EXTERNAL_TRANSFER_OUT"}
+)
+TOKEN_MIGRATION_TYPES: Final[frozenset[str]] = frozenset(
+    {"TOKEN_MIGRATION_IN", "TOKEN_MIGRATION_OUT"}
+)
+PAIRED_TRANSFER_TYPES: Final[frozenset[str]] = ASSET_TRANSFER_TYPES | TOKEN_MIGRATION_TYPES
+TRANSFER_SEMANTIC_TYPES: Final[frozenset[str]] = (
+    ASSET_TRANSFER_TYPES | EXTERNAL_TRANSFER_TYPES | TOKEN_MIGRATION_TYPES
+)
 
 # Crypto instruments use a dedicated canonical identity; stablecoins remain
 # separate tradable assets and are never silently treated as 1:1 USD cash.
@@ -60,6 +90,10 @@ OPERATION_LABELS_TR: Final[dict[str, str]] = {
     "REWARD": "Ödül Geliri",
     "ASSET_TRANSFER_IN": "Varlık Transferi (Giriş)",
     "ASSET_TRANSFER_OUT": "Varlık Transferi (Çıkış)",
+    "EXTERNAL_TRANSFER_IN": "Dış Cüzdan Transferi (Giriş)",
+    "EXTERNAL_TRANSFER_OUT": "Dış Cüzdan Transferi (Çıkış)",
+    "TOKEN_MIGRATION_IN": "Token Migration (Giriş)",
+    "TOKEN_MIGRATION_OUT": "Token Migration (Çıkış)",
 }
 
 MANUAL_ASSET_TYPES: Final[tuple[str, ...]] = ("gold", "ppf", "other")

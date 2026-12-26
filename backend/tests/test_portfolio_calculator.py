@@ -1563,7 +1563,7 @@ def test_token_migration_transfer_preserves_cost_basis_without_income_or_pnl() -
             ),
             crypto_tx(
                 2,
-                "ASSET_TRANSFER_IN",
+                "TOKEN_MIGRATION_IN",
                 2,
                 "20",
                 "1",
@@ -1573,7 +1573,7 @@ def test_token_migration_transfer_preserves_cost_basis_without_income_or_pnl() -
             ),
             crypto_tx(
                 3,
-                "ASSET_TRANSFER_OUT",
+                "TOKEN_MIGRATION_OUT",
                 2,
                 "10",
                 "1",
@@ -1605,7 +1605,7 @@ def test_token_migration_transfer_preserves_cost_basis_without_income_or_pnl() -
     assert ledger.accounts[1].transaction_count == 3
 
 
-def test_partial_asset_transfer_moves_proportional_cost_basis_without_pnl() -> None:
+def test_partial_token_migration_moves_proportional_cost_basis_without_pnl() -> None:
     ledger = calculate_ledger(
         accounts((1, "USD")),
         [
@@ -1620,7 +1620,7 @@ def test_partial_asset_transfer_moves_proportional_cost_basis_without_pnl() -> N
             ),
             crypto_tx(
                 2,
-                "ASSET_TRANSFER_OUT",
+                "TOKEN_MIGRATION_OUT",
                 2,
                 "4",
                 "1",
@@ -1629,7 +1629,7 @@ def test_partial_asset_transfer_moves_proportional_cost_basis_without_pnl() -> N
             ),
             crypto_tx(
                 3,
-                "ASSET_TRANSFER_IN",
+                "TOKEN_MIGRATION_IN",
                 3,
                 "4",
                 "1",
@@ -1668,7 +1668,7 @@ def test_asset_transfer_errors_are_explicit() -> None:
                 opening,
                 crypto_tx(
                     2,
-                    "ASSET_TRANSFER_OUT",
+                    "TOKEN_MIGRATION_OUT",
                     2,
                     "3",
                     "1",
@@ -1677,7 +1677,7 @@ def test_asset_transfer_errors_are_explicit() -> None:
                 ),
                 crypto_tx(
                     3,
-                    "ASSET_TRANSFER_IN",
+                    "TOKEN_MIGRATION_IN",
                     3,
                     "3",
                     "1",
@@ -1724,8 +1724,9 @@ def test_asset_transfer_errors_are_explicit() -> None:
                     2,
                     "1",
                     "1",
-                    instrument_id=6,
+                    instrument_id=5,
                     transfer_group_id="g",
+                    account_id=3,
                 ),
             ],
             {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
@@ -1955,7 +1956,7 @@ def test_unknown_cost_transfer_and_token_migration_preserve_unknown_without_pnl(
             ),
             crypto_tx(
                 2,
-                "ASSET_TRANSFER_OUT",
+                "TOKEN_MIGRATION_OUT",
                 2,
                 "10",
                 "1",
@@ -1965,13 +1966,14 @@ def test_unknown_cost_transfer_and_token_migration_preserve_unknown_without_pnl(
             ),
             crypto_tx(
                 3,
-                "ASSET_TRANSFER_IN",
+                "TOKEN_MIGRATION_IN",
                 3,
                 "20",
                 "1",
                 instrument_id=6,
                 transfer_group_id="unknown-mig",
                 fx_rate="12",
+                account_id=1,
             ),
         ],
         {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
@@ -2210,3 +2212,663 @@ def test_unknown_cost_sale_view_returns_null_realized_pnl_in_all_currencies() ->
     assert view.summary.realized_pnl_reporting is None
     assert view.summary.realized_price_effect is None
     assert view.summary.realized_fx_effect is None
+
+
+def test_internal_asset_transfer_moves_cost_basis_across_accounts_without_pnl() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD"), (2, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=5,
+                total_value="100",
+                valuation_method="cost_basis",
+                account_id=1,
+            ),
+            crypto_tx(
+                2,
+                "ASSET_TRANSFER_OUT",
+                2,
+                "4",
+                "1",
+                instrument_id=5,
+                transfer_group_id="internal-1",
+                account_id=1,
+            ),
+            crypto_tx(
+                3,
+                "ASSET_TRANSFER_IN",
+                2,
+                "4",
+                "1",
+                instrument_id=5,
+                transfer_group_id="internal-1",
+                account_id=2,
+            ),
+        ],
+        {OLD_TOKEN: "USD"},
+    )
+    source = ledger.asset_states[(OLD_TOKEN, 1)]
+    destination = ledger.asset_states[(OLD_TOKEN, 2)]
+    assert source.quantity == D("6")
+    assert source.cost_basis_asset == D("60")
+    assert source.realized_pnl_asset == ZERO
+    assert destination.quantity == D("4")
+    assert destination.cost_basis_asset == D("40")
+    assert destination.realized_pnl_asset == ZERO
+    assert ledger.accounts[1].cash_balance == ZERO
+    assert ledger.accounts[2].cash_balance == ZERO
+
+
+def test_internal_asset_transfer_preserves_unknown_and_known_zero_cost() -> None:
+    unknown_ledger = calculate_ledger(
+        accounts((1, "USD"), (2, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "5",
+                instrument_id=5,
+                total_value=None,
+                valuation_method=None,
+                account_id=1,
+            ),
+            crypto_tx(
+                2,
+                "ASSET_TRANSFER_OUT",
+                2,
+                "2",
+                "1",
+                instrument_id=5,
+                transfer_group_id="internal-unknown",
+                account_id=1,
+            ),
+            crypto_tx(
+                3,
+                "ASSET_TRANSFER_IN",
+                2,
+                "2",
+                "1",
+                instrument_id=5,
+                transfer_group_id="internal-unknown",
+                account_id=2,
+            ),
+        ],
+        {OLD_TOKEN: "USD"},
+    )
+    assert unknown_ledger.asset_states[(OLD_TOKEN, 1)].quantity == D("3")
+    assert unknown_ledger.asset_states[(OLD_TOKEN, 1)].cost_basis_asset is None
+    assert unknown_ledger.asset_states[(OLD_TOKEN, 2)].quantity == D("2")
+    assert unknown_ledger.asset_states[(OLD_TOKEN, 2)].cost_basis_asset is None
+    assert unknown_ledger.asset_states[(OLD_TOKEN, 2)].realized_pnl_asset == ZERO
+
+    zero_ledger = calculate_ledger(
+        accounts((1, "USD"), (2, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "5",
+                instrument_id=5,
+                total_value="0",
+                valuation_method="cost_basis",
+                account_id=1,
+            ),
+            crypto_tx(
+                2,
+                "ASSET_TRANSFER_OUT",
+                2,
+                "2",
+                "1",
+                instrument_id=5,
+                transfer_group_id="internal-zero",
+                account_id=1,
+            ),
+            crypto_tx(
+                3,
+                "ASSET_TRANSFER_IN",
+                2,
+                "2",
+                "1",
+                instrument_id=5,
+                transfer_group_id="internal-zero",
+                account_id=2,
+            ),
+        ],
+        {OLD_TOKEN: "USD"},
+    )
+    assert zero_ledger.asset_states[(OLD_TOKEN, 1)].cost_basis_asset == ZERO
+    assert zero_ledger.asset_states[(OLD_TOKEN, 2)].cost_basis_asset == ZERO
+    assert zero_ledger.asset_states[(OLD_TOKEN, 2)].avg_cost_asset == ZERO
+
+
+def test_internal_asset_transfer_rejects_invalid_pairs() -> None:
+    opening = crypto_tx(
+        1,
+        "OPENING_BALANCE",
+        1,
+        "10",
+        instrument_id=5,
+        total_value="100",
+        valuation_method="cost_basis",
+        account_id=1,
+    )
+    with pytest.raises(InvalidLedgerEntryError, match="farklı hesaplar"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "ASSET_TRANSFER_OUT",
+                    2,
+                    "4",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="same-account",
+                    account_id=1,
+                ),
+                crypto_tx(
+                    3,
+                    "ASSET_TRANSFER_IN",
+                    2,
+                    "4",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="same-account",
+                    account_id=1,
+                ),
+            ],
+            {OLD_TOKEN: "USD"},
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="aynı varlıkla"):
+        calculate_ledger(
+            accounts((1, "USD"), (2, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "ASSET_TRANSFER_OUT",
+                    2,
+                    "4",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="different-asset",
+                    account_id=1,
+                ),
+                crypto_tx(
+                    3,
+                    "ASSET_TRANSFER_IN",
+                    2,
+                    "4",
+                    "1",
+                    instrument_id=6,
+                    transfer_group_id="different-asset",
+                    account_id=2,
+                ),
+            ],
+            {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="miktarları aynı"):
+        calculate_ledger(
+            accounts((1, "USD"), (2, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "ASSET_TRANSFER_OUT",
+                    2,
+                    "4",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="quantity-mismatch",
+                    account_id=1,
+                ),
+                crypto_tx(
+                    3,
+                    "ASSET_TRANSFER_IN",
+                    2,
+                    "3",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="quantity-mismatch",
+                    account_id=2,
+                ),
+            ],
+            {OLD_TOKEN: "USD"},
+        )
+
+
+def test_external_transfers_handle_known_zero_and_unknown_cost_without_pnl() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=5,
+                total_value="100",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                2,
+                "EXTERNAL_TRANSFER_OUT",
+                2,
+                "4",
+                "1",
+                instrument_id=5,
+            ),
+            crypto_tx(
+                3,
+                "EXTERNAL_TRANSFER_IN",
+                3,
+                "4",
+                "1",
+                instrument_id=5,
+                total_value="80",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                4,
+                "EXTERNAL_TRANSFER_IN",
+                4,
+                "5",
+                "1",
+                instrument_id=6,
+                total_value="0",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                5,
+                "EXTERNAL_TRANSFER_IN",
+                5,
+                "2",
+                "1",
+                instrument_id=2,
+            ),
+            crypto_tx(
+                6,
+                "EXTERNAL_TRANSFER_OUT",
+                6,
+                "1",
+                "1",
+                instrument_id=2,
+            ),
+            crypto_tx(
+                7,
+                "EXTERNAL_TRANSFER_IN",
+                7,
+                "2",
+                "1",
+                instrument_id=2,
+                total_value="50",
+                valuation_method="cost_basis",
+            ),
+        ],
+        {OLD_TOKEN: "USD", NEW_TOKEN: "USD", ETH: "USD"},
+    )
+    known = ledger.asset_states[(OLD_TOKEN, 1)]
+    assert known.quantity == D("10")
+    assert known.cost_basis_asset == D("140")
+    assert known.avg_cost_asset == D("14")
+    assert known.realized_pnl_asset == ZERO
+    zero = ledger.asset_states[(NEW_TOKEN, 1)]
+    assert zero.quantity == D("5")
+    assert zero.cost_basis_asset == ZERO
+    assert zero.realized_pnl_asset == ZERO
+    unknown = ledger.asset_states[(ETH, 1)]
+    assert unknown.quantity == D("3")
+    assert unknown.cost_basis_asset is None
+    assert unknown.avg_cost_asset is None
+    assert unknown.realized_pnl_asset == ZERO
+    assert ledger.accounts[1].cash_balance == ZERO
+    assert ledger.accounts[1].fees_total == ZERO
+
+
+def test_external_transfer_validation_rejects_forbidden_fields() -> None:
+    opening = crypto_tx(
+        1,
+        "OPENING_BALANCE",
+        1,
+        "10",
+        instrument_id=5,
+        total_value="100",
+        valuation_method="cost_basis",
+    )
+    with pytest.raises(InvalidLedgerEntryError, match="birlikte verilmelidir"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "EXTERNAL_TRANSFER_IN",
+                    2,
+                    "2",
+                    "1",
+                    instrument_id=5,
+                    total_value="20",
+                ),
+            ],
+            {OLD_TOKEN: "USD"},
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="kullanılamaz"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "EXTERNAL_TRANSFER_OUT",
+                    2,
+                    "2",
+                    "1",
+                    instrument_id=5,
+                    total_value="20",
+                    valuation_method="cost_basis",
+                ),
+            ],
+            {OLD_TOKEN: "USD"},
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="transfer_group_id"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "EXTERNAL_TRANSFER_OUT",
+                    2,
+                    "2",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="not-allowed",
+                ),
+            ],
+            {OLD_TOKEN: "USD"},
+        )
+
+
+def test_token_migration_merges_into_existing_target_and_preserves_unknown() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "100",
+                "5",
+                instrument_id=5,
+                total_value="500",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                2,
+                "OPENING_BALANCE",
+                1,
+                "20",
+                "5",
+                instrument_id=6,
+                total_value="100",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                3,
+                "TOKEN_MIGRATION_IN",
+                2,
+                "50",
+                "1",
+                instrument_id=6,
+                transfer_group_id="migration-merge",
+            ),
+            crypto_tx(
+                4,
+                "TOKEN_MIGRATION_OUT",
+                2,
+                "40",
+                "1",
+                instrument_id=5,
+                transfer_group_id="migration-merge",
+            ),
+        ],
+        {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+    )
+    source = ledger.asset_states[(OLD_TOKEN, 1)]
+    target = ledger.asset_states[(NEW_TOKEN, 1)]
+    assert source.quantity == D("60")
+    assert source.cost_basis_asset == D("300")
+    assert source.avg_cost_asset == D("5")
+    assert target.quantity == D("70")
+    assert target.cost_basis_asset == D("300")
+    assert target.avg_cost_asset == D("300") / D("70")
+    assert source.realized_pnl_asset == ZERO
+    assert target.realized_pnl_asset == ZERO
+
+    unknown_ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=5,
+            ),
+            crypto_tx(
+                2,
+                "OPENING_BALANCE",
+                1,
+                "5",
+                "10",
+                instrument_id=6,
+                total_value="50",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                3,
+                "TOKEN_MIGRATION_OUT",
+                2,
+                "4",
+                "1",
+                instrument_id=5,
+                transfer_group_id="migration-unknown",
+            ),
+            crypto_tx(
+                4,
+                "TOKEN_MIGRATION_IN",
+                2,
+                "3",
+                "1",
+                instrument_id=6,
+                transfer_group_id="migration-unknown",
+            ),
+        ],
+        {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+    )
+    assert unknown_ledger.asset_states[(OLD_TOKEN, 1)].quantity == D("6")
+    assert unknown_ledger.asset_states[(OLD_TOKEN, 1)].cost_basis_asset is None
+    target_unknown = unknown_ledger.asset_states[(NEW_TOKEN, 1)]
+    assert target_unknown.quantity == D("8")
+    assert target_unknown.cost_basis_asset is None
+    assert target_unknown.avg_cost_asset is None
+    assert target_unknown.realized_pnl_asset == ZERO
+
+    zero_ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "5",
+                instrument_id=5,
+                total_value="0",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                2,
+                "OPENING_BALANCE",
+                1,
+                "2",
+                "10",
+                instrument_id=6,
+                total_value="20",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                3,
+                "TOKEN_MIGRATION_OUT",
+                2,
+                "2",
+                "1",
+                instrument_id=5,
+                transfer_group_id="migration-zero",
+            ),
+            crypto_tx(
+                4,
+                "TOKEN_MIGRATION_IN",
+                2,
+                "2",
+                "1",
+                instrument_id=6,
+                transfer_group_id="migration-zero",
+            ),
+        ],
+        {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+    )
+    assert zero_ledger.asset_states[(OLD_TOKEN, 1)].quantity == D("3")
+    assert zero_ledger.asset_states[(OLD_TOKEN, 1)].cost_basis_asset == ZERO
+    zero_target = zero_ledger.asset_states[(NEW_TOKEN, 1)]
+    assert zero_target.quantity == D("4")
+    assert zero_target.cost_basis_asset == D("20")
+    assert zero_target.avg_cost_asset == D("5")
+
+
+def test_token_migration_rejects_same_account_mismatch_fee_and_total_value() -> None:
+    opening = crypto_tx(
+        1,
+        "OPENING_BALANCE",
+        1,
+        "10",
+        instrument_id=5,
+        total_value="100",
+        valuation_method="cost_basis",
+        account_id=1,
+    )
+    with pytest.raises(InvalidLedgerEntryError, match="aynı hesapta"):
+        calculate_ledger(
+            accounts((1, "USD"), (2, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "TOKEN_MIGRATION_OUT",
+                    2,
+                    "4",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="migration-cross-account",
+                    account_id=1,
+                ),
+                crypto_tx(
+                    3,
+                    "TOKEN_MIGRATION_IN",
+                    2,
+                    "4",
+                    "1",
+                    instrument_id=6,
+                    transfer_group_id="migration-cross-account",
+                    account_id=2,
+                ),
+            ],
+            {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="farklı varlıklar"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "TOKEN_MIGRATION_OUT",
+                    2,
+                    "4",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="migration-same-asset",
+                ),
+                crypto_tx(
+                    3,
+                    "TOKEN_MIGRATION_IN",
+                    2,
+                    "4",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="migration-same-asset",
+                ),
+            ],
+            {OLD_TOKEN: "USD"},
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="kullanılamaz"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "TOKEN_MIGRATION_OUT",
+                    2,
+                    "4",
+                    "1",
+                    instrument_id=5,
+                    transfer_group_id="migration-value",
+                    total_value="20",
+                    valuation_method="cost_basis",
+                ),
+                crypto_tx(
+                    3,
+                    "TOKEN_MIGRATION_IN",
+                    2,
+                    "4",
+                    "1",
+                    instrument_id=6,
+                    transfer_group_id="migration-value",
+                ),
+            ],
+            {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="ücret alanı 0"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                opening,
+                crypto_tx(
+                    2,
+                    "TOKEN_MIGRATION_OUT",
+                    2,
+                    "4",
+                    "1",
+                    fee="1",
+                    instrument_id=5,
+                    transfer_group_id="migration-fee",
+                ),
+                crypto_tx(
+                    3,
+                    "TOKEN_MIGRATION_IN",
+                    2,
+                    "4",
+                    "1",
+                    instrument_id=6,
+                    transfer_group_id="migration-fee",
+                ),
+            ],
+            {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
+        )

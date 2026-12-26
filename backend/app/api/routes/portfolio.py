@@ -27,6 +27,7 @@ from app.api.schemas.portfolio import (
     AccountUpdate,
     AssetTransferCreate,
     AssetTransferRead,
+    ExternalTransferCreate,
     FxRateManualCreate,
     FxRateRead,
     FxRateUpsertResponse,
@@ -41,6 +42,7 @@ from app.api.schemas.portfolio import (
     ManualAssetValuationCreate,
     ManualAssetValuationRead,
     PortfolioOverviewResponse,
+    TokenMigrationCreate,
     TransactionCreate,
     TransactionRead,
 )
@@ -362,7 +364,95 @@ def create_asset_transfer(
     db: Annotated[Session, Depends(get_db)],
     body: AssetTransferCreate,
 ) -> AssetTransferRead:
-    """Create a paired asset-out/in transfer atomically (token migration etc.)."""
+    """Create an internal paired asset-out/in account transfer atomically."""
+    common = {
+        "unit_price": Decimal("1"),
+        "fee": Decimal("0"),
+        "currency": body.currency,
+        "fx_rate": body.fx_rate,
+        "transfer_group_id": body.transfer_group_id,
+        "note": body.note,
+    }
+    out_payload = TransactionInput(
+        **common,
+        account_id=body.source_account_id,
+        transaction_type="ASSET_TRANSFER_OUT",
+        executed_at=body.out_executed_at,
+        quantity=body.out_quantity,
+        instrument_id=body.out_instrument_id,
+        manual_asset_id=body.out_manual_asset_id,
+    )
+    in_payload = TransactionInput(
+        **common,
+        account_id=body.destination_account_id,
+        transaction_type="ASSET_TRANSFER_IN",
+        executed_at=body.in_executed_at,
+        quantity=body.in_quantity,
+        instrument_id=body.in_instrument_id,
+        manual_asset_id=body.in_manual_asset_id,
+    )
+    try:
+        out_transaction, in_transaction = portfolio_service.create_asset_transfer_pair(
+            db, out_payload, in_payload
+        )
+    except PortfolioError as exc:
+        db.rollback()
+        _raise_http(exc)
+    db.commit()
+    db.refresh(out_transaction)
+    db.refresh(in_transaction)
+    return AssetTransferRead(
+        out_transaction=_transaction_to_read(out_transaction),
+        in_transaction=_transaction_to_read(in_transaction),
+    )
+
+
+@router.post(
+    "/external-transfers",
+    response_model=TransactionRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_external_transfer(
+    db: Annotated[Session, Depends(get_db)],
+    body: ExternalTransferCreate,
+) -> TransactionRead:
+    """Create one one-sided external-wallet in/out movement."""
+    transaction_type = "EXTERNAL_TRANSFER_IN" if body.direction == "in" else "EXTERNAL_TRANSFER_OUT"
+    payload = TransactionInput(
+        account_id=body.account_id,
+        transaction_type=transaction_type,
+        executed_at=body.executed_at,
+        quantity=body.quantity,
+        unit_price=Decimal("1"),
+        fee=Decimal("0"),
+        currency=body.currency,
+        fx_rate=body.fx_rate,
+        instrument_id=body.instrument_id,
+        manual_asset_id=body.manual_asset_id,
+        total_value=body.total_value,
+        valuation_method=body.valuation_method,
+        note=body.note,
+    )
+    try:
+        transaction = portfolio_service.create_external_transfer(db, payload)
+    except PortfolioError as exc:
+        db.rollback()
+        _raise_http(exc)
+    db.commit()
+    db.refresh(transaction)
+    return _transaction_to_read(transaction)
+
+
+@router.post(
+    "/token-migrations",
+    response_model=AssetTransferRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_token_migration(
+    db: Annotated[Session, Depends(get_db)],
+    body: TokenMigrationCreate,
+) -> AssetTransferRead:
+    """Create a same-account token migration pair atomically."""
     common = {
         "account_id": body.account_id,
         "unit_price": Decimal("1"),
@@ -374,7 +464,7 @@ def create_asset_transfer(
     }
     out_payload = TransactionInput(
         **common,
-        transaction_type="ASSET_TRANSFER_OUT",
+        transaction_type="TOKEN_MIGRATION_OUT",
         executed_at=body.out_executed_at,
         quantity=body.out_quantity,
         instrument_id=body.out_instrument_id,
@@ -382,14 +472,14 @@ def create_asset_transfer(
     )
     in_payload = TransactionInput(
         **common,
-        transaction_type="ASSET_TRANSFER_IN",
+        transaction_type="TOKEN_MIGRATION_IN",
         executed_at=body.in_executed_at,
         quantity=body.in_quantity,
         instrument_id=body.in_instrument_id,
         manual_asset_id=body.in_manual_asset_id,
     )
     try:
-        out_transaction, in_transaction = portfolio_service.create_asset_transfer_pair(
+        out_transaction, in_transaction = portfolio_service.create_token_migration_pair(
             db, out_payload, in_payload
         )
     except PortfolioError as exc:

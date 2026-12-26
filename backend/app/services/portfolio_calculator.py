@@ -28,11 +28,14 @@ from app.portfolio_constants import (
     ASSET_TRANSFER_TYPES,
     CASH_ONLY_TRANSACTION_TYPES,
     DUAL_ASSET_TRANSACTION_TYPES,
+    EXTERNAL_TRANSFER_TYPES,
     FEE_ASSET_TRANSACTION_TYPES,
+    PAIRED_TRANSFER_TYPES,
     PORTFOLIO_STALE_AFTER_DAYS,
     REWARD_VALUATION_METHODS,
     SUPPORTED_CURRENCIES,
     TRANSACTION_TYPES,
+    TRANSFER_SEMANTIC_TYPES,
 )
 
 ZERO = Decimal("0")
@@ -367,7 +370,9 @@ def _fee_asset_key(transaction: LedgerTransaction) -> AssetKey | None:
 
 
 def _sort_key(transaction: LedgerTransaction) -> tuple[datetime, int, int, int]:
-    transfer_in_rank = 1 if transaction.transaction_type == "ASSET_TRANSFER_IN" else 0
+    transfer_in_rank = (
+        1 if transaction.transaction_type in {"ASSET_TRANSFER_IN", "TOKEN_MIGRATION_IN"} else 0
+    )
     return (
         transaction.executed_at,
         0 if transaction.id is not None else 1,
@@ -811,24 +816,62 @@ def calculate_ledger(
             "avg_fx": avg_fx,
         }
 
-    transfer_groups: dict[str, dict[str, list[LedgerTransaction]]] = {}
+    transfer_groups: dict[str, list[LedgerTransaction]] = {}
     for candidate in transactions:
-        if candidate.transaction_type in ASSET_TRANSFER_TYPES:
+        if candidate.transaction_type in PAIRED_TRANSFER_TYPES:
             group_id = candidate.transfer_group_id
             _require(
                 group_id is not None and bool(group_id.strip()),
                 "Varlık transferi transfer_group_id gerektirir.",
             )
             assert group_id is not None
-            side = "IN" if candidate.transaction_type == "ASSET_TRANSFER_IN" else "OUT"
-            transfer_groups.setdefault(group_id, {"IN": [], "OUT": []})[side].append(candidate)
-    for group_id, pair in transfer_groups.items():
+            transfer_groups.setdefault(group_id, []).append(candidate)
+    for group_id, members in transfer_groups.items():
         _require(
-            len(pair["OUT"]) == 1 and len(pair["IN"]) == 1,
+            len(members) == 2,
             f"Varlık transferi çifti eksik veya çoklu (transfer_group_id={group_id}).",
         )
-        out_tx = pair["OUT"][0]
-        in_tx = pair["IN"][0]
+        out_tx = next((tx for tx in members if tx.transaction_type.endswith("_OUT")), None)
+        in_tx = next((tx for tx in members if tx.transaction_type.endswith("_IN")), None)
+        _require(
+            out_tx is not None and in_tx is not None,
+            f"Varlık transferi çifti bir çıkış ve bir giriş gerektirir "
+            f"(transfer_group_id={group_id}).",
+        )
+        assert out_tx is not None and in_tx is not None
+        out_asset = _tx_asset_key(out_tx)
+        in_asset = _tx_asset_key(in_tx)
+        if out_tx.transaction_type in ASSET_TRANSFER_TYPES:
+            _require(
+                in_tx.transaction_type == "ASSET_TRANSFER_IN",
+                f"İç transfer çifti aynı aileden olmalıdır (transfer_group_id={group_id}).",
+            )
+            _require(
+                out_tx.account_id != in_tx.account_id,
+                "İç transfer farklı hesaplar arasında olmalıdır.",
+            )
+            _require(
+                out_asset is not None and in_asset is not None and out_asset == in_asset,
+                "İç transfer aynı varlıkla yapılmalıdır.",
+            )
+            _require(
+                out_tx.quantity == in_tx.quantity,
+                "İç transfer çıkış ve giriş miktarları aynı olmalıdır.",
+            )
+        else:
+            _require(
+                out_tx.transaction_type == "TOKEN_MIGRATION_OUT"
+                and in_tx.transaction_type == "TOKEN_MIGRATION_IN",
+                f"Token migration çifti aynı aileden olmalıdır (transfer_group_id={group_id}).",
+            )
+            _require(
+                out_tx.account_id == in_tx.account_id,
+                "Token migration aynı hesapta yapılmalıdır.",
+            )
+            _require(
+                out_asset is not None and in_asset is not None and out_asset != in_asset,
+                "Token migration farklı varlıklar arasında yapılmalıdır.",
+            )
         _require(
             out_tx.executed_at <= in_tx.executed_at,
             "Varlık transferi çıkışı girişinden sonra olamaz.",
@@ -924,22 +967,55 @@ def calculate_ledger(
                     tx.total_value is not None or tx.valuation_method is None,
                     "Maliyet tabanı bilinmeyen açılış bakiyesinde değerleme yöntemi belirtilemez.",
                 )
+        elif tx_type == "EXTERNAL_TRANSFER_IN":
+            _require(tx.fee == ZERO, "Dış transferde ücret alanı 0 olmalıdır.")
+            _require(
+                tx.total_value is None or tx.total_value >= ZERO,
+                "Dış transfer girişi negatif olmayan toplam maliyet gerektirir.",
+            )
+            _require(
+                tx.valuation_method in (None, "cost_basis"),
+                "Dış transfer girişinde değerleme yöntemi cost_basis olmalıdır.",
+            )
+            _require(
+                (tx.total_value is None and tx.valuation_method is None)
+                or (tx.total_value is not None and tx.valuation_method == "cost_basis"),
+                "Dış transfer girişinde bilinen maliyet total_value ve cost_basis birlikte "
+                "verilmelidir; bilinmeyen maliyette ikisi de boş olmalıdır.",
+            )
+        elif tx_type in TRANSFER_SEMANTIC_TYPES:
+            _require(
+                tx.fee == ZERO,
+                "Transfer ve token migration işlemlerinde ücret alanı 0 olmalıdır.",
+            )
+            _require(
+                tx.total_value is None and tx.valuation_method is None,
+                "Toplam değer/değerleme yöntemi transfer ve token migration işlemlerinde "
+                "kullanılamaz.",
+            )
         else:
             _require(
                 tx.total_value is None and tx.valuation_method is None,
-                "Toplam değer/değerleme yöntemi yalnız OPENING_BALANCE/REWARD içindir.",
+                "Toplam değer/değerleme yöntemi yalnız OPENING_BALANCE, REWARD ve "
+                "EXTERNAL_TRANSFER_IN içindir.",
             )
 
-        if tx_type in ASSET_TRANSFER_TYPES:
+        if tx_type in TRANSFER_SEMANTIC_TYPES:
+            _require(
+                tx.unit_price == ONE,
+                "Transfer ve token migration işlemlerinde birim fiyat 1 olmalıdır.",
+            )
+
+        if tx_type in PAIRED_TRANSFER_TYPES:
             _require(
                 tx.transfer_group_id is not None and bool(tx.transfer_group_id.strip()),
                 "Varlık transferi transfer_group_id gerektirir.",
             )
-            _require(tx.fee == ZERO, "Varlık transferinde ücret alanı 0 olmalıdır.")
         else:
             _require(
                 tx.transfer_group_id is None,
-                "transfer_group_id yalnız varlık transferlerinde kullanılabilir.",
+                "transfer_group_id yalnız iç transfer ve token migration işlemlerinde "
+                "kullanılabilir.",
             )
 
     def _handle_enhanced_trade(
@@ -1241,12 +1317,15 @@ def calculate_ledger(
             _handle_enhanced_trade(tx, account, state, asset_key, tx_type=tx_type)
             continue
 
-        if tx_type in ASSET_TRANSFER_TYPES:
+        if tx_type in PAIRED_TRANSFER_TYPES:
             assert state is not None
-            _require(tx.fee == ZERO, "Varlık transferinde ücret alanı 0 olmalıdır.")
+            _require(
+                tx.fee == ZERO,
+                "Transfer ve token migration işlemlerinde ücret alanı 0 olmalıdır.",
+            )
             assert tx.transfer_group_id is not None
             group_id = tx.transfer_group_id
-            if tx_type == "ASSET_TRANSFER_OUT":
+            if tx_type.endswith("_OUT"):
                 _require(
                     group_id not in pending_transfers,
                     f"Varlık transferi çıkışı birden fazla kez görüldü ({group_id}).",
@@ -1275,6 +1354,8 @@ def calculate_ledger(
             reporting_cost_added: Decimal | None | object = _MISSING
             if reporting is not None:
                 reporting_cost_added = pending_reporting
+            # The total cost removed from the source is transferred as-is; it is
+            # never rescaled by the target quantity (token migration semantics).
             _acquire_state(
                 tx,
                 account,
@@ -1282,6 +1363,37 @@ def calculate_ledger(
                 tx.quantity,
                 pending_cost,
                 pending_avg_fx if pending_avg_fx is not None else tx.fx_rate,
+                reporting_cost_added=reporting_cost_added,
+            )
+            account.transaction_count += 1
+            continue
+
+        if tx_type in EXTERNAL_TRANSFER_TYPES:
+            assert state is not None
+            _require(tx.fee == ZERO, "Dış transferde ücret alanı 0 olmalıdır.")
+            assert tx.transfer_group_id is None
+            if tx_type == "EXTERNAL_TRANSFER_OUT":
+                _remove_cost_basis(tx, account, state, tx.quantity)
+                account.transaction_count += 1
+                continue
+            cost_added = tx.total_value
+            primary_rate: Decimal | None | object = _MISSING
+            reporting_cost_added = _MISSING
+            if reporting is not None and cost_added is not None:
+                if cost_added == ZERO:
+                    reporting_cost_added = ZERO
+                else:
+                    primary_rate = _rate_asset_to_reporting(
+                        tx, state.asset_currency, account.currency, state=state
+                    )
+            _acquire_state(
+                tx,
+                account,
+                state,
+                tx.quantity,
+                cost_added,
+                tx.fx_rate,
+                reporting_rate=primary_rate,
                 reporting_cost_added=reporting_cost_added,
             )
             account.transaction_count += 1

@@ -2219,14 +2219,15 @@ def test_crypto_transactions_validate_and_round_trip_api(
     assert overview["accounts"][0]["cash_balance"] == pytest.approx(0)
 
 
-def test_asset_transfer_pair_is_required_and_paired_through_api(
+def test_internal_asset_transfer_pair_is_required_and_paired_through_api(
     portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
 ) -> None:
     client, _provider, factory, _ids = portfolio_context
-    account = make_account(client, "Transfer USD", "USD")
+    source = make_account(client, "Transfer Kaynak USD", "USD")
+    destination = make_account(client, "Transfer Hedef USD", "USD")
     old_id = _add_crypto_instrument(factory, "OLD", "Old Token")
     new_id = _add_crypto_instrument(factory, "NEW", "New Token")
-    base = {"account_id": account["id"], "currency": "USD", "fee": 0}
+    base = {"account_id": source["id"], "currency": "USD", "fee": 0}
     post_tx(
         client,
         **base,
@@ -2245,39 +2246,451 @@ def test_asset_transfer_pair_is_required_and_paired_through_api(
         "quantity": 10,
         "unit_price": 1,
         "instrument_id": old_id,
-        "transfer_group_id": "token-migration-1",
+        "transfer_group_id": "internal-transfer-1",
     }
     orphan = client.post(f"{BASE}/transactions", json=out_payload)
     assert orphan.status_code == 422
     assert "çifti" in orphan.json()["detail"]
-    pair_response = client.post(
+
+    same_account = client.post(
         f"{BASE}/asset-transfers",
         json={
-            "account_id": account["id"],
+            "source_account_id": source["id"],
+            "destination_account_id": source["id"],
             "out_instrument_id": old_id,
             "out_quantity": 10,
-            "in_instrument_id": new_id,
-            "in_quantity": 20,
+            "in_instrument_id": old_id,
+            "in_quantity": 10,
             "out_executed_at": "2026-01-02T10:00:00",
             "in_executed_at": "2026-01-02T10:00:00",
             "currency": "USD",
-            "transfer_group_id": "token-migration-1",
+            "transfer_group_id": "internal-same-account",
+        },
+    )
+    assert same_account.status_code == 422, same_account.text
+    assert "farklı hesaplar" in same_account.json()["detail"]
+
+    different_asset = client.post(
+        f"{BASE}/asset-transfers",
+        json={
+            "source_account_id": source["id"],
+            "destination_account_id": destination["id"],
+            "out_instrument_id": old_id,
+            "out_quantity": 10,
+            "in_instrument_id": new_id,
+            "in_quantity": 10,
+            "out_executed_at": "2026-01-02T10:00:00",
+            "in_executed_at": "2026-01-02T10:00:00",
+            "currency": "USD",
+            "transfer_group_id": "internal-different-asset",
+        },
+    )
+    assert different_asset.status_code == 422, different_asset.text
+    assert "aynı varlıkla" in different_asset.json()["detail"]
+
+    quantity_mismatch = client.post(
+        f"{BASE}/asset-transfers",
+        json={
+            "source_account_id": source["id"],
+            "destination_account_id": destination["id"],
+            "out_instrument_id": old_id,
+            "out_quantity": 10,
+            "in_instrument_id": old_id,
+            "in_quantity": 9,
+            "out_executed_at": "2026-01-02T10:00:00",
+            "in_executed_at": "2026-01-02T10:00:00",
+            "currency": "USD",
+            "transfer_group_id": "internal-quantity-mismatch",
+        },
+    )
+    assert quantity_mismatch.status_code == 422, quantity_mismatch.text
+    assert "miktarları aynı" in quantity_mismatch.json()["detail"]
+
+    pair_response = client.post(
+        f"{BASE}/asset-transfers",
+        json={
+            "source_account_id": source["id"],
+            "destination_account_id": destination["id"],
+            "out_instrument_id": old_id,
+            "out_quantity": 10,
+            "in_instrument_id": old_id,
+            "in_quantity": 10,
+            "out_executed_at": "2026-01-02T10:00:00",
+            "in_executed_at": "2026-01-02T10:00:00",
+            "currency": "USD",
+            "transfer_group_id": "internal-transfer-1",
         },
     )
     assert pair_response.status_code == 201, pair_response.text
     pair = pair_response.json()
     assert pair["out_transaction"]["transaction_type"] == "ASSET_TRANSFER_OUT"
-    assert pair["out_transaction"]["transfer_group_id"] == "token-migration-1"
+    assert pair["out_transaction"]["account_id"] == source["id"]
+    assert pair["out_transaction"]["transfer_group_id"] == "internal-transfer-1"
     assert pair["in_transaction"]["transaction_type"] == "ASSET_TRANSFER_IN"
-    assert pair["in_transaction"]["symbol"] == "NEW"
+    assert pair["in_transaction"]["account_id"] == destination["id"]
+    assert pair["in_transaction"]["symbol"] == "OLD"
 
     overview = get_overview(client, "USD")
     positions = {position["symbol"]: position for position in overview["positions"]}
-    assert "OLD" not in positions
-    assert positions["NEW"]["quantity"] == pytest.approx(20)
-    assert positions["NEW"]["avg_cost"] == pytest.approx(5)
-    assert positions["NEW"]["realized_pnl"] == pytest.approx(0)
+    assert positions["OLD"]["quantity"] == pytest.approx(10)
+    assert positions["OLD"]["cost_basis"] == pytest.approx(100)
+    assert positions["OLD"]["realized_pnl"] == pytest.approx(0)
+    assert all(account["cash_balance"] == pytest.approx(0) for account in overview["accounts"])
+
+
+def test_token_migration_transfers_total_cost_and_merges_target_wac_via_api(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, _ids = portfolio_context
+    account = make_account(client, "Migration USD", "USD")
+    old_id = _add_crypto_instrument(factory, "MOLD", "Migration Old")
+    new_id = _add_crypto_instrument(factory, "MNEW", "Migration New")
+    unknown_old_id = _add_crypto_instrument(factory, "UOLD", "Unknown Old")
+    unknown_target_id = _add_crypto_instrument(factory, "UTGT", "Unknown Target")
+    base = {"account_id": account["id"], "currency": "USD", "fee": 0}
+
+    post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T10:00:00",
+        quantity=100,
+        unit_price=5,
+        instrument_id=old_id,
+        total_value=500,
+        valuation_method="cost_basis",
+    )
+    post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T10:05:00",
+        quantity=20,
+        unit_price=5,
+        instrument_id=new_id,
+        total_value=100,
+        valuation_method="cost_basis",
+    )
+    migration = client.post(
+        f"{BASE}/token-migrations",
+        json={
+            "account_id": account["id"],
+            "out_instrument_id": old_id,
+            "out_quantity": 40,
+            "in_instrument_id": new_id,
+            "in_quantity": 50,
+            "out_executed_at": "2026-01-02T10:00:00",
+            "in_executed_at": "2026-01-02T10:00:00",
+            "currency": "USD",
+            "transfer_group_id": "k3-migration-known",
+        },
+    )
+    assert migration.status_code == 201, migration.text
+    pair = migration.json()
+    assert pair["out_transaction"]["transaction_type"] == "TOKEN_MIGRATION_OUT"
+    assert pair["in_transaction"]["transaction_type"] == "TOKEN_MIGRATION_IN"
+    assert pair["out_transaction"]["total_value"] is None
+    assert pair["in_transaction"]["total_value"] is None
+
+    overview = get_overview(client, "USD")
+    positions = {position["symbol"]: position for position in overview["positions"]}
+    assert positions["MOLD"]["quantity"] == pytest.approx(60)
+    assert positions["MOLD"]["cost_basis"] == pytest.approx(300)
+    assert positions["MOLD"]["avg_cost"] == pytest.approx(5)
+    assert positions["MNEW"]["quantity"] == pytest.approx(70)
+    assert positions["MNEW"]["cost_basis"] == pytest.approx(300)
+    assert positions["MNEW"]["avg_cost"] == pytest.approx(300 / 70)
+    assert positions["MOLD"]["realized_pnl"] == pytest.approx(0)
+    assert positions["MNEW"]["realized_pnl"] == pytest.approx(0)
     assert overview["accounts"][0]["cash_balance"] == pytest.approx(0)
+
+    same_asset = client.post(
+        f"{BASE}/token-migrations",
+        json={
+            "account_id": account["id"],
+            "out_instrument_id": old_id,
+            "out_quantity": 1,
+            "in_instrument_id": old_id,
+            "in_quantity": 2,
+            "out_executed_at": "2026-01-03T10:00:00",
+            "in_executed_at": "2026-01-03T10:00:00",
+            "currency": "USD",
+            "transfer_group_id": "k3-same-asset",
+        },
+    )
+    assert same_asset.status_code == 422, same_asset.text
+    assert "farklı varlıklar" in same_asset.json()["detail"]
+
+    forbidden_fee = client.post(
+        f"{BASE}/token-migrations",
+        json={
+            "account_id": account["id"],
+            "out_instrument_id": old_id,
+            "out_quantity": 1,
+            "in_instrument_id": new_id,
+            "in_quantity": 1,
+            "out_executed_at": "2026-01-03T10:00:00",
+            "in_executed_at": "2026-01-03T10:00:00",
+            "currency": "USD",
+            "transfer_group_id": "k3-fee",
+            "fee": 1,
+        },
+    )
+    assert forbidden_fee.status_code == 422, forbidden_fee.text
+    forbidden_value = client.post(
+        f"{BASE}/token-migrations",
+        json={
+            "account_id": account["id"],
+            "out_instrument_id": old_id,
+            "out_quantity": 1,
+            "in_instrument_id": new_id,
+            "in_quantity": 1,
+            "out_executed_at": "2026-01-03T10:00:00",
+            "in_executed_at": "2026-01-03T10:00:00",
+            "currency": "USD",
+            "transfer_group_id": "k3-value",
+            "total_value": 10,
+        },
+    )
+    assert forbidden_value.status_code == 422, forbidden_value.text
+
+    post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-04T10:00:00",
+        quantity=10,
+        unit_price=0,
+        instrument_id=unknown_old_id,
+    )
+    post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-04T10:05:00",
+        quantity=5,
+        unit_price=10,
+        instrument_id=unknown_target_id,
+        total_value=50,
+        valuation_method="cost_basis",
+    )
+    unknown_migration = client.post(
+        f"{BASE}/token-migrations",
+        json={
+            "account_id": account["id"],
+            "out_instrument_id": unknown_old_id,
+            "out_quantity": 4,
+            "in_instrument_id": unknown_target_id,
+            "in_quantity": 3,
+            "out_executed_at": "2026-01-05T10:00:00",
+            "in_executed_at": "2026-01-05T10:00:00",
+            "currency": "USD",
+            "transfer_group_id": "k3-migration-unknown",
+        },
+    )
+    assert unknown_migration.status_code == 201, unknown_migration.text
+    after_unknown = get_overview(client, "USD")
+    positions = {position["symbol"]: position for position in after_unknown["positions"]}
+    assert positions["UOLD"]["quantity"] == pytest.approx(6)
+    assert positions["UOLD"]["cost_basis"] is None
+    assert positions["UTGT"]["quantity"] == pytest.approx(8)
+    assert positions["UTGT"]["cost_basis"] is None
+    assert positions["UTGT"]["avg_cost"] is None
+    assert positions["UTGT"]["realized_pnl"] == pytest.approx(0)
+
+
+def test_external_transfers_support_known_zero_unknown_cost_via_api(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, _ids = portfolio_context
+    account = make_account(client, "External USD", "USD")
+    btc_id = _add_crypto_instrument(factory, "EBTC", "External BTC")
+    zero_id = _add_crypto_instrument(factory, "EZERO", "External Zero")
+    unknown_id = _add_crypto_instrument(factory, "EUNK", "External Unknown")
+    base = {"account_id": account["id"], "currency": "USD", "fee": 0}
+    post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T10:00:00",
+        quantity=10,
+        unit_price=10,
+        instrument_id=btc_id,
+        total_value=100,
+        valuation_method="cost_basis",
+    )
+
+    out = client.post(
+        f"{BASE}/external-transfers",
+        json={
+            "account_id": account["id"],
+            "direction": "out",
+            "instrument_id": btc_id,
+            "quantity": 4,
+            "executed_at": "2026-01-02T10:00:00",
+            "currency": "USD",
+        },
+    )
+    assert out.status_code == 201, out.text
+    assert out.json()["transaction_type"] == "EXTERNAL_TRANSFER_OUT"
+    assert out.json()["transfer_group_id"] is None
+    assert out.json()["total_value"] is None
+
+    overview = get_overview(client, "USD")
+    position = next(item for item in overview["positions"] if item["symbol"] == "EBTC")
+    assert position["quantity"] == pytest.approx(6)
+    assert position["cost_basis"] == pytest.approx(60)
+    assert position["realized_pnl"] == pytest.approx(0)
+    assert overview["accounts"][0]["cash_balance"] == pytest.approx(0)
+
+    known_in = client.post(
+        f"{BASE}/external-transfers",
+        json={
+            "account_id": account["id"],
+            "direction": "in",
+            "instrument_id": btc_id,
+            "quantity": 4,
+            "executed_at": "2026-01-03T10:00:00",
+            "currency": "USD",
+            "total_value": 80,
+            "valuation_method": "cost_basis",
+        },
+    )
+    assert known_in.status_code == 201, known_in.text
+    assert known_in.json()["transaction_type"] == "EXTERNAL_TRANSFER_IN"
+    overview = get_overview(client, "USD")
+    position = next(item for item in overview["positions"] if item["symbol"] == "EBTC")
+    assert position["quantity"] == pytest.approx(10)
+    assert position["cost_basis"] == pytest.approx(140)
+    assert position["avg_cost"] == pytest.approx(14)
+    assert position["realized_pnl"] == pytest.approx(0)
+
+    unknown_in = client.post(
+        f"{BASE}/external-transfers",
+        json={
+            "account_id": account["id"],
+            "direction": "in",
+            "instrument_id": btc_id,
+            "quantity": 1,
+            "executed_at": "2026-01-04T10:00:00",
+            "currency": "USD",
+        },
+    )
+    assert unknown_in.status_code == 201, unknown_in.text
+    assert unknown_in.json()["total_value"] is None
+    assert unknown_in.json()["valuation_method"] is None
+    overview = get_overview(client, "USD")
+    position = next(item for item in overview["positions"] if item["symbol"] == "EBTC")
+    assert position["quantity"] == pytest.approx(11)
+    assert position["cost_basis"] is None
+    assert position["avg_cost"] is None
+
+    zero_in = client.post(
+        f"{BASE}/external-transfers",
+        json={
+            "account_id": account["id"],
+            "direction": "in",
+            "instrument_id": zero_id,
+            "quantity": 5,
+            "executed_at": "2026-01-05T10:00:00",
+            "currency": "USD",
+            "total_value": 0,
+            "valuation_method": "cost_basis",
+        },
+    )
+    assert zero_in.status_code == 201, zero_in.text
+    unknown_new = client.post(
+        f"{BASE}/external-transfers",
+        json={
+            "account_id": account["id"],
+            "direction": "in",
+            "instrument_id": unknown_id,
+            "quantity": 5,
+            "executed_at": "2026-01-05T10:05:00",
+            "currency": "USD",
+        },
+    )
+    assert unknown_new.status_code == 201, unknown_new.text
+    overview = get_overview(client, "USD")
+    positions = {item["symbol"]: item for item in overview["positions"]}
+    assert positions["EZERO"]["cost_basis"] == pytest.approx(0)
+    assert positions["EZERO"]["avg_cost"] == pytest.approx(0)
+    assert positions["EZERO"]["realized_pnl"] == pytest.approx(0)
+    assert positions["EUNK"]["cost_basis"] is None
+    assert positions["EUNK"]["avg_cost"] is None
+    assert positions["EUNK"]["realized_pnl"] == pytest.approx(0)
+
+    unknown_out = client.post(
+        f"{BASE}/external-transfers",
+        json={
+            "account_id": account["id"],
+            "direction": "out",
+            "instrument_id": unknown_id,
+            "quantity": 2,
+            "executed_at": "2026-01-06T10:00:00",
+            "currency": "USD",
+        },
+    )
+    assert unknown_out.status_code == 201, unknown_out.text
+    overview = get_overview(client, "USD")
+    position = next(item for item in overview["positions"] if item["symbol"] == "EUNK")
+    assert position["quantity"] == pytest.approx(3)
+    assert position["cost_basis"] is None
+    assert position["realized_pnl"] == pytest.approx(0)
+
+    missing_method = client.post(
+        f"{BASE}/external-transfers",
+        json={
+            "account_id": account["id"],
+            "direction": "in",
+            "instrument_id": zero_id,
+            "quantity": 1,
+            "executed_at": "2026-01-07T10:00:00",
+            "currency": "USD",
+            "total_value": 10,
+        },
+    )
+    assert missing_method.status_code == 422, missing_method.text
+    method_without_value = client.post(
+        f"{BASE}/external-transfers",
+        json={
+            "account_id": account["id"],
+            "direction": "in",
+            "instrument_id": zero_id,
+            "quantity": 1,
+            "executed_at": "2026-01-07T10:00:00",
+            "currency": "USD",
+            "valuation_method": "cost_basis",
+        },
+    )
+    assert method_without_value.status_code == 422, method_without_value.text
+    out_with_value = client.post(
+        f"{BASE}/external-transfers",
+        json={
+            "account_id": account["id"],
+            "direction": "out",
+            "instrument_id": zero_id,
+            "quantity": 1,
+            "executed_at": "2026-01-07T10:00:00",
+            "currency": "USD",
+            "total_value": 1,
+            "valuation_method": "cost_basis",
+        },
+    )
+    assert out_with_value.status_code == 422, out_with_value.text
+    forbidden_group = client.post(
+        f"{BASE}/external-transfers",
+        json={
+            "account_id": account["id"],
+            "direction": "in",
+            "instrument_id": zero_id,
+            "quantity": 1,
+            "executed_at": "2026-01-07T10:00:00",
+            "currency": "USD",
+            "transfer_group_id": "not-allowed",
+        },
+    )
+    assert forbidden_group.status_code == 422, forbidden_group.text
 
 
 def test_unknown_cost_opening_is_accepted_and_distinct_from_known_zero_via_api(
@@ -2363,3 +2776,232 @@ def test_unknown_cost_opening_is_accepted_and_distinct_from_known_zero_via_api(
     assert after["summary"]["realized_pnl"] is None
     assert after["summary"]["realized_pnl_reporting"] is None
     assert after["accounts"][0]["cash_balance"] == pytest.approx(400)
+
+
+# ---------------------------------------------------------------------------
+# M10 Stage 2.1 — K1 generic edit/delete safety
+# ---------------------------------------------------------------------------
+
+
+def _transaction_from_list(client: TestClient, transaction_id: int) -> dict:
+    response = client.get(f"{BASE}/transactions")
+    assert response.status_code == 200, response.text
+    return next(item for item in response.json() if item["id"] == transaction_id)
+
+
+def test_generic_transaction_edit_delete_rejects_transfer_and_advanced_records(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, _ids = portfolio_context
+    account = make_account(client, "K1 USD", "USD")
+    target_account = make_account(client, "K1 Hedef", "USD")
+    btc_id = _add_crypto_instrument(factory, "K1BTC", "K1 Bitcoin")
+    usdt_id = _add_crypto_instrument(factory, "K1USDT", "K1 Tether")
+    bnb_id = _add_crypto_instrument(factory, "K1BNB", "K1 BNB")
+    eth_id = _add_crypto_instrument(factory, "K1ETH", "K1 Ethereum")
+    old_id = _add_crypto_instrument(factory, "K1OLD", "K1 Old")
+    _add_crypto_instrument(factory, "K1NEW", "K1 New")
+    base = {"account_id": account["id"], "currency": "USD", "fee": 0}
+
+    opening_usdt = post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T10:00:00",
+        quantity=1000,
+        unit_price=1,
+        instrument_id=usdt_id,
+        total_value=990,
+        valuation_method="cost_basis",
+    )
+    opening_bnb = post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T10:05:00",
+        quantity=10,
+        unit_price=30,
+        instrument_id=bnb_id,
+        total_value=300,
+        valuation_method="cost_basis",
+    )
+    reward = post_tx(
+        client,
+        **base,
+        transaction_type="REWARD",
+        executed_at="2026-01-02T10:00:00",
+        quantity=0.5,
+        unit_price=0,
+        instrument_id=btc_id,
+        total_value=0,
+        valuation_method="zero_cost",
+    )
+    advanced_buy = post_tx(
+        client,
+        **base,
+        transaction_type="BUY",
+        executed_at="2026-01-03T10:00:00",
+        quantity=0.1,
+        unit_price=10000,
+        instrument_id=btc_id,
+        secondary_instrument_id=usdt_id,
+        secondary_quantity=1000,
+        fee_instrument_id=bnb_id,
+        fee_quantity=1,
+    )
+    advanced_sell = post_tx(
+        client,
+        **base,
+        transaction_type="SELL",
+        executed_at="2026-01-04T10:00:00",
+        quantity=0.1,
+        unit_price=10000,
+        instrument_id=btc_id,
+        fee_instrument_id=bnb_id,
+        fee_quantity=0.5,
+    )
+    swap = post_tx(
+        client,
+        **base,
+        transaction_type="SWAP",
+        executed_at="2026-01-05T10:00:00",
+        quantity=0.05,
+        unit_price=10000,
+        instrument_id=btc_id,
+        secondary_instrument_id=eth_id,
+        secondary_quantity=0.2,
+    )
+    opening_old = post_tx(
+        client,
+        **base,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-06T10:00:00",
+        quantity=10,
+        unit_price=1,
+        instrument_id=old_id,
+        total_value=100,
+        valuation_method="cost_basis",
+    )
+    pair_response = client.post(
+        f"{BASE}/asset-transfers",
+        json={
+            "source_account_id": account["id"],
+            "destination_account_id": target_account["id"],
+            "out_instrument_id": old_id,
+            "out_quantity": 10,
+            "in_instrument_id": old_id,
+            "in_quantity": 10,
+            "out_executed_at": "2026-01-07T10:00:00",
+            "in_executed_at": "2026-01-07T10:00:00",
+            "currency": "USD",
+            "transfer_group_id": "k1-transfer-1",
+        },
+    )
+    assert pair_response.status_code == 201, pair_response.text
+    pair = pair_response.json()
+    transfer = post_tx(
+        client,
+        **base,
+        transaction_type="TRANSFER",
+        executed_at="2026-01-08T10:00:00",
+        quantity=50,
+        unit_price=1,
+        fx_rate=1,
+        transfer_account_id=target_account["id"],
+    )
+
+    protected = [
+        opening_usdt,
+        opening_bnb,
+        reward,
+        advanced_buy,
+        advanced_sell,
+        swap,
+        opening_old,
+        pair["out_transaction"],
+        pair["in_transaction"],
+        transfer,
+    ]
+    legacy_replacement = {
+        **base,
+        "transaction_type": "BUY",
+        "executed_at": "2026-02-01T10:00:00",
+        "quantity": 1,
+        "unit_price": 10,
+        "instrument_id": btc_id,
+        "note": "genel akıştan değişim denemesi",
+    }
+
+    for original in protected:
+        before = _transaction_from_list(client, original["id"])
+        put_response = client.put(
+            f"{BASE}/transactions/{original['id']}",
+            json=legacy_replacement,
+        )
+        assert put_response.status_code == 409, put_response.text
+        assert "salt okunur" in put_response.json()["detail"].lower()
+        delete_response = client.delete(f"{BASE}/transactions/{original['id']}")
+        assert delete_response.status_code == 409, delete_response.text
+        assert "salt okunur" in delete_response.json()["detail"].lower()
+        after = _transaction_from_list(client, original["id"])
+        assert after == before
+
+
+def test_put_cannot_convert_legacy_transaction_to_transfer_or_advanced_payload(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, _factory, ids = portfolio_context
+    account = make_account(client, "K1 USD Simple", "USD")
+    target_account = make_account(client, "K1 USD Simple Hedef", "USD")
+    simple = post_tx(
+        client,
+        account_id=account["id"],
+        transaction_type="BUY",
+        executed_at="2026-01-10T10:00:00",
+        quantity=1,
+        unit_price=100,
+        fee=0,
+        currency="USD",
+        fx_rate=1,
+        instrument_id=ids["AAPL"],
+        note="basit alış",
+    )
+    before = _transaction_from_list(client, simple["id"])
+    common = {
+        "account_id": account["id"],
+        "executed_at": "2026-01-11T10:00:00",
+        "quantity": 100,
+        "unit_price": 1,
+        "fee": 0,
+        "currency": "USD",
+        "fx_rate": 1,
+        "note": "dönüşüm denemesi",
+    }
+
+    to_transfer = client.put(
+        f"{BASE}/transactions/{simple['id']}",
+        json={
+            **common,
+            "transaction_type": "TRANSFER",
+            "transfer_account_id": target_account["id"],
+        },
+    )
+    assert to_transfer.status_code == 409, to_transfer.text
+    assert "salt okunur" in to_transfer.json()["detail"].lower()
+
+    to_advanced = client.put(
+        f"{BASE}/transactions/{simple['id']}",
+        json={
+            **common,
+            "transaction_type": "BUY",
+            "instrument_id": ids["AAPL"],
+            "total_value": 0,
+            "valuation_method": "cost_basis",
+        },
+    )
+    assert to_advanced.status_code == 409, to_advanced.text
+    assert "salt okunur" in to_advanced.json()["detail"].lower()
+    assert _transaction_from_list(client, simple["id"]) == before
+
+    deleted = client.delete(f"{BASE}/transactions/{simple['id']}")
+    assert deleted.status_code == 204, deleted.text

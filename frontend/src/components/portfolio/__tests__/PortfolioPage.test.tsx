@@ -625,6 +625,95 @@ describe("PortfolioPage", () => {
     ).toBe(true);
   });
 
+  it("shows advanced, transfer, and K3 transaction types as read-only with labels", async () => {
+    const labeledTypes: Array<[TransactionRecord["transaction_type"], string]> = [
+      ["OPENING_BALANCE", "Açılış Bakiyesi"],
+      ["SWAP", "Takas (Swap)"],
+      ["REWARD", "Ödül Geliri"],
+      ["ASSET_TRANSFER_IN", "Varlık Transferi (Giriş)"],
+      ["ASSET_TRANSFER_OUT", "Varlık Transferi (Çıkış)"],
+      ["EXTERNAL_TRANSFER_IN", "Dış Cüzdan Transferi (Giriş)"],
+      ["EXTERNAL_TRANSFER_OUT", "Dış Cüzdan Transferi (Çıkış)"],
+      ["TOKEN_MIGRATION_IN", "Token Migration (Giriş)"],
+      ["TOKEN_MIGRATION_OUT", "Token Migration (Çıkış)"],
+    ];
+    const transactions = labeledTypes.map(([transactionType], index) =>
+      makeTransaction({
+        id: index + 1,
+        transaction_type: transactionType,
+      }),
+    );
+    transactions.push(
+      makeTransaction({
+        id: 100,
+        transaction_type: "BUY",
+        secondary_instrument_id: 2,
+        secondary_quantity: 0.5,
+      }),
+      makeTransaction({
+        id: 101,
+        transaction_type: "TRANSFER",
+        symbol: null,
+        asset_kind: null,
+        transfer_account_name: "Hedef Hesap",
+      }),
+    );
+    const state = createState({ transactions });
+    installFetch(state);
+    renderPortfolio();
+
+    const panel = await screen.findByTestId("transactions-panel");
+    for (const [index, [, label]] of labeledTypes.entries()) {
+      const row = await within(panel).findByTestId(`transaction-row-${index + 1}`);
+      expect(within(row).getByText(label)).toBeInTheDocument();
+      expect(within(row).queryByRole("button", { name: "Düzenle" })).not.toBeInTheDocument();
+      expect(within(row).queryByRole("button", { name: "Sil" })).not.toBeInTheDocument();
+      const readOnly = within(row).getByTestId(`transaction-readonly-${index + 1}`);
+      expect(readOnly).toHaveTextContent("Salt okunur");
+      expect(readOnly).toHaveTextContent(
+        "Bu gelişmiş işlem türü genel düzenleme/silme akışında salt okunurdur.",
+      );
+    }
+
+    const advancedBuyRow = await within(panel).findByTestId("transaction-row-100");
+    expect(within(advancedBuyRow).queryByRole("button", { name: "Düzenle" })).not.toBeInTheDocument();
+    expect(within(advancedBuyRow).queryByRole("button", { name: "Sil" })).not.toBeInTheDocument();
+    expect(within(advancedBuyRow).getByText("Salt okunur")).toBeInTheDocument();
+    expect(within(advancedBuyRow).getByTestId("transaction-readonly-100")).toHaveTextContent(
+      "Bu kayıt gelişmiş muhasebe alanları içerdiği için",
+    );
+
+    const transferRow = await within(panel).findByTestId("transaction-row-101");
+    expect(within(transferRow).getByText("Hesaplar Arası Transfer")).toBeInTheDocument();
+    expect(within(transferRow).queryByRole("button", { name: "Sil" })).not.toBeInTheDocument();
+    expect(within(transferRow).getByTestId("transaction-readonly-101")).toHaveTextContent(
+      "Hesaplar arası transferler iki hesabı birlikte etkilediği için",
+    );
+    expect(
+      state.requests.some(
+        (request) => request.method === "PUT" || request.method === "DELETE",
+      ),
+    ).toBe(false);
+  });
+
+  it("keeps the creation type list limited to basic transactions and TRANSFER", async () => {
+    const state = createState();
+    installFetch(state);
+    renderPortfolio();
+
+    const panel = await screen.findByTestId("transactions-panel");
+    const typeSelect = within(panel).getByLabelText("İşlem Türü");
+    expect(within(typeSelect).getAllByRole("option").map((option) => option.getAttribute("value"))).toEqual([
+      "BUY",
+      "SELL",
+      "DEPOSIT",
+      "WITHDRAWAL",
+      "FEE",
+      "DIVIDEND",
+      "TRANSFER",
+    ]);
+  });
+
   it("creates, edits, and deletes an account", async () => {
     const state = createState();
     installFetch(state);

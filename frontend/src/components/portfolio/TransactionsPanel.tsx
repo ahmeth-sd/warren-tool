@@ -25,6 +25,7 @@ import {
   formatPortfolioDateTime,
   formatQuantity,
   formatRate,
+  transactionReadOnlyReason,
 } from "./portfolioFormat";
 
 interface TransactionsPanelProps {
@@ -196,6 +197,10 @@ export function TransactionsPanel({
   const priceFixed = isCashOnly || isTransfer || isDividend;
   const feeFixed = !FEE_ALLOWED_TRANSACTION_TYPES.has(form.transaction_type);
   const fxRateRequired = isCrossCurrency;
+  const availableTransactionTypeOptions =
+    editingId == null
+      ? TRANSACTION_TYPE_OPTIONS
+      : TRANSACTION_TYPE_OPTIONS.filter((option) => option.value !== "TRANSFER");
 
   const resetForm = () => {
     setForm(makeEmptyForm());
@@ -430,7 +435,7 @@ export function TransactionsPanel({
             }}
             className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
           >
-            {TRANSACTION_TYPE_OPTIONS.map((option) => (
+            {availableTransactionTypeOptions.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
               </option>
@@ -731,7 +736,9 @@ export function TransactionsPanel({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {(transactionsQuery.data ?? []).map((transaction) => (
+                    {(transactionsQuery.data ?? []).map((transaction) => {
+                      const readOnlyReason = transactionReadOnlyReason(transaction);
+                      return (
                       <tr
                         key={transaction.id}
                         data-testid={`transaction-row-${transaction.id}`}
@@ -768,45 +775,61 @@ export function TransactionsPanel({
                           {transaction.note ?? "—"}
                         </td>
                         <td className="px-3 py-2.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => startEdit(transaction)}
-                              className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          {readOnlyReason ? (
+                            <div
+                              data-testid={`transaction-readonly-${transaction.id}`}
+                              title={readOnlyReason}
+                              className="max-w-[240px]"
                             >
-                              Düzenle
-                            </button>
-                            {confirmDeleteId === transaction.id ? (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={deletingId === transaction.id}
-                                  onClick={() => void handleDelete(transaction.id)}
-                                  className="rounded-md border border-rose-300 bg-rose-50 px-2 py-1 text-xs font-medium text-rose-700"
-                                >
-                                  {deletingId === transaction.id ? "Siliniyor..." : "Onayla"}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteId(null)}
-                                  className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-600"
-                                >
-                                  Vazgeç
-                                </button>
-                              </>
-                            ) : (
+                              <span className="inline-flex rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
+                                Salt okunur
+                              </span>
+                              <span className="mt-1 block text-xs text-slate-500">
+                                {readOnlyReason}
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => setConfirmDeleteId(transaction.id)}
-                                className="rounded-md border border-rose-300 px-2 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50"
+                                onClick={() => startEdit(transaction)}
+                                className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
                               >
-                                Sil
+                                Düzenle
                               </button>
-                            )}
-                          </div>
+                              {confirmDeleteId === transaction.id ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={deletingId === transaction.id}
+                                    onClick={() => void handleDelete(transaction.id)}
+                                    className="rounded-md border border-rose-300 bg-rose-50 px-2 py-1 text-xs font-medium text-rose-700"
+                                  >
+                                    {deletingId === transaction.id ? "Siliniyor..." : "Onayla"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(null)}
+                                    className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-600"
+                                  >
+                                    Vazgeç
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(transaction.id)}
+                                  className="rounded-md border border-rose-300 px-2 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50"
+                                >
+                                  Sil
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
