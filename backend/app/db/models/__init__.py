@@ -14,6 +14,7 @@ from app.db.models.manual_asset import ManualAsset, ManualAssetValuation
 from app.db.models.ohlcv_bar import OHLCVBar
 from app.db.models.portfolio import (
     ImportBatch,
+    ImportCandidateMatch,
     ImportSourceRow,
     PortfolioAccount,
     PortfolioTransaction,
@@ -31,6 +32,7 @@ __all__ = [
     "Instrument",
     "InstrumentProviderMapping",
     "ImportBatch",
+    "ImportCandidateMatch",
     "ImportSourceRow",
     "InvestorProfileRevision",
     "InvestorSettings",

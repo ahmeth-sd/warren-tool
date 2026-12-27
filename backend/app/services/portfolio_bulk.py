@@ -46,6 +46,9 @@ class BulkImportPlan:
     summary: Mapping[str, Any]
     candidates: Sequence[BulkTransactionCandidate]
     source_rows: Sequence[Mapping[str, Any]]
+    pending_count: int = 0
+    batch_status: str = "committed"
+    candidate_matches: Sequence[Mapping[str, Any]] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,11 +138,12 @@ def commit_import_plan(session: Session, plan: BulkImportPlan) -> BulkImportResu
         file_hash=plan.file_hash,
         file_name=plan.file_name,
         file_size=plan.file_size,
-        status="committed",
+        status=plan.batch_status,
         total_rows=plan.total_rows,
         created_count=len(created_ids),
         skipped_count=plan.skipped_count,
         error_count=0,
+        pending_count=plan.pending_count,
         summary=plan.summary,
     )
     source_rows: list[dict[str, Any]] = []
@@ -148,6 +152,8 @@ def commit_import_plan(session: Session, plan: BulkImportPlan) -> BulkImportResu
         row["transaction_id"] = created_by_index.get(int(row["source_index"]))
         source_rows.append(row)
     import_audit.add_import_source_rows(session, batch, source_rows)
+    if plan.candidate_matches:
+        import_audit.add_import_candidate_matches(session, batch, plan.candidate_matches)
     return BulkImportResult(
         created_ids=created_ids,
         created_by_index=created_by_index,

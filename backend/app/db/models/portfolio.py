@@ -345,6 +345,7 @@ class ImportBatch(Base):
         CheckConstraint("created_count >= 0", name="created_count_non_negative"),
         CheckConstraint("skipped_count >= 0", name="skipped_count_non_negative"),
         CheckConstraint("error_count >= 0", name="error_count_non_negative"),
+        CheckConstraint("pending_count >= 0", name="pending_count_non_negative"),
         Index("ix_import_batches_file_hash", "file_hash"),
         Index("ix_import_batches_broker_created", "broker", "created_at"),
     )
@@ -366,6 +367,9 @@ class ImportBatch(Base):
         Integer, nullable=False, default=0, server_default="0"
     )
     error_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    pending_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     summary_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now()
@@ -373,6 +377,9 @@ class ImportBatch(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     source_rows: Mapped[list[ImportSourceRow]] = relationship(
+        back_populates="batch", cascade="save-update, merge"
+    )
+    candidate_matches: Mapped[list[ImportCandidateMatch]] = relationship(
         back_populates="batch", cascade="save-update, merge"
     )
 
@@ -384,7 +391,8 @@ class ImportSourceRow(Base):
     __table_args__ = (
         CheckConstraint("source_index >= 0", name="source_index_non_negative"),
         CheckConstraint(
-            "action IN ('imported', 'already_imported', 'skipped', 'error', 'unsupported')",
+            "action IN ('imported', 'already_imported', 'pending', 'skipped', 'error', "
+            "'unsupported')",
             name="action",
         ),
         UniqueConstraint("batch_id", "source_index", name="uq_import_source_rows_batch_index"),
@@ -407,7 +415,7 @@ class ImportSourceRow(Base):
     identity_strength: Mapped[str | None] = mapped_column(String(32), nullable=True)
     classification: Mapped[str | None] = mapped_column(String(32), nullable=True)
     ledger_effect: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    status: Mapped[str] = mapped_column(String(64), nullable=False)
     decision_codes: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     warnings: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     errors: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
@@ -424,3 +432,37 @@ class ImportSourceRow(Base):
     )
 
     batch: Mapped[ImportBatch] = relationship(back_populates="source_rows")
+
+
+class ImportCandidateMatch(Base):
+    """Audited pending product/candidate match without any ledger side effect."""
+
+    __tablename__ = "import_candidate_matches"
+    __table_args__ = (
+        CheckConstraint("length(candidate_key) = 64", name="candidate_key_length"),
+        UniqueConstraint(
+            "batch_id", "candidate_key", name="uq_import_candidate_matches_batch_key"
+        ),
+        Index("ix_import_candidate_matches_batch_id", "batch_id"),
+        Index("ix_import_candidate_matches_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("import_batches.id", ondelete="RESTRICT"), nullable=False
+    )
+    candidate_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    event_group_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(64), nullable=False)
+    coin: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    principal_quantity: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    settlement_quantity: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    yield_quantity: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_rows: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    details: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+
+    batch: Mapped[ImportBatch] = relationship(back_populates="candidate_matches")

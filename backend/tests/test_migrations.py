@@ -64,6 +64,7 @@ def test_full_schema_upgrade_and_downgrade(
             "decision_revisions",
             "fx_rates",
             "import_batches",
+            "import_candidate_matches",
             "import_source_rows",
             "instrument_provider_mappings",
             "instruments",
@@ -83,7 +84,7 @@ def test_full_schema_upgrade_and_downgrade(
             version = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert version == "0010_small_asset_exchange"
+        assert version == "0011_pending_audit_candidates"
 
     finally:
         engine.dispose()
@@ -370,7 +371,7 @@ def test_0006_investor_migration_round_trip_preserves_m8_data(
             count = connection.execute(
                 text("SELECT COUNT(*) FROM portfolio_transactions")
             ).scalar_one()
-        assert version == "0010_small_asset_exchange"
+        assert version == "0011_pending_audit_candidates"
         assert count == 1
     finally:
         engine.dispose()
@@ -444,7 +445,7 @@ def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
             profiles = connection.execute(
                 text("SELECT COUNT(*) FROM investor_profile_revisions")
             ).scalar_one()
-        assert version == "0010_small_asset_exchange"
+        assert version == "0011_pending_audit_candidates"
         assert accounts == 1
         assert profiles == 1
     finally:
@@ -479,7 +480,7 @@ def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
             symbols = connection.execute(text("SELECT symbol FROM instruments")).all()
-        assert version == "0010_small_asset_exchange"
+        assert version == "0011_pending_audit_candidates"
         assert symbols == [("AAPL",)]
     finally:
         engine.dispose()
@@ -1241,3 +1242,232 @@ def test_0010_small_asset_constraints_already_imported_and_downgrade_guards(
         assert fk_check == []
     finally:
         engine.dispose()
+
+
+def test_0011_pending_audit_schema_round_trip_and_downgrade_guards(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0010_small_asset_exchange")
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO import_batches "
+                    "(id, broker, format_type, file_hash, file_name, file_size, status, "
+                    "total_rows, created_count, skipped_count, error_count, summary_json) "
+                    "VALUES (1, 'BINANCE', 'transaction_history', :hash, 'safe.csv', 10, "
+                    "'partial', 2, 0, 1, 0, '{\"keep\": true}')"
+                ),
+                {"hash": "e" * 64},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO import_source_rows "
+                    "(id, batch_id, source_index, source_line, source_account, operation, "
+                    "coin, change_text, remark_masked, source_ref_hash, identity_strength, "
+                    "classification, ledger_effect, status, decision_codes, warnings, errors, "
+                    "operation_known, source_event_candidate_key, event_group_id, "
+                    "duplicate_kind, action, transaction_id) "
+                    "VALUES (10, 1, 0, 2, 'Spot', 'Thirdparty Wallet Transfer', 'USDT', "
+                    "'-1', 'Güvenilir referans (maskeli)', 'refhash', 'strong_ref_hash', "
+                    "'ASSET_TRANSFER_OUT', 'ASSET_TRANSFER_OUT', 'skipped', '[\"keep\"]', "
+                    "'[\"warn\"]', '[]', 1, 'candidate-key-1', 'evt-keep', "
+                    "'strong_ref_candidate', 'skipped', NULL)"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "0011_pending_audit_candidates")
+    engine = _create_engine(url)
+    try:
+        inspector = inspect(engine)
+        batch_indexes = {index["name"] for index in inspector.get_indexes("import_batches")}
+        source_indexes = {index["name"] for index in inspector.get_indexes("import_source_rows")}
+        candidate_indexes = {
+            index["name"] for index in inspector.get_indexes("import_candidate_matches")
+        }
+        with engine.connect() as connection:
+            fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
+            batch_row = connection.execute(
+                text(
+                    "SELECT broker, format_type, file_hash, file_name, file_size, status, "
+                    "total_rows, created_count, skipped_count, error_count, pending_count, "
+                    "summary_json FROM import_batches WHERE id = 1"
+                )
+            ).one()
+            source_row = connection.execute(
+                text(
+                    "SELECT source_index, source_line, source_account, operation, coin, "
+                    "change_text, remark_masked, source_ref_hash, identity_strength, "
+                    "classification, ledger_effect, status, decision_codes, warnings, "
+                    "operation_known, source_event_candidate_key, event_group_id, "
+                    "duplicate_kind, action FROM import_source_rows WHERE id = 10"
+                )
+            ).one()
+        assert {
+            "ix_import_batches_file_hash",
+            "ix_import_batches_broker_created",
+        }.issubset(batch_indexes)
+        assert {
+            "ix_import_source_rows_batch_index",
+            "ix_import_source_rows_transaction_id",
+        }.issubset(source_indexes)
+        assert {
+            "ix_import_candidate_matches_batch_id",
+            "ix_import_candidate_matches_status",
+        }.issubset(candidate_indexes)
+        assert fk_check == []
+        assert tuple(batch_row) == (
+            "BINANCE",
+            "transaction_history",
+            "e" * 64,
+            "safe.csv",
+            10,
+            "partial",
+            2,
+            0,
+            1,
+            0,
+            0,
+            '{"keep": true}',
+        )
+        assert tuple(source_row)[:18] == (
+            0,
+            2,
+            "Spot",
+            "Thirdparty Wallet Transfer",
+            "USDT",
+            "-1",
+            "Güvenilir referans (maskeli)",
+            "refhash",
+            "strong_ref_hash",
+            "ASSET_TRANSFER_OUT",
+            "ASSET_TRANSFER_OUT",
+            "skipped",
+            '["keep"]',
+            '["warn"]',
+            1,
+            "candidate-key-1",
+            "evt-keep",
+            "strong_ref_candidate",
+        )
+        assert source_row[18] == "skipped"
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO import_source_rows "
+                    "(id, batch_id, source_index, status, decision_codes, warnings, errors, "
+                    "action, transaction_id) "
+                    "VALUES (1, 1, 1, 'CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION', "
+                    "'[]', '[]', '[]', 'pending', NULL)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO import_candidate_matches "
+                    "(id, batch_id, candidate_key, event_group_id, kind, status, coin, "
+                    "principal_quantity, settlement_quantity, yield_quantity, source_rows, "
+                    "details) "
+                    "VALUES (1, 1, :key, 'evt-pending-1', 'candidate_cycle', "
+                    "'CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION', 'BNB', '0.001', "
+                    "'0.0010057', '0.0000057', '[1,2,3]', '{}')"
+                ),
+                {"key": "f" * 64},
+            )
+            connection.execute(
+                text("UPDATE import_batches SET pending_count = 1 WHERE id = 1")
+            )
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO import_source_rows "
+                    "(id, batch_id, source_index, status, decision_codes, warnings, errors, "
+                    "action, transaction_id) "
+                    "VALUES (2, 1, 2, 'bad', '[]', '[]', '[]', 'bogus', NULL)"
+                )
+            )
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO import_candidate_matches "
+                    "(id, batch_id, candidate_key, kind, status, source_rows, details) "
+                    "VALUES (2, 1, 'short', 'candidate_cycle', 'UNRESOLVED_DECISION', "
+                    "'[]', '{}')"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    with pytest.raises(RuntimeError, match="0011 downgrade reddedildi"):
+        command.downgrade(config, "0010_small_asset_exchange")
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("DELETE FROM import_source_rows WHERE id = 1"))
+            connection.execute(text("UPDATE import_batches SET pending_count = 0 WHERE id = 1"))
+    finally:
+        engine.dispose()
+
+    with pytest.raises(RuntimeError, match="0011 downgrade reddedildi"):
+        command.downgrade(config, "0010_small_asset_exchange")
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("DELETE FROM import_candidate_matches"))
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, "0010_small_asset_exchange")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            columns = {
+                row["name"] for row in inspect(engine).get_columns("import_batches")
+            }
+            state_columns = {
+                row["name"] for row in inspect(engine).get_columns("import_source_rows")
+            }
+            tables = set(inspect(engine).get_table_names())
+            preserved = connection.execute(
+                text(
+                    "SELECT source_index, source_account, operation, coin, change_text, "
+                    "action, event_group_id, source_event_candidate_key, decision_codes "
+                    "FROM import_source_rows WHERE id = 10"
+                )
+            ).one()
+        assert version == "0010_small_asset_exchange"
+        assert "pending_count" not in columns
+        assert "import_candidate_matches" not in tables
+        assert tuple(preserved) == (
+            0,
+            "Spot",
+            "Thirdparty Wallet Transfer",
+            "USDT",
+            "-1",
+            "skipped",
+            "evt-keep",
+            "candidate-key-1",
+            '["keep"]',
+        )
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO import_source_rows "
+                    "(id, batch_id, source_index, status, decision_codes, warnings, errors, "
+                    "action, transaction_id) "
+                    "VALUES (3, 1, 3, 'pending', '[]', '[]', '[]', 'pending', NULL)"
+                )
+            )
+        assert "source_index" in state_columns
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "0011_pending_audit_candidates")

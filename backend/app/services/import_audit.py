@@ -11,9 +11,10 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import ImportBatch, ImportSourceRow
+from app.db.models import ImportBatch, ImportCandidateMatch, ImportSourceRow
 from app.services.portfolio import PortfolioValidationError
 
 _MAX_SHORT = 255
@@ -52,6 +53,7 @@ def create_import_batch(
     created_count: int = 0,
     skipped_count: int = 0,
     error_count: int = 0,
+    pending_count: int = 0,
     summary: Mapping[str, Any] | None = None,
     completed_at: datetime | None = None,
 ) -> ImportBatch:
@@ -72,6 +74,7 @@ def create_import_batch(
         created_count=max(int(created_count), 0),
         skipped_count=max(int(skipped_count), 0),
         error_count=max(int(error_count), 0),
+        pending_count=max(int(pending_count), 0),
         summary_json=dict(summary or {}),
         completed_at=completed_at,
     )
@@ -152,6 +155,70 @@ def add_import_source_rows(
 ) -> list[ImportSourceRow]:
     """Persist source rows in one bulk flush within the caller's transaction."""
     items = [_new_import_source_row(batch.id, **dict(row)) for row in rows]
+    session.add_all(items)
+    session.flush()
+    return items
+
+
+def add_import_candidate_matches(
+    session: Session,
+    batch: ImportBatch,
+    matches: Iterable[Mapping[str, Any]],
+) -> list[ImportCandidateMatch]:
+    """Persist privacy-safe candidate match audit rows inside the caller transaction."""
+    items: list[ImportCandidateMatch] = []
+    for raw in matches:
+        spec = dict(raw)
+        candidate_key = str(spec.get("candidate_key") or "")
+        if len(candidate_key) != 64:
+            raise PortfolioValidationError("Aday eşleşme anahtarı 64 karakter olmalıdır.")
+        raw_source_rows = list(spec.get("source_rows") or [])
+        try:
+            source_rows = [int(value) for value in raw_source_rows]
+        except (TypeError, ValueError) as exc:
+            raise PortfolioValidationError(
+                "Aday eşleşme source_rows indeksleri tam sayı olmalıdır."
+            ) from exc
+        if any(value < 0 for value in source_rows):
+            raise PortfolioValidationError(
+                "Aday eşleşme source_rows indeksleri negatif olamaz."
+            )
+        if len(set(source_rows)) != len(source_rows):
+            raise PortfolioValidationError(
+                "Aday eşleşme source_rows indeksleri tekrar edemez."
+            )
+        if source_rows:
+            pending_indexes = set(
+                session.scalars(
+                    select(ImportSourceRow.source_index).where(
+                        ImportSourceRow.batch_id == batch.id,
+                        ImportSourceRow.source_index.in_(source_rows),
+                        ImportSourceRow.action == "pending",
+                    )
+                ).all()
+            )
+            if pending_indexes != set(source_rows):
+                raise PortfolioValidationError(
+                    "Aday eşleşme source_rows indeksleri aynı batch'in pending audit "
+                    "satırlarına karşılık gelmelidir."
+                )
+        details = dict(spec.get("details") or {})
+        items.append(
+            ImportCandidateMatch(
+                batch_id=batch.id,
+                candidate_key=candidate_key,
+                event_group_id=_optional_text(spec.get("event_group_id"), 64),
+                kind=_optional_text(str(spec.get("kind") or "unknown"), 64) or "unknown",
+                status=_optional_text(str(spec.get("status") or "UNRESOLVED_DECISION"), 64)
+                or "UNRESOLVED_DECISION",
+                coin=_optional_text(spec.get("coin"), 32),
+                principal_quantity=_optional_text(spec.get("principal_quantity"), 64),
+                settlement_quantity=_optional_text(spec.get("settlement_quantity"), 64),
+                yield_quantity=_optional_text(spec.get("yield_quantity"), 64),
+                source_rows=source_rows,
+                details=details,
+            )
+        )
     session.add_all(items)
     session.flush()
     return items
