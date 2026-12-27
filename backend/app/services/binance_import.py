@@ -17,7 +17,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from app.services.broker_import import MAX_IMPORT_BYTES, MAX_IMPORT_ROWS
@@ -31,6 +31,15 @@ _COIN_RE = re.compile(r"^[A-Z0-9]{1,32}$")
 _REF_RE = re.compile(r"^Ref\s*-\s*(\S+)$")
 _CAMPAIGN_REF_RE = re.compile(r"^P_[A-Z0-9]+$")
 _TIMEZONE_RE = re.compile(r"\((UTC[+-]\d{1,2})(?::?(\d{2}))?\)", re.IGNORECASE)
+
+PENDING_CANDIDATE_STATUS = "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION"
+PENDING_UNRESOLVED_STATUS = "UNRESOLVED_DECISION"
+PENDING_REVIEW_LEDGER_EFFECT = "PENDING_REVIEW"
+_PENDING_STATUSES = frozenset({PENDING_CANDIDATE_STATUS, PENDING_UNRESOLVED_STATUS})
+_DUAL_INVESTMENT_OPS = frozenset(
+    {"Dual Investment - Subscription", "Dual Investment - Settlement"}
+)
+_DUAL_SAVINGS_OP = "Dual Savings Settlement"
 
 # Operation classification is an explicit allowlist.  Unknown operations must
 # stay unsupported; ambiguous known operations are marked as needing a user
@@ -68,10 +77,20 @@ _OPERATION_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "Campaign Related Reward": ("REWARD", "REWARD", ()),
     "Cash Voucher": ("REWARD", "REWARD", ()),
     "Referral Commission": ("REWARD", "REWARD", ()),
+    "Dual Investment - Subscription": (
+        "DUAL_INVESTMENT_PENDING",
+        PENDING_REVIEW_LEDGER_EFFECT,
+        (),
+    ),
+    "Dual Investment - Settlement": (
+        "DUAL_INVESTMENT_PENDING",
+        PENDING_REVIEW_LEDGER_EFFECT,
+        (),
+    ),
     "Dual Savings Settlement": (
-        "UNCERTAIN_REWARD",
-        "UNCERTAIN_REWARD",
-        ("dual_savings_confirmation_required",),
+        "DUAL_SAVINGS_PENDING",
+        PENDING_REVIEW_LEDGER_EFFECT,
+        (),
     ),
     "Simple Earn Flexible Subscription": ("INTERNAL_TRANSFER", "INTERNAL_NO_LEDGER", ()),
     "Simple Earn Flexible Redemption": ("INTERNAL_TRANSFER", "INTERNAL_NO_LEDGER", ()),
@@ -102,6 +121,8 @@ _REWARD_CATEGORIES: dict[str, str] = {
 }
 
 _SMALL_ASSET_REMARK_RE = re.compile(r"^([A-Z0-9]{1,32}) to BNB$")
+_SAFE_REMARK_LABELS = frozenset({"Binance Earn", "Binance Launchpool", "Ref"})
+_MASKED_REMARK_LABEL = "Açıklama (maskeli)"
 
 _DECISION_MESSAGES = {
     "dual_savings_confirmation_required": (
@@ -164,6 +185,7 @@ class ParsedBinanceRow:
     change: Decimal | None
     remark_safe: str | None = None
     source_ref_hash: str | None = None
+    remark_fingerprint: str | None = None
     identity_strength: str = "content_candidate"
     classification: str = "UNKNOWN"
     ledger_effect: str = "NONE"
@@ -333,20 +355,30 @@ def _parse_row(
     if account and account not in {"Spot", "Funding"}:
         row.warnings.append(f"Bilinmeyen hesap etiketi: {row.account}")
 
-    # Remark is sanitized immediately; raw wallet/campaign references never
-    # enter the parsed model.  A hash of Ref IDs is retained only for internal
-    # strong-reference duplicate candidates and is not exposed in the preview.
+    # Remark is sanitized immediately; raw wallet/campaign references and
+    # arbitrary personal notes never enter the parsed model or preview.
+    # Only explicitly recognized safe patterns keep a human-readable label;
+    # unknown remarks are replaced with a constant masked label and only a
+    # non-reversible fingerprint is kept for duplicate-candidate identity.
     if remark_raw:
         ref_match = _REF_RE.match(remark_raw)
+        small_asset_match = _SMALL_ASSET_REMARK_RE.fullmatch(remark_raw)
         if ref_match:
             row.remark_safe = "Güvenilir referans (maskeli)"
             row.source_ref_hash = hashlib.sha256(ref_match.group(1).encode("utf-8")).hexdigest()
+            row.remark_fingerprint = row.source_ref_hash
             row.identity_strength = "strong_ref_hash"
         elif _CAMPAIGN_REF_RE.match(remark_raw):
             row.remark_safe = "Kampanya referansı (maskeli)"
             row.source_ref_hash = hashlib.sha256(remark_raw.encode("utf-8")).hexdigest()
+            row.remark_fingerprint = row.source_ref_hash
+        elif small_asset_match is not None:
+            row.remark_safe = f"{small_asset_match.group(1)} to BNB"
+        elif remark_raw in _SAFE_REMARK_LABELS:
+            row.remark_safe = remark_raw
         else:
-            row.remark_safe = remark_raw[:200]
+            row.remark_safe = _MASKED_REMARK_LABEL
+            row.remark_fingerprint = hashlib.sha256(remark_raw.encode("utf-8")).hexdigest()
 
     if not time_text:
         row.errors.append("Time alanı eksik.")
@@ -445,7 +477,7 @@ def _assign_candidate_keys(rows: list[ParsedBinanceRow]) -> None:
             row.operation or "",
             row.coin or "",
             format(row.change, "f") if row.change is not None else "",
-            row.source_ref_hash or row.remark_safe or "",
+            row.source_ref_hash or row.remark_fingerprint or row.remark_safe or "",
         ]
         base = tuple(parts)
         occurrences[base] += 1
@@ -1329,6 +1361,276 @@ def _build_migration_events(rows: list[ParsedBinanceRow]) -> tuple[list[dict], l
     return events, pairing_notes
 
 
+def _build_dual_investment_events(rows: list[ParsedBinanceRow]) -> tuple[list[dict], list[dict]]:
+    """Build audited pending DI/Dual Savings events; never produce ledger effects."""
+    events: list[dict] = []
+    pending_items: list[dict] = []
+    relevant = [
+        row
+        for row in rows
+        if row.operation in _DUAL_INVESTMENT_OPS or row.operation == _DUAL_SAVINGS_OP
+        if row.status not in {"error", "unsupported"} and row.change is not None
+    ]
+    by_coin: dict[str, list[ParsedBinanceRow]] = defaultdict(list)
+    for row in relevant:
+        if row.coin:
+            by_coin[row.coin].append(row)
+
+    def _next_settlement(
+        subscription: ParsedBinanceRow, settlements: list[ParsedBinanceRow], used: set[int]
+    ) -> ParsedBinanceRow | None:
+        for settlement in settlements:
+            if settlement.index in used or not settlement.executed_at:
+                continue
+            if not subscription.executed_at:
+                continue
+            if (
+                settlement.executed_at > subscription.executed_at
+                or (
+                    settlement.executed_at == subscription.executed_at
+                    and settlement.index > subscription.index
+                )
+            ):
+                return settlement
+        return None
+
+    def _nearest_ds(
+        settlement: ParsedBinanceRow | None,
+        dual_savings: list[ParsedBinanceRow],
+        used: set[int],
+    ) -> ParsedBinanceRow | None:
+        if settlement is None or settlement.executed_at is None:
+            return None
+        candidates = []
+        for row in dual_savings:
+            if row.index in used or row.executed_at is None:
+                continue
+            delta = row.executed_at - settlement.executed_at
+            if timedelta(0) <= delta <= timedelta(hours=24):
+                candidates.append((row.executed_at, row.index, row))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return candidates[0][2]
+
+    def _register_event(
+        coin: str,
+        group_rows: list[ParsedBinanceRow],
+        *,
+        pending_kind: str,
+        pending_status: str,
+        pairing_method: str,
+        ambiguous: bool,
+        principal: Decimal | None,
+        settlement: Decimal | None,
+        yield_qty: Decimal | None,
+        note: str,
+    ) -> None:
+        ordered = sorted(
+            group_rows, key=lambda item: (item.executed_at or datetime.min, item.index)
+        )
+        source_rows = sorted(row.index for row in ordered)
+        group_id = _event_group_id("DUAL_INVESTMENT_PENDING", source_rows)
+        source_keys = "|".join(
+            sorted(row.source_event_candidate_key or "" for row in ordered)
+        )
+        candidate_key = hashlib.sha256(
+            f"{pending_kind}|{coin}|{source_keys}".encode()
+        ).hexdigest()
+        raw_net = sum((row.change for row in ordered if row.change is not None), Decimal(0))
+        legs = []
+        for row in ordered:
+            role = {
+                "Dual Investment - Subscription": "dual_investment_subscription",
+                "Dual Investment - Settlement": "dual_investment_settlement",
+                "Dual Savings Settlement": "dual_savings_settlement",
+            }.get(row.operation or "", "pending")
+            direction = "in" if (row.change or Decimal(0)) > 0 else "out"
+            legs.append(_leg(direction, role, row.coin or "", row.change or Decimal(0)))
+        for row in ordered:
+            row.event_group_id = group_id
+            row.status = pending_status
+            row.ledger_effect = PENDING_REVIEW_LEDGER_EFFECT
+            row.decision_codes = []
+        executed_values = [row.executed_at for row in ordered if row.executed_at]
+        event = {
+            "event_group_id": group_id,
+            "kind": "DUAL_INVESTMENT_PENDING",
+            "status": pending_status,
+            "pending_status": pending_status,
+            "pending_kind": pending_kind,
+            "candidate_key": candidate_key,
+            "executed_at": min(executed_values).isoformat() if executed_values else None,
+            "executed_at_end": max(executed_values).isoformat() if executed_values else None,
+            "account": " / ".join(sorted({row.account or "" for row in ordered if row.account}))
+            or None,
+            "source_rows": source_rows,
+            "legs": legs,
+            "pairing": {"method": pairing_method, "ambiguous": ambiguous},
+            "decision_codes": [],
+            "warnings": [note],
+            "coin": coin,
+            "operation": "Dual Investment / Dual Savings",
+            "principal_quantity": _decimal_text(principal) if principal is not None else None,
+            "settlement_quantity": _decimal_text(settlement)
+            if settlement is not None
+            else None,
+            "yield_quantity": _decimal_text(yield_qty) if yield_qty is not None else None,
+            "raw_signed_net": _decimal_text(raw_net) or "0",
+            "row_index": ordered[0].index if ordered else None,
+            "quantity": _decimal_text(abs(ordered[0].change or Decimal(0)))
+            if ordered
+            else None,
+        }
+        events.append(event)
+        pending_items.append(
+            {
+                "event_group_id": group_id,
+                "candidate_key": candidate_key,
+                "kind": pending_kind,
+                "pending_kind": pending_kind,
+                "pending_status": pending_status,
+                "coin": coin,
+                "executed_at": event["executed_at"],
+                "executed_at_end": event["executed_at_end"],
+                "account": event["account"],
+                "source_rows": source_rows,
+                "principal_quantity": event["principal_quantity"],
+                "settlement_quantity": event["settlement_quantity"],
+                "yield_quantity": event["yield_quantity"],
+                "raw_signed_net": event["raw_signed_net"],
+                "amount_invariant_checked": pending_kind == "candidate_cycle",
+                "amount_invariant_matches": pending_kind == "candidate_cycle",
+                "note": note,
+                "ledger_effect": PENDING_REVIEW_LEDGER_EFFECT,
+            }
+        )
+
+    for coin in sorted(by_coin):
+        coin_rows = by_coin[coin]
+        subscriptions = sorted(
+            [r for r in coin_rows if r.operation == "Dual Investment - Subscription"],
+            key=lambda r: (r.executed_at or datetime.min, r.index),
+        )
+        settlements = sorted(
+            [r for r in coin_rows if r.operation == "Dual Investment - Settlement"],
+            key=lambda r: (r.executed_at or datetime.min, r.index),
+        )
+        dual_savings = sorted(
+            [r for r in coin_rows if r.operation == _DUAL_SAVINGS_OP],
+            key=lambda r: (r.executed_at or datetime.min, r.index),
+        )
+        used_sets: set[int] = set()
+        used_ds: set[int] = set()
+
+        for subscription in subscriptions:
+            settlement = _next_settlement(subscription, settlements, used_sets)
+            if settlement is None:
+                _register_event(
+                    coin,
+                    [subscription],
+                    pending_kind="open_subscription",
+                    pending_status=PENDING_UNRESOLVED_STATUS,
+                    pairing_method="unpaired_subscription",
+                    ambiguous=True,
+                    principal=abs(subscription.change or Decimal(0)),
+                    settlement=None,
+                    yield_qty=None,
+                    note=(
+                        "DI anahtar eşleşmesi yok; açık subscription adayı olarak pending "
+                        "audit'te tutuluyor; ledger kaydı üretilmedi."
+                    ),
+                )
+                continue
+            used_sets.add(settlement.index)
+            ds_row = _nearest_ds(settlement, dual_savings, used_ds)
+            if ds_row is not None:
+                used_ds.add(ds_row.index)
+            group_rows = [subscription, settlement, *([ds_row] if ds_row else [])]
+            principal = abs(subscription.change or Decimal(0))
+            gross = abs(settlement.change or Decimal(0))
+            yield_qty = abs(ds_row.change or Decimal(0)) if ds_row else None
+            invariant_ok = ds_row is not None and yield_qty is not None and (
+                principal + yield_qty == gross
+            )
+            if invariant_ok:
+                _register_event(
+                    coin,
+                    group_rows,
+                    pending_kind="candidate_cycle",
+                    pending_status=PENDING_CANDIDATE_STATUS,
+                    pairing_method="chronological_fifo_amount_invariant",
+                    ambiguous=False,
+                    principal=principal,
+                    settlement=gross,
+                    yield_qty=yield_qty,
+                    note=(
+                        "Aday DI/Dual Savings çevrimi: yalnız miktar tutarlılığı doğrulandı; "
+                        "ürün ilişkisi ve hesap mapping'i onayı bekliyor; principal/yield "
+                        "ledger kaydı üretilmedi."
+                    ),
+                )
+            else:
+                _register_event(
+                    coin,
+                    group_rows,
+                    pending_kind="anomaly",
+                    pending_status=PENDING_UNRESOLVED_STATUS,
+                    pairing_method="chronological_fifo_invariant_mismatch",
+                    ambiguous=True,
+                    principal=principal,
+                    settlement=gross,
+                    yield_qty=yield_qty,
+                    note=(
+                        "DI/Dual Savings aday grubunda miktar değişmezi sağlanmıyor; "
+                        "otomatik principal/yield veya gelir kaydı yapılmadı."
+                    ),
+                )
+
+        for settlement in settlements:
+            if settlement.index in used_sets:
+                continue
+            ds_row = _nearest_ds(settlement, dual_savings, used_ds)
+            if ds_row is not None:
+                used_ds.add(ds_row.index)
+            group_rows = [settlement, *([ds_row] if ds_row else [])]
+            _register_event(
+                coin,
+                group_rows,
+                pending_kind="unmatched_settlement",
+                pending_status=PENDING_UNRESOLVED_STATUS,
+                pairing_method="unmatched_settlement",
+                ambiguous=True,
+                principal=None,
+                settlement=abs(settlement.change or Decimal(0)),
+                yield_qty=abs(ds_row.change or Decimal(0)) if ds_row else None,
+                note=(
+                    "DI settlement öncesi eşleşen subscription CSV'de yok; principal/yield "
+                    "ayrımı kullanıcı kararı gerektiriyor; ledger kaydı üretilmedi."
+                ),
+            )
+
+        for ds_row in dual_savings:
+            if ds_row.index in used_ds:
+                continue
+            _register_event(
+                coin,
+                [ds_row],
+                pending_kind="unmatched_dual_savings",
+                pending_status=PENDING_UNRESOLVED_STATUS,
+                pairing_method="unmatched_dual_savings",
+                ambiguous=True,
+                principal=None,
+                settlement=None,
+                yield_qty=abs(ds_row.change or Decimal(0)),
+                note=(
+                    "Dual Savings Settlement satırı bir DI çevrimiyle eşleşmedi; pending "
+                    "audit'te karar bekliyor; ledger kaydı üretilmedi."
+                ),
+            )
+    return events, pending_items
+
+
 def _build_transfer_and_internal_events(rows: list[ParsedBinanceRow]) -> list[dict]:
     events: list[dict] = []
     for row in rows:
@@ -1369,38 +1671,6 @@ def _build_transfer_and_internal_events(rows: list[ParsedBinanceRow]) -> list[di
                     "direction": direction,
                     "coin": row.coin,
                     "quantity": _decimal_text(abs(row.change)),
-                }
-            )
-        elif row.operation == "Dual Savings Settlement" and row.status not in {
-            "error",
-            "unsupported",
-        }:
-            source_rows = [row.index]
-            group_id = _event_group_id("UNCERTAIN_REWARD", source_rows)
-            row.event_group_id = group_id
-            events.append(
-                {
-                    "event_group_id": group_id,
-                    "kind": "UNCERTAIN_REWARD",
-                    "status": "needs_user_decision",
-                    "executed_at": row.executed_at.isoformat() if row.executed_at else None,
-                    "executed_at_end": None,
-                    "account": row.account,
-                    "source_rows": source_rows,
-                    "legs": [
-                        _leg(
-                            "in",
-                            "reward",
-                            row.coin or "",
-                            row.change or Decimal(0),
-                        )
-                    ],
-                    "pairing": {"method": "single_source_row", "ambiguous": False},
-                    "decision_codes": ["dual_savings_confirmation_required"],
-                    "warnings": [],
-                    "row_index": row.index,
-                    "coin": row.coin,
-                    "quantity": _decimal_text(abs(row.change or Decimal(0))),
                 }
             )
 
@@ -1498,9 +1768,14 @@ def _build_coin_reconciliation(rows: list[ParsedBinanceRow]) -> list[dict]:
         included_rows = [
             r
             for r in coin_rows
-            if r.ledger_effect != "INTERNAL_NO_LEDGER" and r.status not in {"error", "unsupported"}
+            if r.ledger_effect not in {"INTERNAL_NO_LEDGER", PENDING_REVIEW_LEDGER_EFFECT}
+            and r.status not in {"error", "unsupported"}
+        ]
+        pending_rows = [
+            r for r in coin_rows if r.ledger_effect == PENDING_REVIEW_LEDGER_EFFECT
         ]
         ledger_net = sum((r.change for r in included_rows if r.change is not None), Decimal(0))
+        pending_net = sum((r.change for r in pending_rows if r.change is not None), Decimal(0))
         raw_min, raw_first = _min_chronological_balance(coin_rows)
         ledger_min, ledger_first = _min_chronological_balance(included_rows)
         raw_required = raw_min < 0
@@ -1518,6 +1793,11 @@ def _build_coin_reconciliation(rows: list[ParsedBinanceRow]) -> list[dict]:
             note = "Net pozitif; açılış bakiyesi ihtiyacı ledger simülasyonunda yok."
         else:
             note = "Net negatif; ledger simülasyonunda negatif bakiye var."
+        if pending_rows:
+            note += (
+                f" {len(pending_rows)} pending audit satırı ledger simülasyonuna dahil "
+                "edilmedi."
+            )
         stats[coin] = {
             "coin": coin,
             "row_count": len(coin_rows),
@@ -1536,6 +1816,8 @@ def _build_coin_reconciliation(rows: list[ParsedBinanceRow]) -> list[dict]:
             "raw_minimum_opening_quantity": _decimal_text(-raw_min) if raw_min < 0 else "0",
             "raw_opening_balance_required": raw_required,
             "ledger_opening_balance_required": ledger_required,
+            "pending_row_count": len(pending_rows),
+            "pending_net_quantity": _decimal_text(pending_net) or "0",
             "first_negative_at": ledger_first.isoformat() if ledger_first else None,
             "first_raw_negative_at": raw_first.isoformat() if raw_first else None,
             "note": note,
@@ -1571,7 +1853,7 @@ def _mark_within_file_duplicate_candidates(rows: list[ParsedBinanceRow]) -> None
             row.operation,
             row.coin,
             row.change,
-            row.source_ref_hash or row.remark_safe,
+            row.source_ref_hash or row.remark_fingerprint or row.remark_safe,
         )
         groups[signature].append(row)
     for group in groups.values():
@@ -1607,7 +1889,13 @@ def _annotate_stage3(
     *,
     verified_prices: dict[tuple[str, str], Decimal],
     previous_keys: set[str],
+    previous_pending_source_keys: set[str] | None = None,
+    previous_pending_candidate_keys: set[str] | None = None,
+    previous_pending_groups: dict[str, frozenset[str]] | None = None,
 ) -> None:
+    previous_pending_source_keys = previous_pending_source_keys or set()
+    previous_pending_candidate_keys = previous_pending_candidate_keys or set()
+    previous_pending_groups = previous_pending_groups or {}
     rows_by_index = {row.index: row for row in rows}
     for event in events:
         kind = event["kind"]
@@ -1655,28 +1943,63 @@ def _annotate_stage3(
                 if "reward_valuation_required" not in row.decision_codes:
                     row.decision_codes.append("reward_valuation_required")
                 row.status = "needs_valuation"
-        elif kind == "UNCERTAIN_REWARD" and event["status"] != "classified":
-            coin = event.get("coin") or ""
-            price = verified_prices.get((coin, date_iso or "")) if date_iso else None
-            if price is not None and price > 0:
-                event["verified_price"] = _decimal_text(price)
-                event["verified_price_available"] = True
-            else:
-                event["verified_price_available"] = False
         elif kind == "SWAP" and "convert_valuation_not_1to1" in event.get("decision_codes", []):
             event["valuation_required"] = True
 
     for row in rows:
-        matched = bool(
-            row.source_event_candidate_key
-            and row.source_event_candidate_key in previous_keys
-        )
+        if row.ledger_effect == PENDING_REVIEW_LEDGER_EFFECT or row.status in _PENDING_STATUSES:
+            matched = bool(
+                row.source_event_candidate_key
+                and row.source_event_candidate_key in previous_pending_source_keys
+            )
+        else:
+            matched = bool(
+                row.source_event_candidate_key and row.source_event_candidate_key in previous_keys
+            )
         row.overlap_status = "exact" if matched else "new"
 
     claimed: set[int] = set()
     for event in events:
         source_rows = event.get("source_rows", [])
         claimed.update(source_rows)
+        if event["kind"] == "DUAL_INVESTMENT_PENDING":
+            row_keys = {
+                rows_by_index[index].source_event_candidate_key
+                for index in source_rows
+                if rows_by_index.get(index) is not None
+                and rows_by_index[index].source_event_candidate_key
+            }
+            matched_rows = [
+                index
+                for index in source_rows
+                if rows_by_index.get(index) is not None
+                and rows_by_index[index].source_event_candidate_key
+                in previous_pending_source_keys
+            ]
+            candidate_match = event.get("candidate_key") in previous_pending_candidate_keys
+            exact_group = bool(row_keys) and any(
+                group_keys == row_keys for group_keys in previous_pending_groups.values()
+            )
+            overlaps_previous_group = bool(row_keys) and any(
+                bool(row_keys & group_keys) for group_keys in previous_pending_groups.values()
+            )
+            if candidate_match or exact_group:
+                event["overlap_status"] = "already_pending"
+                event["overlap_matched_rows"] = list(source_rows)
+            elif matched_rows or overlaps_previous_group:
+                event["overlap_status"] = "partial"
+                event["overlap_matched_rows"] = matched_rows
+                if "event_overlap_decision_required" not in event["decision_codes"]:
+                    event["decision_codes"].append("event_overlap_decision_required")
+                event["warnings"] = [
+                    *event.get("warnings", []),
+                    "Pending DI/Dual Savings olayı önceki pending audit ile kısmi/çelişkili "
+                    "çakışıyor; açık kullanıcı kararı olmadan yeni audit kaydı oluşturulmaz.",
+                ]
+            else:
+                event["overlap_status"] = "new"
+                event["overlap_matched_rows"] = []
+            continue
         matched_count = sum(
             1
             for index in source_rows
@@ -1760,6 +2083,14 @@ def _plan_core(
                 "source_coin": event.get("source_coin"),
                 "source_quantity": event.get("source_quantity"),
                 "bnb_quantity": event.get("bnb_quantity"),
+                "pending_status": event.get("pending_status"),
+                "pending_kind": event.get("pending_kind"),
+                "candidate_key": event.get("candidate_key"),
+                "principal_quantity": event.get("principal_quantity"),
+                "settlement_quantity": event.get("settlement_quantity"),
+                "yield_quantity": event.get("yield_quantity"),
+                "raw_signed_net": event.get("raw_signed_net"),
+                "overlap_matched_rows": event.get("overlap_matched_rows"),
             }
             for event in events
         ],
@@ -1789,6 +2120,18 @@ def build_binance_plan(
         if price > 0:
             verified_prices[(coin, date_iso)] = price
     previous_keys = {str(value) for value in context.get("previous_candidate_keys", ())}
+    previous_pending_source_keys = {
+        str(value) for value in context.get("previous_pending_source_keys", ())
+    }
+    previous_pending_candidate_keys = {
+        str(value) for value in context.get("previous_pending_candidate_keys", ())
+    }
+    previous_pending_groups = {
+        str(group_id): frozenset(str(value) for value in values)
+        for group_id, values in (
+            context.get("previous_pending_groups") or {}
+        ).items()
+    }
     same_file_imported = bool(context.get("same_file_imported"))
     existing_instruments = {
         str(symbol).upper(): int(instrument_id)
@@ -1803,6 +2146,7 @@ def build_binance_plan(
     small_asset_events, small_asset_pairing_notes = _build_small_asset_events(rows)
     swap_events, swap_pairing_notes = _build_swap_events(rows)
     migration_events, migration_pairing_notes = _build_migration_events(rows)
+    dual_pending_events, pending_items = _build_dual_investment_events(rows)
     other_events = _build_transfer_and_internal_events(rows)
     reward_events = _build_reward_events(rows)
     events = [
@@ -1810,6 +2154,7 @@ def build_binance_plan(
         *small_asset_events,
         *swap_events,
         *migration_events,
+        *dual_pending_events,
         *other_events,
         *reward_events,
     ]
@@ -1818,6 +2163,9 @@ def build_binance_plan(
         events,
         verified_prices=verified_prices,
         previous_keys=previous_keys,
+        previous_pending_source_keys=previous_pending_source_keys,
+        previous_pending_candidate_keys=previous_pending_candidate_keys,
+        previous_pending_groups=previous_pending_groups,
     )
     events.sort(
         key=lambda event: (
@@ -1952,6 +2300,72 @@ def build_binance_plan(
     convert_valuation_required_count = sum(
         1 for item in valuation_requirements if item["kind"] == "SWAP"
     )
+    pending_items.sort(
+        key=lambda item: (
+            item["source_rows"][0] if item["source_rows"] else 0,
+            item["candidate_key"],
+        )
+    )
+    pending_events = [e for e in events if e["kind"] == "DUAL_INVESTMENT_PENDING"]
+    events_by_id_for_pending = {e["event_group_id"]: e for e in pending_events}
+    for item in pending_items:
+        event = events_by_id_for_pending.get(item["event_group_id"])
+        if event is not None:
+            item["overlap_status"] = event.get("overlap_status", "new")
+            item["overlap_matched_rows"] = event.get("overlap_matched_rows", [])
+    candidate_pending_events = [
+        e for e in pending_events if e.get("pending_status") == PENDING_CANDIDATE_STATUS
+    ]
+    unresolved_pending_events = [
+        e for e in pending_events if e.get("pending_status") == PENDING_UNRESOLVED_STATUS
+    ]
+    pending_row_count = sum(1 for row in rows if row.status in _PENDING_STATUSES)
+    candidate_pending_rows = sum(len(e.get("source_rows", [])) for e in candidate_pending_events)
+    unresolved_pending_rows = sum(
+        len(e.get("source_rows", [])) for e in unresolved_pending_events
+    )
+    pending_summary = {
+        "pending_rows": pending_row_count,
+        "candidate_pending_rows": candidate_pending_rows,
+        "unresolved_pending_rows": unresolved_pending_rows,
+        "candidate_pending_events": len(candidate_pending_events),
+        "unresolved_pending_events": len(unresolved_pending_events),
+        "already_pending_events": sum(
+            1 for e in pending_events if e.get("overlap_status") == "already_pending"
+        ),
+        "partial_pending_events": sum(
+            1 for e in pending_events if e.get("overlap_status") == "partial"
+        ),
+        "new_pending_events": sum(
+            1 for e in pending_events if e.get("overlap_status") == "new"
+        ),
+        "candidate_status": PENDING_CANDIDATE_STATUS,
+        "unresolved_status": PENDING_UNRESOLVED_STATUS,
+        "ledger_effect": PENDING_REVIEW_LEDGER_EFFECT,
+    }
+    candidate_matches = [
+        {
+            "candidate_key": item["candidate_key"],
+            "event_group_id": item["event_group_id"],
+            "kind": item["kind"],
+            "status": item["pending_status"],
+            "coin": item.get("coin"),
+            "principal_quantity": item.get("principal_quantity"),
+            "settlement_quantity": item.get("settlement_quantity"),
+            "yield_quantity": item.get("yield_quantity"),
+            "source_rows": list(item["source_rows"]),
+            "details": {
+                "account": item.get("account"),
+                "operation": "Dual Investment / Dual Savings",
+                "raw_signed_net": item.get("raw_signed_net"),
+                "amount_invariant_checked": item.get("amount_invariant_checked"),
+                "amount_invariant_matches": item.get("amount_invariant_matches"),
+                "overlap_status": item.get("overlap_status"),
+                "note": item.get("note"),
+            },
+        }
+        for item in pending_items
+    ]
     plan_core = _plan_core(
         file_hash=effective_file_hash,
         rows=rows,
@@ -1999,8 +2413,12 @@ def build_binance_plan(
         "Simple Earn subscription/redemption, staking purchase/redemption ve Spot↔Funding "
         "satırları toplam portföy iç hareketi olarak ledger dışı bırakıldı; gelir/gider "
         "sayılmadı.",
-        "Belirsiz Convert, token migration, Dual Savings Settlement, Thirdparty Wallet "
-        "Transfer ve eksik değerli ödüller kullanıcı kararı/değerlemesi gerektiriyor.",
+        "Belirsiz Convert, token migration ve Thirdparty Wallet Transfer ile eksik değerli "
+        "ödüller kullanıcı kararı/değerlemesi gerektiriyor.",
+        f"DI/Dual Savings satırları ({pending_row_count}) pending audit olarak tutuluyor: "
+        f"{len(candidate_pending_events)} aday çevrim ({PENDING_CANDIDATE_STATUS}), "
+        f"{len(unresolved_pending_events)} belirsiz grup ({PENDING_UNRESOLVED_STATUS}); "
+        "principal transferi, yield geliri veya opening balance üretilmedi.",
         "Small Assets Exchange ayrı SMALL_ASSET_EXCHANGE türüdür; token migration veya "
         "sıradan SWAP olarak etiketlenmez.",
     ]
@@ -2030,6 +2448,7 @@ def build_binance_plan(
         commit_blocked_reasons.append(
             f"{len(valuation_requirements)} ödül/dönüşüm değerlemesi bekliyor."
         )
+    # DI/Dual Savings pending audit rows never block verified Spot/Earn imports.
 
     overlap_summary = {
         "same_file_imported": same_file_imported,
@@ -2071,6 +2490,13 @@ def build_binance_plan(
         ),
         "already_imported_rows": exact_overlap_rows,
         "partial_overlap_events": partial_overlap_events,
+        "pending_rows": pending_row_count,
+        "candidate_pending_rows": candidate_pending_rows,
+        "unresolved_pending_rows": unresolved_pending_rows,
+        "candidate_pending_events": len(candidate_pending_events),
+        "unresolved_pending_events": len(unresolved_pending_events),
+        "pending_candidate_status": PENDING_CANDIDATE_STATUS,
+        "pending_unresolved_status": PENDING_UNRESOLVED_STATUS,
         "same_file_imported": same_file_imported,
         "plan_hash": plan_hash,
     }
@@ -2105,6 +2531,9 @@ def build_binance_plan(
         "duplicate_possible": binance_summary["duplicate_candidate_rows"],
         "already_imported_rows": exact_overlap_rows,
         "partial_overlap_events": partial_overlap_events,
+        "pending_rows": pending_row_count,
+        "candidate_pending_events": len(candidate_pending_events),
+        "unresolved_pending_events": len(unresolved_pending_events),
     }
 
     legacy_rows = [_row_to_preview(row) for row in rows]
@@ -2128,6 +2557,8 @@ def build_binance_plan(
         "account_currency": "USD",
         "commit_blocked_reasons": commit_blocked_reasons,
         "overlap": overlap_summary,
+        "pending_summary": pending_summary,
+        "pending_items": pending_items,
         "reward_summary": {
             "total_events": event_count(events, "REWARD"),
             "by_category": dict(sorted(reward_category_counts.items())),
@@ -2193,6 +2624,9 @@ def build_binance_plan(
         "rows": rows,
         "rows_by_index": {row.index: row for row in rows},
         "events": events,
+        "pending_items": pending_items,
+        "pending_summary": pending_summary,
+        "candidate_matches": candidate_matches,
         "decision_items": decision_items,
         "valuation_requirements": valuation_requirements,
         "overlap": overlap_summary,
@@ -2223,10 +2657,12 @@ def build_binance_preview(
 
 def row_audit_fields(row: ParsedBinanceRow) -> dict:
     """Privacy-safe audit fields; raw remark/user/wallet references never enter."""
-    if row.source_ref_hash:
+    if row.source_ref_hash or (
+        row.remark_safe is not None and row.remark_safe in _SAFE_REMARK_LABELS
+    ):
         remark_masked = row.remark_safe
     elif row.remark_safe:
-        remark_masked = "Açıklama (maskeli)"
+        remark_masked = _MASKED_REMARK_LABEL
     else:
         remark_masked = None
     return {

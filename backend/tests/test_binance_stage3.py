@@ -5,9 +5,11 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 from collections.abc import Generator
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,12 +20,15 @@ from app.core.config import Settings
 from app.core.time import utc_now_naive
 from app.db.models import (
     ImportBatch,
+    ImportCandidateMatch,
     ImportSourceRow,
     Instrument,
     OHLCVBar,
     PortfolioTransaction,
 )
 from app.main import create_app
+from app.services import import_audit
+from app.services.portfolio import PortfolioValidationError
 from tests.support import FakeProvider
 
 BASE = "/api/portfolio"
@@ -859,7 +864,7 @@ def test_thirdparty_transfer_incoming_unknown_cost_and_no_auto_ibkr_match(
     assert positions["BTC"]["avg_cost"] is None
 
 
-def test_dual_savings_never_auto_reward_and_requires_decision(
+def test_dual_savings_pending_unmatched_audit_without_ledger_reward(
     ctx: tuple[TestClient, sessionmaker[Session]],
 ) -> None:
     client, factory = ctx
@@ -869,59 +874,31 @@ def test_dual_savings_never_auto_reward_and_requires_decision(
     )
     body = get_preview(client, content)
     event = body["binance"]["events"][0]
-    assert event["kind"] == "UNCERTAIN_REWARD"
+    assert event["kind"] == "DUAL_INVESTMENT_PENDING"
+    assert event["status"] == "UNRESOLVED_DECISION"
+    assert event["pending_kind"] == "unmatched_dual_savings"
     assert body["binance"]["classification_counts"].get("REWARD", 0) == 0
-    assert body["binance"]["classification_counts"]["UNCERTAIN_REWARD"] == 1
-    blocked = commit_csv(client, content, base_payload(body, account["id"]))
-    assert blocked.status_code == 422
+    assert body["binance"]["classification_counts"]["DUAL_SAVINGS_PENDING"] == 1
+    assert body["binance"]["summary"]["pending_rows"] == 1
+    assert body["binance"]["commit_blocked_reasons"] == []
+    response = commit_csv(client, content, base_payload(body, account["id"]))
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["created_count"] == 0
+    assert result["by_type"] == {}
+    assert result["pending_count"] == 1
+    assert result["batch_status"] == "partial"
     with factory() as session:
         assert session.scalar(select(func.count()).select_from(PortfolioTransaction)) == 0
-
-    skip_payload = base_payload(body, account["id"])
-    skip_payload["event_decisions"] = [
-        {
-            "event_group_id": event["event_group_id"],
-            "decision_code": "dual_savings_confirmation_required",
-            "action": "skip",
-        }
-    ]
-    skipped = commit_csv(client, content, skip_payload)
-    assert skipped.status_code == 200, skipped.text
-    assert skipped.json()["created_count"] == 0
-
-
-def test_dual_savings_explicit_reward_requires_valuation(
-    ctx: tuple[TestClient, sessionmaker[Session]],
-) -> None:
-    client, factory = ctx
-    account = make_account(client)
-    content = make_csv(
-        [["2023-03-31 12:42:09", "Spot", "Dual Savings Settlement", "BNB", "0.0000057", ""]]
-    )
-    body = get_preview(client, content)
-    event = body["binance"]["events"][0]
-    reward_payload = base_payload(body, account["id"])
-    reward_payload["event_decisions"] = [
-        {
-            "event_group_id": event["event_group_id"],
-            "decision_code": "dual_savings_confirmation_required",
-            "action": "classify_reward",
-        }
-    ]
-    missing_value = commit_csv(client, content, reward_payload)
-    assert missing_value.status_code == 422
-    reward_payload["valuations"] = [
-        {"source_index": 1, "total_value": 2, "valuation_method": "manual_value"}
-    ]
-    response = commit_csv(client, content, reward_payload)
-    assert response.status_code == 200, response.text
-    assert response.json()["by_type"] == {"REWARD": 1}
-    with factory() as session:
-        tx = session.scalar(
-            select(PortfolioTransaction).where(PortfolioTransaction.transaction_type == "REWARD")
-        )
-        assert tx is not None
-        assert tx.total_value == Decimal("2")
+        audit = session.scalar(select(ImportSourceRow))
+        assert audit is not None
+        assert audit.action == "pending"
+        assert audit.status == "UNRESOLVED_DECISION"
+        assert audit.transaction_id is None
+        match = session.scalar(select(ImportCandidateMatch))
+        assert match is not None
+        assert match.kind == "unmatched_dual_savings"
+        assert match.status == "UNRESOLVED_DECISION"
 
 
 def test_convert_busd_fdusd_requires_explicit_valuation_not_one_to_one(
@@ -1110,3 +1087,579 @@ def test_plan_hash_change_between_preview_and_commit_rejected(
     with factory() as session:
         assert session.scalar(select(func.count()).select_from(PortfolioTransaction)) == 0
         assert session.scalar(select(func.count()).select_from(ImportBatch)) == 0
+
+
+# ---------------------------------------------------------------------------
+# M10 Stage 3.2 pending DI / Dual Savings audit + partial import
+# ---------------------------------------------------------------------------
+
+
+def _bnb_candidate_rows() -> list[list[str]]:
+    return [
+        [
+            "2023-01-20 12:33:22",
+            "Earn",
+            "Dual Investment - Subscription",
+            "BNB",
+            "0.001",
+            "Dual",
+        ],
+        [
+            "2023-03-31 12:14:29",
+            "Earn",
+            "Dual Investment - Settlement",
+            "BNB",
+            "-0.0010057",
+            "Dual",
+        ],
+        ["2023-03-31 12:42:09", "Spot", "Dual Savings Settlement", "BNB", "0.0000057", ""],
+    ]
+
+
+def test_pending_candidate_cycle_audited_without_ledger_and_verified_rows_import(
+    ctx: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, factory = ctx
+    account = make_account(client)
+    content = make_csv(
+        [
+            *_bnb_candidate_rows(),
+            ["2024-01-01 00:00:00", "Spot", "Cash Voucher", "USDT", "1", ""],
+        ]
+    )
+    body = get_preview(client, content)
+    b = body["binance"]
+    assert b["summary"]["pending_rows"] == 3
+    assert b["summary"]["candidate_pending_events"] == 1
+    assert b["summary"]["unresolved_pending_events"] == 0
+    pending_event = next(e for e in b["events"] if e["kind"] == "DUAL_INVESTMENT_PENDING")
+    assert pending_event["status"] == "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION"
+    assert pending_event["pending_kind"] == "candidate_cycle"
+    assert pending_event["principal_quantity"] == "0.001"
+    assert pending_event["settlement_quantity"] == "0.0010057"
+    assert pending_event["yield_quantity"] == "0.0000057"
+    assert pending_event["raw_signed_net"] == "0"
+    assert pending_event["decision_codes"] == []
+    assert pending_event["warnings"]
+    assert not any(
+        row["status"] == "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION"
+        and row["ledger_effect"] != "PENDING_REVIEW"
+        for row in body["rows"]
+    )
+    # Reward valuation remains independent and still blocks until resolved.
+    blocked_payload = base_payload(body, account["id"])
+    blocked = commit_csv(client, content, blocked_payload)
+    assert blocked.status_code == 422
+    assert "değer" in blocked.json()["detail"].lower()
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ImportBatch)) == 0
+        assert session.scalar(select(func.count()).select_from(ImportSourceRow)) == 0
+        assert session.scalar(select(func.count()).select_from(ImportCandidateMatch)) == 0
+        assert session.scalar(select(func.count()).select_from(PortfolioTransaction)) == 0
+
+    payload = base_payload(body, account["id"])
+    payload["valuations"] = [
+        {"source_index": 4, "total_value": 1, "valuation_method": "manual_value"}
+    ]
+    response = commit_csv(client, content, payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["created_count"] == 1
+    assert result["by_type"] == {"REWARD": 1}
+    assert result["pending_count"] == 3
+    assert result["pending_source_rows"] == 3
+    assert result["candidate_matches_count"] == 1
+    assert result["batch_status"] == "partial"
+    assert result["audit_row_count"] == 4
+    with factory() as session:
+        txs = session.scalars(select(PortfolioTransaction)).all()
+        assert len(txs) == 1
+        assert txs[0].transaction_type == "REWARD"
+        assert txs[0].instrument_id is not None
+        audits = session.scalars(
+            select(ImportSourceRow).order_by(ImportSourceRow.source_index)
+        ).all()
+        assert len(audits) == 4
+        pending_audits = [row for row in audits if row.action == "pending"]
+        assert len(pending_audits) == 3
+        assert {row.status for row in pending_audits} == {
+            "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION"
+        }
+        assert all(row.transaction_id is None for row in pending_audits)
+        assert [row.source_account for row in pending_audits] == ["Earn", "Earn", "Spot"]
+        assert [row.operation for row in pending_audits] == [
+            "Dual Investment - Subscription",
+            "Dual Investment - Settlement",
+            "Dual Savings Settlement",
+        ]
+        reward_audit = next(row for row in audits if row.action == "imported")
+        assert reward_audit.transaction_id == txs[0].id
+        match = session.scalar(select(ImportCandidateMatch))
+        assert match is not None
+        assert match.kind == "candidate_cycle"
+        assert match.status == "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION"
+        assert match.coin == "BNB"
+        assert match.principal_quantity == "0.001"
+        assert match.settlement_quantity == "0.0010057"
+        assert match.yield_quantity == "0.0000057"
+        assert match.source_rows == [1, 2, 3]
+        assert match.details["raw_signed_net"] == "0"
+        batch = session.scalar(select(ImportBatch))
+        assert batch is not None
+        assert batch.status == "partial"
+        assert batch.pending_count == 3
+        assert batch.created_count == 1
+        # No principal/yield/opening transactions or DI/DS instruments created.
+        assert session.scalar(
+            select(func.count()).select_from(Instrument).where(Instrument.symbol == "BNB")
+        ) == 0
+    # Same partial file is blocked on re-import; no duplicate ledger rows.
+    body2 = get_preview(client, content)
+    assert body2["binance"]["overlap"]["same_file_imported"] is True
+    reimport = commit_csv(client, content, base_payload(body2, account["id"]))
+    assert reimport.status_code == 422
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(PortfolioTransaction)) == 1
+        assert session.scalar(select(func.count()).select_from(ImportBatch)) == 1
+        assert session.scalar(select(func.count()).select_from(ImportCandidateMatch)) == 1
+
+
+def test_unresolved_pending_groups_keep_statuses_and_create_no_ledger(
+    ctx: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, factory = ctx
+    account = make_account(client)
+    content = make_csv(
+        [
+            # BNB anomaly (settlement == DS != P + Y)
+            [
+                "2023-07-07 12:02:12",
+                "Earn",
+                "Dual Investment - Subscription",
+                "BNB",
+                "0.001",
+                "Dual",
+            ],
+            [
+                "2023-07-18 12:11:55",
+                "Earn",
+                "Dual Investment - Settlement",
+                "BNB",
+                "-0.00081697",
+                "Dual",
+            ],
+            ["2023-07-18 12:41:35", "Spot", "Dual Savings Settlement", "BNB", "0.00081697", ""],
+            # BUSD unmatched settlement + DS
+            [
+                "2023-07-11 11:41:30",
+                "Earn",
+                "Dual Investment - Settlement",
+                "BUSD",
+                "-0.2452205",
+                "Dual",
+            ],
+            ["2023-07-11 12:12:06", "Spot", "Dual Savings Settlement", "BUSD", "0.0452205", ""],
+            # BUSD open subscription
+            [
+                "2023-07-14 11:58:18",
+                "Earn",
+                "Dual Investment - Subscription",
+                "BUSD",
+                "0.2",
+                "Dual",
+            ],
+        ]
+    )
+    body = get_preview(client, content)
+    b = body["binance"]
+    assert b["summary"]["pending_rows"] == 6
+    assert b["summary"]["candidate_pending_events"] == 0
+    assert b["summary"]["unresolved_pending_events"] == 3
+    assert b["summary"]["unsupported"] == 0
+    assert b["commit_blocked_reasons"] == []
+    pending_events = [e for e in b["events"] if e["kind"] == "DUAL_INVESTMENT_PENDING"]
+    assert len(pending_events) == 3
+    assert {e["status"] for e in pending_events} == {"UNRESOLVED_DECISION"}
+    assert {e["pending_kind"] for e in pending_events} == {
+        "anomaly",
+        "unmatched_settlement",
+        "open_subscription",
+    }
+    assert {item["pending_status"] for item in b["pending_items"]} == {"UNRESOLVED_DECISION"}
+    assert len(b["pending_items"]) == 3
+    response = commit_csv(client, content, base_payload(body, account["id"]))
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["created_count"] == 0
+    assert result["by_type"] == {}
+    assert result["pending_count"] == 6
+    assert result["candidate_matches_count"] == 3
+    assert result["batch_status"] == "partial"
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(PortfolioTransaction)) == 0
+        assert session.scalar(select(func.count()).select_from(Instrument)) == 0
+        audits = session.scalars(select(ImportSourceRow)).all()
+        assert len(audits) == 6
+        assert {row.action for row in audits} == {"pending"}
+        assert {row.status for row in audits} == {"UNRESOLVED_DECISION"}
+        matches = session.scalars(select(ImportCandidateMatch)).all()
+        assert len(matches) == 3
+        assert {match.kind for match in matches} == {
+            "anomaly",
+            "unmatched_settlement",
+            "open_subscription",
+        }
+        assert {match.status for match in matches} == {"UNRESOLVED_DECISION"}
+
+
+def test_pending_audit_commit_rolls_back_atomically_with_ledger_failure(
+    ctx: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, factory = ctx
+    account = make_account(client)
+    content = make_csv(
+        [
+            *_bnb_candidate_rows(),
+            [
+                "2024-04-02 00:42:02",
+                "Spot",
+                "Small Assets Exchange BNB",
+                "MISSING",
+                "-1",
+                "MISSING to BNB",
+            ],
+            [
+                "2024-04-02 00:42:02",
+                "Spot",
+                "Small Assets Exchange BNB",
+                "BNB",
+                "0.01",
+                "MISSING to BNB",
+            ],
+        ]
+    )
+    body = get_preview(client, content)
+    assert body["binance"]["summary"]["pending_rows"] == 3
+    response = commit_csv(client, content, base_payload(body, account["id"]))
+    assert response.status_code == 422
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ImportBatch)) == 0
+        assert session.scalar(select(func.count()).select_from(ImportSourceRow)) == 0
+        assert session.scalar(select(func.count()).select_from(ImportCandidateMatch)) == 0
+        assert session.scalar(select(func.count()).select_from(PortfolioTransaction)) == 0
+        assert session.scalar(select(func.count()).select_from(Instrument)) == 0
+    # No pending/opening/principal/yield rows were written.
+    with factory() as session:
+        assert session.scalar(
+            select(func.count())
+            .select_from(PortfolioTransaction)
+            .where(PortfolioTransaction.transaction_type == "OPENING_BALANCE")
+        ) == 0
+
+
+def test_pending_exact_overlap_prevents_duplicate_pending_audit_and_candidate(
+    ctx: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, factory = ctx
+    account = make_account(client)
+    first_content = make_csv(_bnb_candidate_rows())
+    body1 = get_preview(client, first_content)
+    first = commit_csv(client, first_content, base_payload(body1, account["id"]))
+    assert first.status_code == 200, first.text
+    assert first.json()["pending_count"] == 3
+    assert first.json()["candidate_matches_count"] == 1
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ImportCandidateMatch)) == 1
+
+    # Different file hash, same DI/Dual Savings rows (plus an unrelated internal row).
+    second_content = make_csv(
+        [
+            *_bnb_candidate_rows(),
+            [
+                "2023-02-01 00:00:00",
+                "Spot",
+                "Simple Earn Flexible Subscription",
+                "USDT",
+                "-1",
+                "Binance Earn",
+            ],
+        ]
+    )
+    body2 = get_preview(client, second_content)
+    pending_event = next(
+        event
+        for event in body2["binance"]["events"]
+        if event["kind"] == "DUAL_INVESTMENT_PENDING"
+    )
+    assert pending_event["overlap_status"] == "already_pending"
+    assert body2["binance"]["pending_summary"]["already_pending_events"] == 1
+    assert body2["binance"]["pending_summary"]["new_pending_events"] == 0
+    assert body2["binance"]["pending_items"][0]["overlap_status"] == "already_pending"
+    second = commit_csv(client, second_content, base_payload(body2, account["id"]))
+    assert second.status_code == 200, second.text
+    result = second.json()
+    assert result["created_count"] == 0
+    assert result["pending_count"] == 0
+    assert result["candidate_matches_count"] == 0
+    assert result["batch_status"] == "committed"
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ImportCandidateMatch)) == 1
+        second_audits = session.scalars(
+            select(ImportSourceRow).where(ImportSourceRow.batch_id == result["batch_id"])
+        ).all()
+        pending_ops = [
+            row
+            for row in second_audits
+            if row.operation
+            in {
+                "Dual Investment - Subscription",
+                "Dual Investment - Settlement",
+                "Dual Savings Settlement",
+            }
+        ]
+        assert len(pending_ops) == 3
+        assert {row.action for row in pending_ops} == {"already_imported"}
+        assert {row.status for row in pending_ops} == {"already_imported"}
+
+
+def test_pending_partial_overlap_blocks_until_skip_decision(
+    ctx: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, factory = ctx
+    account = make_account(client)
+    first_content = make_csv(_bnb_candidate_rows())
+    body1 = get_preview(client, first_content)
+    first = commit_csv(client, first_content, base_payload(body1, account["id"]))
+    assert first.status_code == 200, first.text
+
+    # Same subscription/settlement rows, but a new DS amount -> partial/conflicting group.
+    second_content = make_csv(
+        [
+            [
+                "2023-01-20 12:33:22",
+                "Earn",
+                "Dual Investment - Subscription",
+                "BNB",
+                "0.001",
+                "Dual",
+            ],
+            [
+                "2023-03-31 12:14:29",
+                "Earn",
+                "Dual Investment - Settlement",
+                "BNB",
+                "-0.0010057",
+                "Dual",
+            ],
+            ["2023-03-31 12:42:09", "Spot", "Dual Savings Settlement", "BNB", "0.0000099", ""],
+        ]
+    )
+    body2 = get_preview(client, second_content)
+    b = body2["binance"]
+    pending_event = next(
+        event for event in b["events"] if event["kind"] == "DUAL_INVESTMENT_PENDING"
+    )
+    assert pending_event["overlap_status"] == "partial"
+    assert "event_overlap_decision_required" in pending_event["decision_codes"]
+    assert pending_event["overlap_matched_rows"] == [1, 2]
+    assert b["pending_summary"]["partial_pending_events"] == 1
+    assert any(
+        item["decision_code"] == "event_overlap_decision_required" for item in b["decision_items"]
+    )
+    blocked = commit_csv(client, second_content, base_payload(body2, account["id"]))
+    assert blocked.status_code == 422
+    assert "karar" in blocked.json()["detail"].lower()
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ImportCandidateMatch)) == 1
+
+    payload = base_payload(body2, account["id"])
+    payload["event_decisions"] = [
+        {
+            "event_group_id": pending_event["event_group_id"],
+            "decision_code": "event_overlap_decision_required",
+            "action": "skip",
+        }
+    ]
+    skipped = commit_csv(client, second_content, payload)
+    assert skipped.status_code == 200, skipped.text
+    result = skipped.json()
+    assert result["created_count"] == 0
+    assert result["pending_count"] == 0
+    assert result["candidate_matches_count"] == 0
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ImportCandidateMatch)) == 1
+        audits = session.scalars(
+            select(ImportSourceRow).where(ImportSourceRow.batch_id == result["batch_id"])
+        ).all()
+        by_index = {row.source_index: row for row in audits}
+        assert by_index[1].action == "already_imported"
+        assert by_index[2].action == "already_imported"
+        assert by_index[3].action == "skipped"
+
+
+def test_candidate_match_rejects_invalid_source_row_indexes(
+    ctx: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    _client, factory = ctx
+    with factory() as session:
+        batch = import_audit.create_import_batch(
+            session,
+            broker="BINANCE",
+            format_type="transaction_history",
+            file_hash="a" * 64,
+            status="partial",
+            total_rows=2,
+            pending_count=1,
+        )
+        import_audit.add_import_source_rows(
+            session,
+            batch,
+            [
+                {
+                    "source_index": 1,
+                    "status": "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION",
+                    "decision_codes": [],
+                    "warnings": [],
+                    "errors": [],
+                    "action": "pending",
+                },
+                {
+                    "source_index": 2,
+                    "status": "skipped",
+                    "decision_codes": [],
+                    "warnings": [],
+                    "errors": [],
+                    "action": "skipped",
+                },
+            ],
+        )
+        session.commit()
+        batch_id = batch.id
+    with factory() as session:
+        batch = session.get(ImportBatch, batch_id)
+        assert batch is not None
+        base = {
+            "event_group_id": "evt-candidate",
+            "kind": "candidate_cycle",
+            "status": "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION",
+            "coin": "BNB",
+            "principal_quantity": "0.001",
+            "settlement_quantity": "0.0010057",
+            "yield_quantity": "0.0000057",
+            "details": {},
+        }
+        invalid_cases = ([-1, 1], [1, 1], [1, 99], [2], [0])
+        for position, bad_rows in enumerate(invalid_cases):
+            with pytest.raises(PortfolioValidationError):
+                import_audit.add_import_candidate_matches(
+                    session,
+                    batch,
+                    [
+                        {
+                            **base,
+                            "candidate_key": format(position + 1, "064x"),
+                            "source_rows": bad_rows,
+                        }
+                    ],
+                )
+            assert session.scalar(select(func.count()).select_from(ImportCandidateMatch)) == 0
+        created = import_audit.add_import_candidate_matches(
+            session,
+            batch,
+            [
+                {
+                    **base,
+                    "candidate_key": format(99, "064x"),
+                    "source_rows": [1],
+                }
+            ],
+        )
+        session.commit()
+        assert len(created) == 1
+        assert created[0].source_rows == [1]
+
+
+REAL_CSV_STAGE32 = os.environ.get("BINANCE_REAL_CSV_PATH", "")
+
+
+@pytest.mark.skipif(
+    not REAL_CSV_STAGE32 or not Path(REAL_CSV_STAGE32).is_file(),
+    reason="Gerçek Binance CSV yolu BINANCE_REAL_CSV_PATH ile verilmedi",
+)
+def test_real_binance_pending_audit_rows_commit_safely_with_verified_reward(
+    ctx: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, factory = ctx
+    account = make_account(client)
+    path = Path(REAL_CSV_STAGE32)
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        records = list(csv.reader(handle))
+    header = records[0]
+    index = {name: i for i, name in enumerate(header)}
+    operations = {
+        "Dual Investment - Subscription",
+        "Dual Investment - Settlement",
+        "Dual Savings Settlement",
+    }
+    selected: list[list[str]] = []
+    reward_row_added = False
+    for row in records[1:]:
+        if len(row) <= index["Operation"]:
+            continue
+        operation = row[index["Operation"]]
+        if operation in operations:
+            selected.append(row)
+        elif not reward_row_added and operation == "Cash Voucher":
+            selected.append(row)
+            reward_row_added = True
+    assert len(selected) == 97
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(header)
+    writer.writerows(selected)
+    content = buffer.getvalue().encode("utf-8-sig")
+    body = get_preview(client, content)
+    b = body["binance"]
+    assert b["summary"]["pending_rows"] == 96
+    assert b["summary"]["candidate_pending_events"] == 30
+    assert b["summary"]["unresolved_pending_events"] == 3
+    assert b["summary"]["unsupported"] == 0
+    reward_row = next(row for row in body["rows"] if row["operation"] == "Cash Voucher")
+    payload = base_payload(body, account["id"])
+    payload["valuations"] = [
+        {
+            "source_index": reward_row["index"],
+            "total_value": 1.5,
+            "valuation_method": "manual_value",
+        }
+    ]
+    response = commit_csv(client, content, payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["created_count"] == 1
+    assert result["by_type"] == {"REWARD": 1}
+    assert result["pending_count"] == 96
+    assert result["candidate_matches_count"] == 33
+    assert result["batch_status"] == "partial"
+    assert result["audit_row_count"] == 97
+    with factory() as session:
+        txs = session.scalars(select(PortfolioTransaction)).all()
+        assert len(txs) == 1
+        assert txs[0].transaction_type == "REWARD"
+        audits = session.scalars(select(ImportSourceRow)).all()
+        assert len(audits) == 97
+        pending = [row for row in audits if row.action == "pending"]
+        assert len(pending) == 96
+        assert {row.status for row in pending} == {
+            "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION",
+            "UNRESOLVED_DECISION",
+        }
+        assert all(row.source_account in {"Earn", "Spot"} for row in pending)
+        matches = session.scalars(select(ImportCandidateMatch)).all()
+        assert len(matches) == 33
+        assert sum(
+            1
+            for match in matches
+            if match.status == "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION"
+        ) == 30
+        assert sum(1 for match in matches if match.status == "UNRESOLVED_DECISION") == 3

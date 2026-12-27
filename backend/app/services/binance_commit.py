@@ -19,7 +19,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.time import utc_now_naive
-from app.db.models import ImportBatch, ImportSourceRow, Instrument, OHLCVBar
+from app.db.models import (
+    ImportBatch,
+    ImportCandidateMatch,
+    ImportSourceRow,
+    Instrument,
+    OHLCVBar,
+)
 from app.portfolio_constants import (
     CRYPTO_ASSET_TYPE,
     CRYPTO_CURRENCY,
@@ -109,11 +115,14 @@ def collect_context(
     existing_ids, crypto_objects = _context_crypto_instruments(session)
 
     previous_keys: set[str] = set()
+    previous_pending_source_keys: set[str] = set()
+    previous_pending_candidate_keys: set[str] = set()
+    previous_pending_groups: dict[str, frozenset[str]] = {}
     same_file_imported = False
     batches = session.scalars(
         select(ImportBatch).where(
             ImportBatch.broker == "BINANCE",
-            ImportBatch.status == "committed",
+            ImportBatch.status.in_(("committed", "partial")),
         )
     ).all()
     if batches:
@@ -123,9 +132,38 @@ def collect_context(
             select(ImportSourceRow.source_event_candidate_key).where(
                 ImportSourceRow.batch_id.in_(batch_ids),
                 ImportSourceRow.source_event_candidate_key.is_not(None),
+                ImportSourceRow.action != "pending",
             )
         ).all()
         previous_keys = {str(key) for key in keys if key}
+        pending_rows = session.execute(
+            select(
+                ImportSourceRow.batch_id,
+                ImportSourceRow.source_event_candidate_key,
+                ImportSourceRow.event_group_id,
+            ).where(
+                ImportSourceRow.batch_id.in_(batch_ids),
+                ImportSourceRow.source_event_candidate_key.is_not(None),
+                ImportSourceRow.action == "pending",
+            )
+        ).all()
+        grouped: dict[str, set[str]] = defaultdict(set)
+        for batch_id, source_key, event_group_id in pending_rows:
+            if not source_key:
+                continue
+            key_text = str(source_key)
+            previous_pending_source_keys.add(key_text)
+            if event_group_id:
+                grouped[f"{batch_id}:{event_group_id}"].add(key_text)
+        previous_pending_groups = {
+            group_id: frozenset(values) for group_id, values in grouped.items() if values
+        }
+        candidate_keys = session.scalars(
+            select(ImportCandidateMatch.candidate_key).where(
+                ImportCandidateMatch.batch_id.in_(batch_ids)
+            )
+        ).all()
+        previous_pending_candidate_keys = {str(key) for key in candidate_keys if key}
 
     # Verified stored 1d OHLCV close on exact coin/date (complete bars only).
     needed_dates: dict[str, set[str]] = defaultdict(set)
@@ -138,7 +176,6 @@ def collect_context(
             in {
                 *reward_ops,
                 "Small Assets Exchange BNB",
-                "Dual Savings Settlement",
             }
             and row.status not in {"error", "unsupported"}
         ):
@@ -182,6 +219,9 @@ def collect_context(
     return {
         "existing_instruments": existing_ids,
         "previous_candidate_keys": previous_keys,
+        "previous_pending_source_keys": previous_pending_source_keys,
+        "previous_pending_candidate_keys": previous_pending_candidate_keys,
+        "previous_pending_groups": previous_pending_groups,
         "same_file_imported": same_file_imported,
         "verified_prices": verified_prices,
     }
@@ -974,7 +1014,7 @@ def commit_import(
         date_iso = binance_import._parse_iso_date(event.get("executed_at"))  # noqa: SLF001
         if not date_iso:
             continue
-        if event["kind"] in {"REWARD", "UNCERTAIN_REWARD"}:
+        if event["kind"] == "REWARD":
             coin = event.get("reward_coin") or event.get("coin")
             if coin:
                 coin_date_counts[(str(coin).upper(), date_iso)] += 1
@@ -996,6 +1036,18 @@ def commit_import(
             continue
         if any(decision["action"] == "skip" for decision in event_decisions.values()):
             resolutions[event_group_id] = {"action": "skip"}
+            continue
+        if event["kind"] == "DUAL_INVESTMENT_PENDING":
+            pending_overlap = event.get("overlap_status")
+            if pending_overlap == "already_pending":
+                resolutions[event_group_id] = {"action": "already_pending"}
+                continue
+            if pending_overlap == "partial":
+                missing_decisions.append(
+                    f"{event_group_id}:event_overlap_decision_required"
+                )
+                continue
+            resolutions[event_group_id] = {"action": "pending"}
             continue
         codes = list(event.get("decision_codes") or [])
         kind = event["kind"]
@@ -1232,59 +1284,6 @@ def commit_import(
             resolutions[event_group_id] = {"action": "import"}
             continue
 
-        if kind == "UNCERTAIN_REWARD":
-            decision = event_decisions.get("dual_savings_confirmation_required")
-            if decision is None or decision["action"] != "classify_reward":
-                missing_decisions.append(
-                    f"{event_group_id}:dual_savings_confirmation_required"
-                )
-                continue
-            row = rows_by_index[event["row_index"]]
-            coin = (row.coin or "").upper()
-            quantity = abs(row.change) if row.change is not None else ZERO
-            total = None
-            method = None
-            if decision.get("valuation") is not None:
-                total = _to_decimal(decision["valuation"], label="Dual Savings değeri")
-                method = decision.get("valuation_method") or "manual_value"
-                if method == "zero_cost":
-                    if total != ZERO:
-                        raise BinanceImportError("zero_cost değerlemesi 0 olmalıdır.")
-                elif method not in {"manual_value", "verified_price"} or total <= ZERO:
-                    raise BinanceImportError("Dual Savings değerlemesi geçersiz.")
-            else:
-                entry, locator = _find_valuation(
-                    valuations,
-                    event_group_id=event_group_id,
-                    source_rows=source_rows,
-                    coin=coin,
-                    date_iso=date_iso,
-                )
-                if entry is not None:
-                    total, method = _valuation_amount(
-                        entry,
-                        locator=locator,
-                        quantity=quantity,
-                        coin_date_match_count=coin_date_counts.get((coin, date_iso), 0),
-                        allow_zero_cost=True,
-                        label=f"Dual Savings {coin} {date_iso}",
-                    )
-                elif event.get("verified_price_available") and event.get("verified_price"):
-                    price = _to_decimal(event["verified_price"], label="Doğrulanmış fiyat")
-                    total = (price * quantity).quantize(_QUANT_8)
-                    method = "verified_price"
-            if total is None or method is None:
-                missing_valuations.append(
-                    f"Dual Savings {coin} {date_iso} (olay {event_group_id})"
-                )
-                continue
-            resolutions[event_group_id] = {
-                "action": "import",
-                "total_value": total,
-                "valuation_method": method,
-            }
-            continue
-
         if kind == "INTERNAL_TRANSFER":
             if codes:
                 missing_decisions.append(f"{event_group_id}:spot_funding_pairing_ambiguous")
@@ -1352,6 +1351,34 @@ def commit_import(
             f"Kaynak satır {row.index} hiçbir olay/işlem planına bağlanamadı."
         )
 
+    pending_row_resolution: dict[int, tuple[str, str]] = {}
+    pending_candidate_event_ids: set[str] = set()
+    for event in events:
+        if event["kind"] != "DUAL_INVESTMENT_PENDING":
+            continue
+        resolution = resolutions.get(event["event_group_id"], {})
+        action = resolution.get("action")
+        rows_ids = list(event.get("source_rows", []))
+        if action == "pending":
+            pending_candidate_event_ids.add(event["event_group_id"])
+            pending_status = str(
+                event.get("pending_status")
+                or event.get("status")
+                or binance_import.PENDING_UNRESOLVED_STATUS
+            )
+            for index in rows_ids:
+                pending_row_resolution[index] = ("pending", pending_status)
+        elif action == "already_pending":
+            for index in rows_ids:
+                pending_row_resolution[index] = ("already_imported", "already_imported")
+        elif action == "skip":
+            matched = {int(value) for value in event.get("overlap_matched_rows", [])}
+            for index in rows_ids:
+                if index in matched:
+                    pending_row_resolution[index] = ("already_imported", "already_imported")
+                else:
+                    pending_row_resolution[index] = ("skipped", "skipped")
+
     # Audit coverage for every source row; raw remark/user/wallet refs excluded.
     source_rows: list[dict[str, Any]] = []
     final_status: dict[int, str] = {}
@@ -1360,6 +1387,8 @@ def commit_import(
         if row.index in row_spec_key:
             action = "imported"
             status = "imported"
+        elif row.index in pending_row_resolution:
+            action, status = pending_row_resolution[row.index]
         elif row.status == "error":
             action = "error"
             status = "error"
@@ -1383,6 +1412,8 @@ def commit_import(
         1 for item in source_rows if item["action"] == "already_imported"
     )
     skipped_rows_count = sum(1 for item in source_rows if item["action"] == "skipped")
+    pending_count = sum(1 for item in source_rows if item["action"] == "pending")
+    batch_status = "partial" if pending_count else "committed"
 
     needed_coins = {
         coin
@@ -1421,6 +1452,11 @@ def commit_import(
                     related_source_indexes=related,
                 )
             )
+        candidate_matches = tuple(
+            item
+            for item in plan.get("candidate_matches", ())
+            if item.get("event_group_id") in pending_candidate_event_ids
+        )
         batch_summary = {
             "plan_hash": plan["plan_hash"],
             "plan_version": "binance-plan-v1",
@@ -1428,6 +1464,9 @@ def commit_import(
             "imported_source_rows": imported_count,
             "already_imported_rows": already_imported_count,
             "skipped_rows": skipped_rows_count,
+            "pending_rows": pending_count,
+            "pending_summary": plan.get("pending_summary", {}),
+            "candidate_match_count": len(candidate_matches),
             "created_transactions": len(candidates),
             "by_type": dict(sorted(by_type.items())),
             "overlap": plan["overlap"],
@@ -1443,6 +1482,9 @@ def commit_import(
             summary=batch_summary,
             candidates=tuple(candidates),
             source_rows=tuple(source_rows),
+            pending_count=pending_count,
+            batch_status=batch_status,
+            candidate_matches=candidate_matches,
         )
         result = portfolio_bulk.commit_import_plan(session, bulk_plan)
 
@@ -1456,8 +1498,12 @@ def commit_import(
         "overview": overview,
         "plan_hash": plan["plan_hash"],
         "batch_id": result.batch.id,
+        "batch_status": batch_status,
         "imported_source_rows": imported_count,
         "already_imported_count": already_imported_count,
         "skipped_rows": skipped_rows_count,
+        "pending_count": pending_count,
+        "pending_source_rows": pending_count,
+        "candidate_matches_count": len(candidate_matches),
         "audit_row_count": len(source_rows),
     }

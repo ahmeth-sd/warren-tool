@@ -721,7 +721,11 @@ async def preview_broker_import(
     )
 
 
-@router.post("/import/commit", response_model=ImportCommitResponse)
+@router.post(
+    "/import/commit",
+    response_model=ImportCommitResponse,
+    response_model_exclude_none=True,
+)
 async def commit_broker_import(
     db: Annotated[Session, Depends(get_db)],
     file: Annotated[UploadFile, File()],
@@ -783,8 +787,12 @@ async def commit_broker_import(
         overview=PortfolioOverviewResponse(**result["overview"]),
         plan_hash=result.get("plan_hash"),
         batch_id=result.get("batch_id"),
+        batch_status=result.get("batch_status"),
         imported_source_rows=result.get("imported_source_rows"),
         already_imported_count=result.get("already_imported_count"),
         skipped_rows=result.get("skipped_rows"),
+        pending_count=result.get("pending_count"),
+        pending_source_rows=result.get("pending_source_rows"),
+        candidate_matches_count=result.get("candidate_matches_count"),
         audit_row_count=result.get("audit_row_count"),
     )

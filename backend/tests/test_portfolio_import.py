@@ -242,6 +242,16 @@ def test_statement_commit_wac_cash_and_second_import_zero_new(
     response = commit(client, STATEMENT, payload)
     assert response.status_code == 200, response.text
     body = response.json()
+    # IBKR commit response contract: exactly the pre-Stage-3.2 keys (no Binance null fields).
+    assert set(body) == {
+        "file_hash",
+        "created_count",
+        "created_ids",
+        "by_type",
+        "overview",
+    }
+    assert "pending_count" not in body
+    assert "batch_status" not in body
     # 8 satır + forex komisyonunun ayrı FEE satırı
     assert body["created_count"] == 9
     assert body["by_type"] == {

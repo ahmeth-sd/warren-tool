@@ -226,7 +226,14 @@ def test_all_known_operations_and_event_grouping() -> None:
     assert kinds["TOKEN_MIGRATION"] == 1
     assert kinds["ASSET_TRANSFER"] == 1
     assert kinds["INTERNAL_TRANSFER"] == 1
-    assert kinds["UNCERTAIN_REWARD"] == 1
+    assert kinds["DUAL_INVESTMENT_PENDING"] == 1
+    pending_event = next(
+        event for event in events if event["kind"] == "DUAL_INVESTMENT_PENDING"
+    )
+    assert pending_event["status"] == "UNRESOLVED_DECISION"
+    assert pending_event["pending_kind"] == "unmatched_dual_savings"
+    assert preview["binance"]["summary"]["pending_rows"] == 1
+    assert preview["binance"]["summary"]["unresolved_pending_events"] == 1
 
     buy = next(event for event in events if event["kind"] == "BUY")
     assert buy["status"] == "classified"
@@ -273,7 +280,6 @@ def test_all_known_operations_and_event_grouping() -> None:
     assert decision_codes == {
         "convert_pairing_ambiguous",
         "convert_valuation_not_1to1",
-        "dual_savings_confirmation_required",
         "reward_valuation_required",
         "token_migration_confirmation_required",
         "transfer_counterparty_decision_required",
@@ -298,6 +304,84 @@ def test_all_known_operations_and_event_grouping() -> None:
     assert preview["binance"]["stage1_read_only"] is False
     assert preview["binance"]["commit_enabled"] is True
     assert preview["plan_hash"] == preview["binance"]["plan_hash"]
+
+
+def test_remark_privacy_masks_arbitrary_values_and_classifies_known_patterns() -> None:
+    secret_marker = "PERSONAL-NOTE-wallet-secret-42"
+    second_secret = "ANOTHER-PERSONAL-NOTE-99"
+    content = make_csv(
+        [
+            ["2024-01-01 00:00:00", "Spot", "Cash Voucher", "USDT", "1", secret_marker],
+            ["2024-01-01 00:00:00", "Spot", "Cash Voucher", "USDT", "1", second_secret],
+            [
+                "2024-01-02 00:00:00",
+                "Spot",
+                "Simple Earn Locked Rewards",
+                "USDT",
+                "2",
+                "Binance Earn",
+            ],
+            [
+                "2024-01-03 00:00:00",
+                "Spot",
+                "Simple Earn Locked Rewards",
+                "USDT",
+                "3",
+                "Binance Launchpool",
+            ],
+            ["2024-01-04 00:00:00", "Spot", "Cash Voucher", "USDT", "4", f"Ref - {SECRET_REF}"],
+            ["2024-01-05 00:00:00", "Spot", "Cash Voucher", "USDT", "5", SECRET_CAMPAIGN],
+            [
+                "2024-01-06 00:00:00",
+                "Spot",
+                "Small Assets Exchange BNB",
+                "MYCOIN",
+                "-10",
+                "MYCOIN to BNB",
+            ],
+            [
+                "2024-01-06 00:00:00",
+                "Spot",
+                "Small Assets Exchange BNB",
+                "BNB",
+                "0.001",
+                "MYCOIN to BNB",
+            ],
+        ]
+    )
+    parsed, _ = binance_import.parse_binance_csv(content)
+    first_two = parsed.rows[:2]
+    assert all(row.remark_safe == "Açıklama (maskeli)" for row in first_two)
+    assert all(row.remark_fingerprint for row in first_two)
+    assert first_two[0].source_event_candidate_key != first_two[1].source_event_candidate_key
+    assert parsed.rows[2].remark_safe == "Binance Earn"
+    assert parsed.rows[3].remark_safe == "Binance Launchpool"
+    assert parsed.rows[4].remark_safe == "Güvenilir referans (maskeli)"
+    assert parsed.rows[5].remark_safe == "Kampanya referansı (maskeli)"
+    assert parsed.rows[6].remark_safe == "MYCOIN to BNB"
+    model_repr = repr(parsed)
+    assert secret_marker not in model_repr
+    assert second_secret not in model_repr
+    assert SECRET_REF not in model_repr
+    assert SECRET_CAMPAIGN not in model_repr
+    preview = binance_import.build_binance_preview(parsed, file_name="binance.csv")
+    serialized = json.dumps(preview, default=str)
+    assert secret_marker not in serialized
+    assert second_secret not in serialized
+    assert SECRET_REF not in serialized
+    assert SECRET_CAMPAIGN not in serialized
+    assert "Ref - " not in serialized
+    rows_out = {row["source_row_number"]: row for row in preview["rows"]}
+    assert rows_out[1]["description"] == "Açıklama (maskeli)"
+    assert rows_out[1]["remark_safe"] == "Açıklama (maskeli)"
+    assert rows_out[2]["description"] == "Açıklama (maskeli)"
+    small_event = next(
+        event for event in preview["binance"]["events"] if event["kind"] == "SMALL_ASSET_EXCHANGE"
+    )
+    assert small_event["remark_safe"] == "MYCOIN to BNB"
+    audit1 = binance_import.row_audit_fields(parsed.rows[0])
+    assert secret_marker not in json.dumps(audit1, default=str)
+    assert audit1["remark_masked"] == "Açıklama (maskeli)"
 
 
 def test_malformed_and_unknown_rows_are_kept_not_silently_dropped() -> None:
@@ -497,10 +581,10 @@ def test_real_binance_preview(
         "convert_pairing_ambiguous",
         "convert_valuation_not_1to1",
         "token_migration_confirmation_required",
-        "dual_savings_confirmation_required",
         "transfer_counterparty_decision_required",
         "reward_valuation_required",
     } <= decision_codes
+    assert "dual_savings_confirmation_required" not in decision_codes
     assert body["binance"]["source_timezone_hint"] == "UTC+3 (dosya adı)"
     assert body["binance"]["timezone_applied"] is False
     assert body["binance"]["stage1_read_only"] is False
@@ -510,11 +594,29 @@ def test_real_binance_preview(
     assert body["binance"]["summary"]["small_asset_unknown_value"] == expected_small_assets
     assert body["binance"]["summary"]["reward_events"] == expected_rewards
     assert body["binance"]["summary"]["reward_valuation_required"] == expected_rewards
+    expected_di_rows = operation_counts.get(
+        "Dual Investment - Subscription", 0
+    ) + operation_counts.get("Dual Investment - Settlement", 0)
+    expected_ds_rows = operation_counts.get("Dual Savings Settlement", 0)
     assert (
-        body["binance"]["classification_counts"].get("UNCERTAIN_REWARD", 0)
-        == operation_counts.get("Dual Savings Settlement", 0)
+        body["binance"]["classification_counts"].get("DUAL_INVESTMENT_PENDING", 0)
+        == expected_di_rows
     )
+    assert (
+        body["binance"]["classification_counts"].get("DUAL_SAVINGS_PENDING", 0)
+        == expected_ds_rows
+    )
+    assert body["binance"]["summary"]["pending_rows"] == expected_di_rows + expected_ds_rows
+    assert body["binance"]["summary"]["candidate_pending_events"] == 30
+    assert body["binance"]["summary"]["unresolved_pending_events"] == 3
+    assert body["binance"]["summary"]["pending_rows"] == 96
+    assert body["binance"]["pending_summary"]["candidate_status"] == (
+        "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION"
+    )
+    assert body["binance"]["pending_summary"]["unresolved_status"] == "UNRESOLVED_DECISION"
+    assert len(body["binance"]["pending_items"]) == 33
     assert body["binance"]["overlap"]["same_file_imported"] is False
+    assert body["binance"]["summary"]["unsupported"] == 0
     if expected_unsupported:
         assert body["binance"]["commit_blocked_reasons"]
     response_text = response.text

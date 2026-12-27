@@ -510,6 +510,8 @@ class BinanceCoinReconciliationRead(BaseModel):
     first_negative_at: datetime | None
     first_raw_negative_at: datetime | None
     note: str
+    pending_row_count: int = 0
+    pending_net_quantity: str = "0"
 
 
 class BinanceLegRead(BaseModel):
@@ -575,6 +577,14 @@ class BinanceEventRead(BaseModel):
     in_quantity: str | None = None
     out_row_index: int | None = None
     in_row_index: int | None = None
+    pending_status: str | None = None
+    pending_kind: str | None = None
+    candidate_key: str | None = None
+    principal_quantity: str | None = None
+    settlement_quantity: str | None = None
+    yield_quantity: str | None = None
+    raw_signed_net: str | None = None
+    overlap_matched_rows: list[int] = Field(default_factory=list)
 
 
 class BinanceDecisionItemRead(BaseModel):
@@ -613,6 +623,8 @@ class BinancePreviewRead(BaseModel):
     account_currency: str | None = None
     commit_blocked_reasons: list[str] = Field(default_factory=list)
     overlap: dict[str, Any] = Field(default_factory=dict)
+    pending_summary: dict[str, Any] = Field(default_factory=dict)
+    pending_items: list[dict[str, Any]] = Field(default_factory=list)
     reward_summary: dict[str, Any] = Field(default_factory=dict)
     reward_valuation_groups: list[dict[str, Any]] = Field(default_factory=list)
     valuation_requirements: list[dict[str, Any]] = Field(default_factory=list)
@@ -710,7 +722,11 @@ class ImportCommitResponse(BaseModel):
     overview: PortfolioOverviewResponse
     plan_hash: str | None = None
     batch_id: int | None = None
+    batch_status: str | None = None
     imported_source_rows: int | None = None
     already_imported_count: int | None = None
     skipped_rows: int | None = None
+    pending_count: int | None = None
+    pending_source_rows: int | None = None
+    candidate_matches_count: int | None = None
     audit_row_count: int | None = None
