@@ -33,6 +33,7 @@ from app.portfolio_constants import (
     PAIRED_TRANSFER_TYPES,
     PORTFOLIO_STALE_AFTER_DAYS,
     REWARD_VALUATION_METHODS,
+    SETTLEMENT_CONVERSION_METHODS,
     SMALL_ASSET_VALUATION_METHODS,
     SUPPORTED_CURRENCIES,
     TRANSACTION_TYPES,
@@ -122,6 +123,7 @@ class LedgerTransaction:
     fee_quantity: Decimal | None = None
     total_value: Decimal | None = None
     valuation_method: str | None = None
+    settlement_conversion_method: str | None = None
     transfer_group_id: str | None = None
 
 
@@ -389,6 +391,7 @@ def calculate_ledger(
     *,
     reporting_currency: str | None = None,
     reporting_fx: FxTable | None = None,
+    peg_assumption_asset_keys: frozenset[AssetKey] = frozenset(),
 ) -> LedgerResult:
     """Replay all transactions chronologically and produce raw ledger states.
 
@@ -914,6 +917,28 @@ def calculate_ledger(
                 secondary_refs == (None, None, None),
                 "İkincil varlık alanları yalnız BUY/SELL/SWAP/SMALL_ASSET_EXCHANGE "
                 "işlemlerinde kullanılabilir.",
+            )
+
+        secondary_key = _secondary_asset_key(tx)
+        has_secondary = secondary_key is not None
+        is_peg_eligible = secondary_key in peg_assumption_asset_keys if secondary_key else False
+        if tx_type in {"BUY", "SELL"} and has_secondary:
+            if is_peg_eligible:
+                _require(
+                    tx.settlement_conversion_method in SETTLEMENT_CONVERSION_METHODS,
+                    "USDT/USD ikincil varlıklı alış/satışta açık dönüşüm varsayımı gerekir "
+                    "(PEG_ASSUMPTION).",
+                )
+            else:
+                _require(
+                    tx.settlement_conversion_method is None,
+                    "PEG_ASSUMPTION yalnızca USDT/USD ikincil enstrümanı için kullanılabilir; "
+                    "diğer coin veya manuel varlıklar bu varsayımı kullanamaz.",
+                )
+        else:
+            _require(
+                tx.settlement_conversion_method is None,
+                "Dönüşüm varsayımı yalnız ikincil varlıklı BUY/SELL işlemlerinde kullanılabilir.",
             )
 
         fee_refs = (tx.fee_instrument_id, tx.fee_manual_asset_id, tx.fee_quantity)

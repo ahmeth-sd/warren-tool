@@ -194,24 +194,56 @@ const binancePreviewData: ImportPreview = {
     header: ["Time", "Account", "Operation", "Coin", "Change", "Remark"],
     source_timezone_hint: "UTC+3 (dosya adı)",
     timezone_applied: false,
-    timezone_confirmation_required: true,
-    timezone_note: "Duvar saati korunuyor.",
+    timezone_confirmation_required: false,
+    timezone_note: "Kaynak duvar saati korunuyor; UTC dönüşümü uygulanmaz.",
     stage1_read_only: false,
     commit_enabled: true,
     plan_version: "binance-plan-v1",
     plan_hash: "c".repeat(64),
     account_currency: "USD",
-    commit_blocked_reasons: ["1 kullanıcı kararı gerektiren öğe var."],
+    commit_blocked_reasons: [],
+    auto_pending_summary: {
+      pending_events: 2,
+      pending_rows: 3,
+      planned_import_events: 1,
+      planned_import_rows: 1,
+      opening_balance_planned: 1,
+      opening_balance_pending: 0,
+      by_status: {
+        CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION: 1,
+        PENDING_CONVERT_PAIRING: 1,
+      },
+      by_reason: {
+        convert_pairing_ambiguous: 1,
+        dual_investment_pending_audit: 1,
+      },
+      by_kind: { DUAL_INVESTMENT_PENDING: 1, SWAP: 1 },
+      planned_import_by_kind: { BUY: 1 },
+    },
+    opening_balances: [
+      {
+        coin: "BTC",
+        quantity: null,
+        status: "PENDING_OPENING_BALANCE",
+        action: "pending",
+        reason: "opening_quantity_uncertain_due_pending_events",
+        executed_at: null,
+        source_rows: [],
+        pending_status: "PENDING_OPENING_BALANCE",
+      },
+    ],
     overlap: {
       same_file_imported: false,
       previous_candidate_keys: 0,
-      exact_overlap_rows: 0,
+      exact_overlap_rows: 3,
+      already_imported_source_rows: 3,
+      already_imported_transactions: 1,
       already_imported_events: 0,
       partial_overlap_events: 0,
     },
     pending_summary: {
-      pending_rows: 3,
-      candidate_pending_rows: 3,
+      pending_rows: 1,
+      candidate_pending_rows: 1,
       unresolved_pending_rows: 0,
       candidate_pending_events: 1,
       unresolved_pending_events: 0,
@@ -269,6 +301,8 @@ const binancePreviewData: ImportPreview = {
       error: 0,
       duplicate_candidate_rows: 0,
       strong_ref_rows: 0,
+      already_imported_source_rows: 3,
+      already_imported_transactions: 1,
     },
     classification_counts: { REWARD: 1, SWAP: 1 },
     status_counts: { classified: 1, needs_user_decision: 1 },
@@ -403,7 +437,7 @@ describe("ImportPanel", () => {
     expect(body.get("payload")).toContain("a".repeat(64));
   });
 
-  it("shows Binance Stage 3 preview and commits with explicit decision payload", async () => {
+  it("shows automatic pending Binance preview and commits without user decisions", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       void init;
       const url = String(input);
@@ -440,7 +474,9 @@ describe("ImportPanel", () => {
     );
     expect(screen.getByText(/Broker: Binance/)).toBeInTheDocument();
     expect(screen.getByText(/Toplam satır: 2/)).toBeInTheDocument();
-    expect(screen.getByText(/Aşama 3\.2 — pending audit/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Otomatik karar politikası — güvenli kısmi import/),
+    ).toBeInTheDocument();
     expect(screen.getByTestId("binance-plan-hash")).toHaveTextContent("c".repeat(64));
     expect(screen.getByText(/UTC\+3 \(dosya adı\)/)).toBeInTheDocument();
     expect(screen.getByTestId("binance-pending-audit")).toBeInTheDocument();
@@ -448,21 +484,31 @@ describe("ImportPanel", () => {
     expect(
       screen.getAllByText("CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION").length,
     ).toBeGreaterThan(0);
-    expect(screen.getByText(/Kullanıcı Kararı Gerektiren Olaylar/)).toBeInTheDocument();
-    expect(screen.getAllByText(/convert_pairing_ambiguous/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/Otomatik Pending Özeti/)).toBeInTheDocument();
+    expect(screen.getByText(/PENDING_CONVERT_PAIRING: 1/)).toBeInTheDocument();
+    expect(screen.getByText(/Already imported source-row: 3/)).toBeInTheDocument();
+    expect(screen.getByText(/Already imported transaction: 1/)).toBeInTheDocument();
+    expect(screen.getByText(/Toplam pending: 3 satır/)).toBeInTheDocument();
+    expect(screen.getByText(/DI\/DS pending audit: 1 satır/)).toBeInTheDocument();
+    expect(screen.getByText(/DI\/DS aday çevrim: 1 olay/)).toBeInTheDocument();
+    expect(screen.getByText(/DI\/DS belirsiz: 0 olay/)).toBeInTheDocument();
+    expect(screen.getByText(/Otomatik pending \(DI\/DS dahil\): 2 olay/)).toBeInTheDocument();
+    expect(screen.getByTestId("binance-opening-balances")).toBeInTheDocument();
+    expect(
+      screen.getAllByText(/opening_quantity_uncertain_due_pending_events/).length,
+    ).toBeGreaterThan(0);
+    expect(screen.getByText(/PENDING_OPENING_BALANCE/)).toBeInTheDocument();
+    expect(screen.queryByText(/Kullanıcı Kararı Gerektiren Olaylar/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Karar convert_pairing_ambiguous evt-swap-1"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Ödül USDT 2024-01-01 birim USD fiyatı"),
+    ).not.toBeInTheDocument();
     expect(screen.getByText(/Kaynak Satırlar \(2\)/)).toBeInTheDocument();
     expect(screen.queryByTestId("import-preview")).not.toBeInTheDocument();
     expect(screen.getByLabelText("USD hedef hesabı")).toHaveValue("3");
-    expect(
-      screen.getByLabelText("Ödül USDT 2024-01-01 birim USD fiyatı"),
-    ).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText("Karar convert_pairing_ambiguous evt-swap-1"), {
-      target: { value: "skip" },
-    });
-    fireEvent.change(screen.getByLabelText("Ödül USDT 2024-01-01 birim USD fiyatı"), {
-      target: { value: "1" },
-    });
     fireEvent.click(screen.getByRole("button", { name: "Binance Aktarımını Onayla..." }));
     expect(screen.getByText(/Plan doğrulanacak/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Evet, Aktar" }));
@@ -475,20 +521,7 @@ describe("ImportPanel", () => {
     expect(payload.file_hash).toBe("b".repeat(64));
     expect(payload.plan_hash).toBe("c".repeat(64));
     expect(payload.account_by_currency).toEqual({ USD: 3 });
-    expect(payload.event_decisions).toEqual([
-      {
-        event_group_id: "evt-swap-1",
-        decision_code: "convert_pairing_ambiguous",
-        action: "skip",
-      },
-    ]);
-    expect(payload.valuations).toEqual([
-      {
-        coin: "USDT",
-        date: "2024-01-01",
-        price: 1,
-        valuation_method: "manual_value",
-      },
-    ]);
+    expect(payload.event_decisions).toEqual([]);
+    expect(payload.valuations).toEqual([]);
   });
 });

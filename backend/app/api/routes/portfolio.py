@@ -151,6 +151,8 @@ def _transaction_to_read(transaction: PortfolioTransaction) -> TransactionRead:
         fee_quantity=transaction.fee_quantity,
         total_value=transaction.total_value,
         valuation_method=transaction.valuation_method,
+        settlement_conversion_method=transaction.settlement_conversion_method,
+        fee_audits=list(transaction.fee_audit_json or []),
         transfer_group_id=transaction.transfer_group_id,
         note=transaction.note,
         created_at=transaction.created_at,
@@ -179,6 +181,7 @@ def _transaction_input(body: TransactionCreate) -> TransactionInput:
         fee_quantity=body.fee_quantity,
         total_value=body.total_value,
         valuation_method=body.valuation_method,
+        settlement_conversion_method=body.settlement_conversion_method,
         transfer_group_id=body.transfer_group_id,
         note=body.note,
     )

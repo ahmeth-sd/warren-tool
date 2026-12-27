@@ -201,9 +201,9 @@ export function ImportPanel({ accounts, instruments }: ImportPanelProps) {
       <p className="mt-1 text-sm text-slate-600">
         Interactive Brokers (IBKR) Activity Statement / Flex Query veya Binance Transaction
         History CSV dosyanızı yükleyin. Kaynak formatı otomatik tanınır. Dosya yalnızca bu
-        bilgisayardaki backend'de incelenir, kalıcı olarak saklanmaz. IBKR ve Binance
-        aktarımları açık onay gerektirir; Binance Aşama 3 planı eksik karar/değerleme veya
-        çakışma varsa commit'i reddeder.
+        bilgisayardaki backend'de incelenir, kalıcı olarak saklanmaz. IBKR aktarımları açık onay
+        gerektirir. Binance aktarımında kullanıcıya işlem bazında soru sorulmaz; doğrulanmış
+        işlemler aktarılır, belirsiz veya eksik değerli kayıtlar pending audit&apos;te korunur.
       </p>
 
       <div className="mt-4 flex flex-wrap items-center gap-3">

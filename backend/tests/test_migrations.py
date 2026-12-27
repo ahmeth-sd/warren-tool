@@ -1,5 +1,6 @@
 """Tests for the Alembic bootstrap and empty baseline migration."""
 
+import json
 from collections.abc import Generator
 from pathlib import Path
 
@@ -84,7 +85,7 @@ def test_full_schema_upgrade_and_downgrade(
             version = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert version == "0011_pending_audit_candidates"
+        assert version == "0013_fee_audit_instrument_ids"
 
     finally:
         engine.dispose()
@@ -371,7 +372,7 @@ def test_0006_investor_migration_round_trip_preserves_m8_data(
             count = connection.execute(
                 text("SELECT COUNT(*) FROM portfolio_transactions")
             ).scalar_one()
-        assert version == "0011_pending_audit_candidates"
+        assert version == "0013_fee_audit_instrument_ids"
         assert count == 1
     finally:
         engine.dispose()
@@ -445,7 +446,7 @@ def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
             profiles = connection.execute(
                 text("SELECT COUNT(*) FROM investor_profile_revisions")
             ).scalar_one()
-        assert version == "0011_pending_audit_candidates"
+        assert version == "0013_fee_audit_instrument_ids"
         assert accounts == 1
         assert profiles == 1
     finally:
@@ -480,7 +481,7 @@ def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
             symbols = connection.execute(text("SELECT symbol FROM instruments")).all()
-        assert version == "0011_pending_audit_candidates"
+        assert version == "0013_fee_audit_instrument_ids"
         assert symbols == [("AAPL",)]
     finally:
         engine.dispose()
@@ -1471,3 +1472,127 @@ def test_0011_pending_audit_schema_round_trip_and_downgrade_guards(
         engine.dispose()
 
     command.upgrade(config, "0011_pending_audit_candidates")
+
+
+def test_0012_backfills_peg_assumption_fee_audit_and_guards_downgrade(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0011_pending_audit_candidates")
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_accounts "
+                    "(id, name, broker, currency, account_type, is_active) "
+                    "VALUES (1, 'Binance USD', 'Binance', 'USD', 'crypto', 1)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO instruments "
+                    "(id, symbol, exchange, currency, asset_type, name, timezone, is_active) "
+                    "VALUES (2, 'USDT', 'CRYPTO', 'USD', 'crypto', 'USDT', 'UTC', 1), "
+                    "(3, 'TWT', 'CRYPTO', 'USD', 'crypto', 'TWT', 'UTC', 1), "
+                    "(4, 'ETH', 'CRYPTO', 'USD', 'crypto', 'ETH', 'UTC', 1)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, secondary_instrument_id, "
+                    "secondary_quantity, fingerprint) "
+                    "VALUES (1, 1, 'BUY', '2022-04-14 19:24:06', 999000000, 106116116, "
+                    "0, 'USD', 1, 3, 2, 1060100000, 'fp-peg'), "
+                    "(2, 1, 'BUY', '2022-04-15 19:24:06', 100000000, 100000000, "
+                    "0, 'USD', 1, 3, 4, 100000000, 'fp-non-usdt-legacy')"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO import_batches "
+                    "(id, broker, format_type, file_hash, file_name, file_size, status, "
+                    "total_rows, created_count, skipped_count, error_count, pending_count, "
+                    "summary_json) "
+                    "VALUES (1, 'BINANCE', 'transaction_history', '"
+                    + "a" * 64
+                    + "', 'b.csv', 10, 'partial', 3, 1, 0, 0, 0, '{}')"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO import_source_rows "
+                    "(batch_id, source_index, operation, coin, change_text, classification, "
+                    "status, decision_codes, warnings, errors, action, transaction_id) "
+                    "VALUES (1, 1, 'Transaction Fee', 'TWT', '-0.01', 'TRADE_FEE', "
+                    "'imported', '[]', '[]', '[]', 'imported', 1)"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "0012_binance_ledger_integrity")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            tx = connection.execute(
+                text(
+                    "SELECT settlement_conversion_method, fee_audit_json "
+                    "FROM portfolio_transactions WHERE id = 1"
+                )
+            ).one()
+            legacy_tx = connection.execute(
+                text(
+                    "SELECT settlement_conversion_method, fee_audit_json "
+                    "FROM portfolio_transactions WHERE id = 2"
+                )
+            ).one()
+            fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
+        assert tx[0] == "PEG_ASSUMPTION"
+        assert legacy_tx[0] is None
+        assert legacy_tx[1] is None
+        assert tx[1] is not None
+        assert "TWT" in tx[1] and "0.01" in tx[1] and "netted_base" in tx[1]
+        assert fk_check == []
+    finally:
+        engine.dispose()
+
+    with pytest.raises(RuntimeError, match="0012 downgrade reddedildi"):
+        command.downgrade(config, "0011_pending_audit_candidates")
+
+    command.upgrade(config, "0013_fee_audit_instrument_ids")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            raw = connection.execute(
+                text("SELECT fee_audit_json FROM portfolio_transactions WHERE id = 1")
+            ).scalar_one()
+            legacy_method = connection.execute(
+                text(
+                    "SELECT settlement_conversion_method "
+                    "FROM portfolio_transactions WHERE id = 2"
+                )
+            ).scalar_one()
+            fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
+        audits = json.loads(raw) if isinstance(raw, str) else raw
+        assert audits[0]["instrument_id"] == 3
+        assert audits[0]["symbol"] == "TWT"
+        assert audits[0]["quantity"] == "0.01"
+        assert legacy_method is None
+        assert fk_check == []
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, "0012_binance_ledger_integrity")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            raw = connection.execute(
+                text("SELECT fee_audit_json FROM portfolio_transactions WHERE id = 1")
+            ).scalar_one()
+        audits = json.loads(raw) if isinstance(raw, str) else raw
+        assert "instrument_id" not in audits[0]
+    finally:
+        engine.dispose()

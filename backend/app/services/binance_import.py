@@ -16,7 +16,7 @@ import itertools
 import json
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
@@ -36,6 +36,32 @@ PENDING_CANDIDATE_STATUS = "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION"
 PENDING_UNRESOLVED_STATUS = "UNRESOLVED_DECISION"
 PENDING_REVIEW_LEDGER_EFFECT = "PENDING_REVIEW"
 _PENDING_STATUSES = frozenset({PENDING_CANDIDATE_STATUS, PENDING_UNRESOLVED_STATUS})
+
+# Auto-policy pending statuses and opening-balance policy (D-035).
+PENDING_REWARD_VALUATION = "PENDING_REWARD_VALUATION"
+PENDING_CONVERT_VALUATION = "PENDING_CONVERT_VALUATION"
+PENDING_CONVERT_PAIRING = "PENDING_CONVERT_PAIRING"
+PENDING_CONVERT_INCOMPLETE = "PENDING_CONVERT_INCOMPLETE"
+PENDING_TOKEN_MIGRATION = "PENDING_TOKEN_MIGRATION_VERIFICATION"
+PENDING_THIRDPARTY_TRANSFER = "PENDING_THIRDPARTY_TRANSFER_VERIFICATION"
+PENDING_SMALL_ASSET_PAIRING = "PENDING_SMALL_ASSET_PAIRING"
+PENDING_SMALL_ASSET_INVENTORY = "PENDING_SOURCE_INVENTORY"
+PENDING_TRADE_INVENTORY = "PENDING_TRADE_INVENTORY"
+PENDING_FEE_COST_BASIS = "PENDING_FEE_COST_BASIS"
+PENDING_INTERNAL_TRANSFER = "PENDING_INTERNAL_TRANSFER_PAIRING"
+PENDING_EVENT_OVERLAP = "PENDING_EVENT_OVERLAP"
+PENDING_OPENING_BALANCE = "PENDING_OPENING_BALANCE"
+PENDING_REVIEW_STATUS = "pending_review"
+_AUTO_IMPORT_KINDS = frozenset({"BUY", "SELL", "SWAP", "SMALL_ASSET_EXCHANGE", "REWARD"})
+OPENING_BALANCE_POLICY_COINS = frozenset({"ALGO", "BTC", "BUSD", "USDT"})
+# Explicitly user-verified external transfers (Binance TR -> Binance Global).
+# Key: (executed_at ISO seconds, coin, signed change). Source account is stored
+# only as explanatory transaction metadata; Binance TR is not modelled as an
+# account. All other thirdparty transfers remain pending.
+VERIFIED_EXTERNAL_TRANSFERS: dict[tuple[str, str, Decimal], str] = {
+    ("2022-04-12T14:45:49", "AVAX", Decimal("0.34946")): "Binance TR",
+    ("2022-04-14T15:32:31", "USDT", Decimal("142.1668585")): "Binance TR",
+}
 _DUAL_INVESTMENT_OPS = frozenset(
     {"Dual Investment - Subscription", "Dual Investment - Settlement"}
 )
@@ -165,7 +191,23 @@ _DECISION_MESSAGES = {
         "Aynı saniyedeki satış/gelir eşleşmesi belirsiz; kullanıcı kararı gerekir."
     ),
     "spot_funding_pairing_ambiguous": (
-        "Spot/Funding iç transfer çifti belirsiz; kullanıcı kararı gerekir."
+        "Spot/Funding iç transfer çifti belirsiz; pending audit'e alındı."
+    ),
+    "source_inventory_due_pending_events": (
+        "Kaynak varlık bakiyesi pending ödüller/eksik geçmiş nedeniyle doğrulanamadı; "
+        "işlem pending audit'e alındı, tahmini bakiye üretilmedi."
+    ),
+    "inventory_due_pending_events": (
+        "İşlem için gerekli varlık bakiyesi pending kayıtlar nedeniyle doğrulanamadı; "
+        "işlem pending audit'e alındı, yapay dengeleme üretilmedi."
+    ),
+    "fee_asset_cost_basis_unknown": (
+        "Ücret varlığının maliyet tabanı bilinmiyor; ücret değeri hesaplanamadığı için "
+        "işlem pending audit'e alındı."
+    ),
+    "opening_quantity_uncertain_due_pending_events": (
+        "Açılış miktarı pending olaylar nedeniyle güvenilir biçimde belirlenemedi; "
+        "açılış durumu pending audit'te tutuldu."
     ),
 }
 
@@ -199,6 +241,7 @@ class ParsedBinanceRow:
     event_group_id: str | None = None
     duplicate_kind: str | None = None
     overlap_status: str | None = None
+    previous_overlap_kind: str | None = None
 
     @property
     def requires_user_decision(self) -> bool:
@@ -1947,16 +1990,14 @@ def _annotate_stage3(
             event["valuation_required"] = True
 
     for row in rows:
-        if row.ledger_effect == PENDING_REVIEW_LEDGER_EFFECT or row.status in _PENDING_STATUSES:
-            matched = bool(
-                row.source_event_candidate_key
-                and row.source_event_candidate_key in previous_pending_source_keys
-            )
+        key = row.source_event_candidate_key
+        if key and key in previous_keys:
+            row.previous_overlap_kind = "imported"
+        elif key and key in previous_pending_source_keys:
+            row.previous_overlap_kind = "pending"
         else:
-            matched = bool(
-                row.source_event_candidate_key and row.source_event_candidate_key in previous_keys
-            )
-        row.overlap_status = "exact" if matched else "new"
+            row.previous_overlap_kind = None
+        row.overlap_status = "exact" if row.previous_overlap_kind else "new"
 
     claimed: set[int] = set()
     for event in events:
@@ -2000,16 +2041,18 @@ def _annotate_stage3(
                 event["overlap_status"] = "new"
                 event["overlap_matched_rows"] = []
             continue
-        matched_count = sum(
-            1
+        matched_rows = [
+            index
             for index in source_rows
             if rows_by_index.get(index) is not None
-            and rows_by_index[index].overlap_status == "exact"
-        )
+            and rows_by_index[index].previous_overlap_kind is not None
+        ]
+        matched_count = len(matched_rows)
         if source_rows and matched_count == len(source_rows):
             event["overlap_status"] = "already_imported"
         elif matched_count:
             event["overlap_status"] = "partial"
+            event["overlap_matched_rows"] = matched_rows
             if "event_overlap_decision_required" not in event["decision_codes"]:
                 event["decision_codes"].append("event_overlap_decision_required")
             if event["status"] in {"classified", "needs_valuation"}:
@@ -2025,6 +2068,681 @@ def _annotate_stage3(
             row.overlap_status = "new"
 
 
+def _event_effects(
+    event: dict, rows_by_index: dict[int, ParsedBinanceRow]
+) -> dict[str, Decimal] | None:
+    """Deterministic asset quantity effects for one auto-importable event."""
+    kind = event["kind"]
+    effects: dict[str, Decimal] = defaultdict(Decimal)
+
+    def _dec(value: object) -> Decimal | None:
+        if value is None:
+            return None
+        try:
+            return Decimal(str(value))
+        except (InvalidOperation, ValueError):
+            return None
+
+    if kind in {"BUY", "SELL"}:
+        base_coin = (event.get("base_coin") or "").upper()
+        settlement_coin = (event.get("settlement_coin") or "").upper()
+        base_qty = _dec(event.get("base_quantity"))
+        settlement_qty = _dec(event.get("settlement_quantity"))
+        fee_coin = (event.get("fee_coin") or "").upper() or None
+        fee_qty = _dec(event.get("fee_quantity")) or Decimal(0)
+        if not base_coin or not settlement_coin or base_qty is None or settlement_qty is None:
+            return None
+        if base_qty <= 0 or settlement_qty <= 0 or fee_qty < 0:
+            return None
+        if kind == "BUY":
+            if fee_coin == base_coin and fee_qty > 0:
+                net_base = base_qty - fee_qty
+                if net_base <= 0:
+                    return None
+                effects[base_coin] += net_base
+                effects[settlement_coin] -= settlement_qty
+            elif fee_coin == settlement_coin and fee_qty > 0:
+                effects[base_coin] += base_qty
+                effects[settlement_coin] -= settlement_qty + fee_qty
+            else:
+                effects[base_coin] += base_qty
+                effects[settlement_coin] -= settlement_qty
+                if fee_coin and fee_qty > 0:
+                    effects[fee_coin] -= fee_qty
+        else:
+            if fee_coin == base_coin and fee_qty > 0:
+                effects[base_coin] -= base_qty + fee_qty
+                effects[settlement_coin] += settlement_qty
+            elif fee_coin == settlement_coin and fee_qty > 0:
+                net_settlement = settlement_qty - fee_qty
+                if net_settlement <= 0:
+                    return None
+                effects[base_coin] -= base_qty
+                effects[settlement_coin] += net_settlement
+            else:
+                effects[base_coin] -= base_qty
+                effects[settlement_coin] += settlement_qty
+                if fee_coin and fee_qty > 0:
+                    effects[fee_coin] -= fee_qty
+        return {coin: delta for coin, delta in effects.items() if delta != 0}
+
+    if kind == "SWAP":
+        out_coin = (event.get("out_coin") or "").upper()
+        in_coin = (event.get("in_coin") or "").upper()
+        out_qty = _dec(event.get("out_quantity"))
+        in_qty = _dec(event.get("in_quantity"))
+        if not out_coin or not in_coin or out_qty is None or in_qty is None:
+            return None
+        if out_qty <= 0 or in_qty <= 0:
+            return None
+        effects[out_coin] -= out_qty
+        effects[in_coin] += in_qty
+        return {coin: delta for coin, delta in effects.items() if delta != 0}
+
+    if kind == "SMALL_ASSET_EXCHANGE":
+        source_coin = (event.get("source_coin") or "").upper()
+        source_qty = _dec(event.get("source_quantity"))
+        bnb_qty = _dec(event.get("bnb_quantity"))
+        if not source_coin or source_qty is None or bnb_qty is None:
+            return None
+        if source_qty <= 0 or bnb_qty <= 0:
+            return None
+        effects[source_coin] -= source_qty
+        effects["BNB"] += bnb_qty
+        return {coin: delta for coin, delta in effects.items() if delta != 0}
+
+    if kind == "REWARD":
+        row = rows_by_index.get(event.get("row_index"))
+        if row is None or not row.coin or row.change is None or row.change <= 0:
+            return None
+        effects[row.coin.upper()] += abs(row.change)
+        return dict(effects)
+
+    if kind == "ASSET_TRANSFER":
+        row = rows_by_index.get(event.get("row_index"))
+        if row is None or not row.coin or row.change is None or row.change <= 0:
+            return None
+        effects[row.coin.upper()] += abs(row.change)
+        return dict(effects)
+
+    return None
+
+
+def _apply_auto_policy(
+    rows: list[ParsedBinanceRow],
+    events: list[dict],
+    *,
+    verified_prices: dict[tuple[str, str], Decimal],
+    initial_opening_required: set[str],
+    existing_holdings: list[tuple[str, datetime, Decimal]] | None = None,
+    existing_cost_known: dict[str, bool] | None = None,
+    existing_opening_balance_coins: set[str] | None = None,
+    previous_external_transfer_signatures: set[tuple[str, str, Decimal]] | None = None,
+    previous_external_transfer_transactions: dict[
+        tuple[str, str, Decimal], int
+    ] | None = None,
+) -> list[dict]:
+    """Resolve Binance events automatically without asking per-event questions.
+
+    Importable events stay in the ledger plan; ambiguous/unsupported-value
+    events become pending audit rows with their source rows preserved.  No
+    price, zero cost or balancing quantity is invented.
+    """
+    rows_by_index = {row.index: row for row in rows}
+
+    def _event_time(event: dict) -> str:
+        return event.get("executed_at") or ""
+
+    def _event_sort_key(event: dict) -> tuple[str, int, str]:
+        source_rows = event.get("source_rows") or []
+        return (
+            _event_time(event),
+            min(source_rows) if source_rows else 0,
+            event["event_group_id"],
+        )
+
+    def _mark_pending(event: dict, *, status: str, reason: str) -> None:
+        event["auto_action"] = "pending"
+        event["pending_status"] = status
+        event["auto_reason"] = reason
+        codes = list(event.get("decision_codes") or [])
+        if reason not in codes:
+            codes.append(reason)
+        event["decision_codes"] = codes
+
+    seen_external_signatures = set(previous_external_transfer_signatures or ())
+    previous_external_transaction_ids = dict(previous_external_transfer_transactions or {})
+
+    def _event_source_rows(event: dict) -> list[int]:
+        return [int(index) for index in event.get("source_rows") or []]
+
+    def _event_pending_rows(event: dict) -> list[int]:
+        new_rows = event.get("new_source_rows")
+        if new_rows is not None:
+            return [int(index) for index in new_rows]
+        return _event_source_rows(event)
+
+    for event in events:
+        kind = event["kind"]
+        source_rows = _event_source_rows(event)
+        matched_rows = [
+            index
+            for index in source_rows
+            if index in rows_by_index
+            and rows_by_index[index].previous_overlap_kind is not None
+        ]
+        new_rows = [index for index in source_rows if index not in set(matched_rows)]
+        if kind == "DUAL_INVESTMENT_PENDING":
+            if event.get("overlap_status") == "already_pending" or (
+                matched_rows and not new_rows
+            ):
+                event["auto_action"] = "already_pending"
+                event["auto_reason"] = None
+                event["overlap_status"] = "already_pending"
+                event["new_source_rows"] = []
+            elif matched_rows and new_rows:
+                event["auto_action"] = "pending"
+                event["pending_status"] = PENDING_EVENT_OVERLAP
+                event["auto_reason"] = "event_overlap_decision_required"
+                event["overlap_status"] = "partial"
+                event["overlap_matched_rows"] = matched_rows
+                event["new_source_rows"] = new_rows
+            else:
+                pending_status = str(
+                    event.get("pending_status") or event.get("status") or PENDING_UNRESOLVED_STATUS
+                )
+                event["auto_action"] = "pending"
+                event["pending_status"] = pending_status
+                event["auto_reason"] = "dual_investment_pending_audit"
+                event["overlap_status"] = "new"
+                event["new_source_rows"] = source_rows
+            continue
+        if matched_rows and not new_rows:
+            prior_kinds = {
+                rows_by_index[index].previous_overlap_kind
+                for index in matched_rows
+                if index in rows_by_index
+            }
+            action = "already_pending" if prior_kinds == {"pending"} else "already_imported"
+            event["auto_action"] = action
+            event["auto_reason"] = None
+            event["overlap_status"] = action
+            event["new_source_rows"] = []
+            continue
+        if matched_rows and new_rows:
+            event["auto_action"] = "pending"
+            event["pending_status"] = PENDING_EVENT_OVERLAP
+            event["auto_reason"] = "event_overlap_decision_required"
+            event["overlap_status"] = "partial"
+            event["overlap_matched_rows"] = matched_rows
+            event["new_source_rows"] = new_rows
+            continue
+        event["new_source_rows"] = source_rows
+        if event.get("overlap_status") == "partial":
+            _mark_pending(
+                event,
+                status=PENDING_EVENT_OVERLAP,
+                reason="event_overlap_decision_required",
+            )
+            continue
+        if kind == "INTERNAL_TRANSFER":
+            if event.get("decision_codes"):
+                _mark_pending(
+                    event,
+                    status=PENDING_INTERNAL_TRANSFER,
+                    reason="spot_funding_pairing_ambiguous",
+                )
+            else:
+                event["auto_action"] = "skip"
+                event["auto_reason"] = None
+            continue
+        if kind in {"BUY", "SELL"}:
+            if event.get("decision_codes") or event.get("status") != "classified":
+                _mark_pending(
+                    event,
+                    status=PENDING_TRADE_INVENTORY,
+                    reason="trade_pairing_ambiguous",
+                )
+            else:
+                event["auto_action"] = "import"
+                event["auto_reason"] = None
+            continue
+        if kind == "REWARD":
+            if (
+                event.get("valuation_status") == "verified_price"
+                and event.get("total_value")
+                and event.get("valuation_method") == "verified_price"
+            ):
+                event["auto_action"] = "import"
+                event["auto_reason"] = None
+                event["auto_total_value"] = event.get("total_value")
+                event["auto_valuation_method"] = "verified_price"
+            else:
+                _mark_pending(
+                    event,
+                    status=PENDING_REWARD_VALUATION,
+                    reason="reward_valuation_required",
+                )
+            continue
+        if kind == "SMALL_ASSET_EXCHANGE":
+            if event.get("status") != "classified" or event.get("decision_codes"):
+                _mark_pending(
+                    event,
+                    status=PENDING_SMALL_ASSET_PAIRING,
+                    reason="small_asset_pairing_ambiguous",
+                )
+            else:
+                event["auto_action"] = "import"
+                event["auto_reason"] = None
+                if (
+                    event.get("valuation_status") == "verified_price"
+                    and event.get("total_value")
+                ):
+                    event["auto_total_value"] = event.get("total_value")
+                    event["auto_valuation_method"] = "verified_price"
+                else:
+                    event["auto_total_value"] = None
+                    event["auto_valuation_method"] = None
+            continue
+        if kind == "SWAP":
+            codes = set(event.get("decision_codes") or [])
+            if "convert_pairing_ambiguous" in codes:
+                _mark_pending(
+                    event,
+                    status=PENDING_CONVERT_PAIRING,
+                    reason="convert_pairing_ambiguous",
+                )
+                continue
+            if "convert_incomplete_group" in codes:
+                _mark_pending(
+                    event,
+                    status=PENDING_CONVERT_INCOMPLETE,
+                    reason="convert_incomplete_group",
+                )
+                continue
+            date_iso = _parse_iso_date(event.get("executed_at"))
+            total: Decimal | None = None
+            if date_iso:
+                out_coin = (event.get("out_coin") or "").upper()
+                out_qty_raw = event.get("out_quantity")
+                in_coin = (event.get("in_coin") or "").upper()
+                in_qty_raw = event.get("in_quantity")
+                if out_coin and out_qty_raw:
+                    price = verified_prices.get((out_coin, date_iso))
+                    if price is not None and price > 0:
+                        total = _quantize8(Decimal(str(out_qty_raw)) * price)
+                if total is None and in_coin and in_qty_raw:
+                    price = verified_prices.get((in_coin, date_iso))
+                    if price is not None and price > 0:
+                        total = _quantize8(Decimal(str(in_qty_raw)) * price)
+            if total is not None and total > 0:
+                event["auto_action"] = "import"
+                event["auto_reason"] = None
+                event["auto_total_value"] = _decimal_text(total)
+                event["auto_valuation_method"] = "verified_price"
+            else:
+                _mark_pending(
+                    event,
+                    status=PENDING_CONVERT_VALUATION,
+                    reason="convert_valuation_not_1to1",
+                )
+            continue
+        if kind == "TOKEN_MIGRATION":
+            _mark_pending(
+                event,
+                status=PENDING_TOKEN_MIGRATION,
+                reason="token_migration_confirmation_required",
+            )
+            continue
+        if kind == "ASSET_TRANSFER":
+            row_index = event.get("row_index")
+            row = rows_by_index.get(row_index) if row_index is not None else None
+            verified_source: str | None = None
+            signature: tuple[str, str, Decimal] | None = None
+            if (
+                row is not None
+                and row.operation == "Thirdparty Wallet Transfer"
+                and row.coin
+                and row.change is not None
+                and row.change > 0
+                and row.executed_at is not None
+            ):
+                signature = (
+                    row.executed_at.isoformat(timespec="seconds"),
+                    row.coin.upper(),
+                    row.change,
+                )
+                verified_source = VERIFIED_EXTERNAL_TRANSFERS.get(signature)
+                if signature in seen_external_signatures:
+                    event["auto_action"] = "already_imported"
+                    event["auto_reason"] = None
+                    event["overlap_status"] = "already_imported"
+                    event["new_source_rows"] = []
+                    event["external_transfer_matched_transaction_id"] = (
+                        previous_external_transaction_ids.get(signature)
+                    )
+                    continue
+            if verified_source is not None:
+                event["auto_action"] = "import"
+                event["auto_reason"] = None
+                event["external_transfer_source"] = verified_source
+                if signature is not None:
+                    seen_external_signatures.add(signature)
+            else:
+                _mark_pending(
+                    event,
+                    status=PENDING_THIRDPARTY_TRANSFER,
+                    reason="transfer_counterparty_decision_required",
+                )
+            continue
+        _mark_pending(
+            event,
+            status=PENDING_REVIEW_STATUS,
+            reason="unsupported_auto_policy",
+        )
+
+    # Fixed-point feasibility: keep verified imports only when the partial
+    # ledger (pending rows excluded) can represent them without inventing
+    # opening balances outside the approved coin policy.
+    import_ids = {
+        event["event_group_id"] for event in events if event.get("auto_action") == "import"
+    }
+    forced_pending: dict[str, tuple[str, str]] = {}
+
+    while True:
+        active = [
+            event
+            for event in events
+            if event["event_group_id"] in import_ids
+            and event["event_group_id"] not in forced_pending
+        ]
+        active.sort(key=_event_sort_key)
+        effects_by_id: dict[str, dict[str, Decimal] | None] = {
+            event["event_group_id"]: _event_effects(event, rows_by_index)
+            for event in active
+        }
+        malformed = [
+            event
+            for event in active
+            if effects_by_id.get(event["event_group_id"]) is None
+        ]
+        if malformed:
+            for event in malformed:
+                forced_pending[event["event_group_id"]] = (
+                    PENDING_REVIEW_STATUS,
+                    "inventory_due_pending_events",
+                )
+            continue
+
+        holdings = existing_holdings or []
+        balances: dict[str, Decimal] = defaultdict(Decimal)
+        cost_known: dict[str, bool] = {
+            str(coin).upper(): bool(flag)
+            for coin, flag in (existing_cost_known or {}).items()
+        }
+        timeline_items: list[tuple[datetime, int, int, str, object]] = []
+        for coin, holding_dt, holding_delta in holdings:
+            timeline_items.append((holding_dt, 0, 0, coin, holding_delta))
+        for event in active:
+            event_dt_text = event.get("executed_at")
+            if event_dt_text:
+                try:
+                    event_dt = datetime.fromisoformat(str(event_dt_text))
+                except ValueError:
+                    event_dt = datetime.min
+            else:
+                event_dt = datetime.min
+            source_rows = event.get("source_rows") or []
+            timeline_items.append(
+                (
+                    event_dt,
+                    1,
+                    min(source_rows) if source_rows else 0,
+                    event["event_group_id"],
+                    event,
+                )
+            )
+        timeline_items.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        failed_event: dict | None = None
+        failed_override: tuple[str, str] | None = None
+        for item in timeline_items:
+            if item[1] == 0:
+                balances[item[3]] += item[4]  # type: ignore[operator, index]
+                continue
+            event = item[4]
+            assert isinstance(event, dict)
+            effects = effects_by_id[event["event_group_id"]] or {}
+            kind = event["kind"]
+            if kind in {"BUY", "SELL"}:
+                base_coin = (event.get("base_coin") or "").upper()
+                settlement_coin = (event.get("settlement_coin") or "").upper()
+                fee_coin = (event.get("fee_coin") or "").upper() or None
+                fee_raw = event.get("fee_quantity")
+                fee_qty = Decimal(str(fee_raw)) if fee_raw is not None else Decimal(0)
+                if (
+                    fee_coin
+                    and fee_qty > 0
+                    and fee_coin not in {base_coin, settlement_coin}
+                    and (
+                        balances[fee_coin] < fee_qty
+                        or not cost_known.get(fee_coin, False)
+                    )
+                ):
+                    failed_event = event
+                    failed_override = (
+                        PENDING_FEE_COST_BASIS,
+                        "fee_asset_cost_basis_unknown",
+                    )
+                    break
+            insufficient = any(
+                delta < 0 and balances[coin] + delta < 0
+                for coin, delta in effects.items()
+            )
+            if insufficient:
+                failed_event = event
+                break
+            previous_balances = {coin: balances[coin] for coin in effects}
+            for coin, delta in effects.items():
+                balances[coin] += delta
+                previous_qty = previous_balances[coin]
+                new_qty = balances[coin]
+                if delta > 0:
+                    if kind == "BUY":
+                        known_added = coin == base_coin
+                    elif kind == "SELL":
+                        known_added = coin == settlement_coin
+                    elif kind == "REWARD":
+                        known_added = True
+                    elif kind == "SWAP":
+                        out_coin = (event.get("out_coin") or "").upper()
+                        known_added = cost_known.get(out_coin, False)
+                    elif kind == "SMALL_ASSET_EXCHANGE":
+                        known_added = coin == "BNB" and (
+                            event.get("auto_total_value") is not None
+                        )
+                    elif kind == "ASSET_TRANSFER":
+                        # Verified Binance TR external transfers keep unknown cost.
+                        known_added = False
+                    else:
+                        known_added = True
+                    if previous_qty == 0:
+                        cost_known[coin] = known_added
+                    else:
+                        cost_known[coin] = cost_known.get(coin, False) and known_added
+                elif new_qty == 0:
+                    cost_known[coin] = True
+
+        if failed_event is not None:
+            if failed_override is not None:
+                forced_pending[failed_event["event_group_id"]] = failed_override
+            elif failed_event["kind"] == "SMALL_ASSET_EXCHANGE":
+                forced_pending[failed_event["event_group_id"]] = (
+                    PENDING_SMALL_ASSET_INVENTORY,
+                    "source_inventory_due_pending_events",
+                )
+            else:
+                forced_pending[failed_event["event_group_id"]] = (
+                    PENDING_TRADE_INVENTORY,
+                    "inventory_due_pending_events",
+                )
+            continue
+
+        break
+
+    for event_group_id, (status, reason) in forced_pending.items():
+        event = next(e for e in events if e["event_group_id"] == event_group_id)
+        _mark_pending(event, status=status, reason=reason)
+
+    # Apply row statuses/ledger effects and clear resolved decision codes.
+    for event in events:
+        action = event.get("auto_action")
+        kind = event["kind"]
+        source_rows = [
+            rows_by_index[index]
+            for index in event.get("source_rows", [])
+            if index in rows_by_index
+        ]
+        pending_indexes = set(_event_pending_rows(event)) if action == "pending" else set()
+        if action in {"already_imported", "already_pending"}:
+            event["status"] = action
+            event["decision_codes"] = []
+            for row in source_rows:
+                row.status = "already_imported"
+                row.overlap_status = "exact"
+                row.decision_codes = []
+            continue
+        if action == "import":
+            event["status"] = "classified"
+            event["decision_codes"] = []
+            for row in source_rows:
+                row.status = "classified"
+                row.decision_codes = []
+            continue
+        if action == "pending":
+            if kind == "DUAL_INVESTMENT_PENDING":
+                if event.get("overlap_status") == "partial":
+                    event["status"] = PENDING_EVENT_OVERLAP
+            elif event.get("pending_status") in {
+                PENDING_REWARD_VALUATION,
+                PENDING_CONVERT_VALUATION,
+            }:
+                event["status"] = "needs_valuation"
+            else:
+                event["status"] = PENDING_REVIEW_STATUS
+            reason = event.get("auto_reason")
+            for row in source_rows:
+                if row.index not in pending_indexes:
+                    row.status = "already_imported"
+                    row.overlap_status = "exact"
+                    row.decision_codes = []
+                    continue
+                row.status = event["status"]
+                row.overlap_status = "new"
+                row.ledger_effect = PENDING_REVIEW_LEDGER_EFFECT
+                if (
+                    reason
+                    and not (
+                        kind == "DUAL_INVESTMENT_PENDING"
+                        and event.get("overlap_status") != "partial"
+                    )
+                    and reason not in row.decision_codes
+                ):
+                    row.decision_codes.append(reason)
+            continue
+        if action == "skip":
+            event["status"] = "internal_no_ledger"
+
+    opening_balances: list[dict] = []
+    existing_opening = existing_opening_balance_coins or set()
+    for coin in sorted(OPENING_BALANCE_POLICY_COINS):
+        if coin not in initial_opening_required or coin in existing_opening:
+            continue
+        candidate_key = hashlib.sha256(
+            f"opening|{coin}|{PENDING_OPENING_BALANCE}".encode()
+        ).hexdigest()
+        opening_balances.append(
+            {
+                "coin": coin,
+                "quantity": None,
+                "status": PENDING_OPENING_BALANCE,
+                "action": "pending",
+                "reason": "opening_quantity_uncertain_due_pending_events",
+                "executed_at": None,
+                "source_rows": [],
+                "candidate_key": candidate_key,
+                "pending_status": PENDING_OPENING_BALANCE,
+            }
+        )
+    return opening_balances
+
+
+def _pending_audit_event_entry(
+    event: dict, rows_by_index: dict[int, ParsedBinanceRow]
+) -> dict:
+    pending_source = event.get("new_source_rows")
+    if pending_source is None:
+        pending_source = event.get("source_rows", [])
+    source_rows = sorted(int(index) for index in pending_source)
+    source_keys = "|".join(
+        sorted(
+            (rows_by_index[index].source_event_candidate_key or "")
+            for index in source_rows
+            if index in rows_by_index
+        )
+    )
+    pending_status = str(
+        event.get("pending_status") or event.get("status") or PENDING_REVIEW_STATUS
+    )
+    candidate_key = hashlib.sha256(
+        f"{event['kind']}|{pending_status}|{source_keys}".encode()
+    ).hexdigest()
+    coins = sorted(
+        {
+            rows_by_index[index].coin
+            for index in source_rows
+            if index in rows_by_index and rows_by_index[index].coin
+        }
+    )
+    first_row = rows_by_index.get(source_rows[0]) if source_rows else None
+    coin = (
+        event.get("reward_coin")
+        or event.get("source_coin")
+        or event.get("out_coin")
+        or event.get("coin")
+        or (coins[0] if len(coins) == 1 else None)
+        or (first_row.coin if first_row else None)
+    )
+    quantity = (
+        event.get("reward_quantity")
+        or event.get("quantity")
+        or event.get("source_quantity")
+        or event.get("out_quantity")
+        or event.get("principal_quantity")
+        or event.get("settlement_quantity")
+        or event.get("yield_quantity")
+    )
+    reason = event.get("auto_reason") or pending_status
+    return {
+        "candidate_key": candidate_key,
+        "event_group_id": event["event_group_id"],
+        "kind": event["kind"],
+        "status": pending_status,
+        "coin": coin,
+        "principal_quantity": quantity,
+        "settlement_quantity": event.get("settlement_quantity"),
+        "yield_quantity": event.get("yield_quantity"),
+        "source_rows": source_rows,
+        "details": {
+            "reason": reason,
+            "message": _row_decision_message(str(reason)),
+            "pending_status": pending_status,
+            "executed_at": event.get("executed_at"),
+            "coins": coins,
+            "operation_count": len(source_rows),
+        },
+    }
+
+
 def _plan_core(
     *,
     file_hash: str,
@@ -2033,6 +2751,7 @@ def _plan_core(
     same_file_imported: bool,
     existing_instruments: dict[str, int],
     verified_prices: dict[tuple[str, str], Decimal],
+    opening_balances: list[dict] | None = None,
 ) -> dict:
     used_verified = {
         f"{coin}|{date}": _decimal_text(price)
@@ -2091,9 +2810,15 @@ def _plan_core(
                 "yield_quantity": event.get("yield_quantity"),
                 "raw_signed_net": event.get("raw_signed_net"),
                 "overlap_matched_rows": event.get("overlap_matched_rows"),
+                "auto_action": event.get("auto_action"),
+                "auto_reason": event.get("auto_reason"),
+                "auto_total_value": event.get("auto_total_value"),
+                "auto_valuation_method": event.get("auto_valuation_method"),
+                "external_transfer_source": event.get("external_transfer_source"),
             }
             for event in events
         ],
+        "opening_balances": list(opening_balances or []),
         "verified_prices": used_verified,
     }
     return core
@@ -2120,6 +2845,10 @@ def build_binance_plan(
         if price > 0:
             verified_prices[(coin, date_iso)] = price
     previous_keys = {str(value) for value in context.get("previous_candidate_keys", ())}
+    previous_imported_transactions = {
+        str(key): int(value)
+        for key, value in (context.get("previous_imported_transactions") or {}).items()
+    }
     previous_pending_source_keys = {
         str(value) for value in context.get("previous_pending_source_keys", ())
     }
@@ -2132,14 +2861,67 @@ def build_binance_plan(
             context.get("previous_pending_groups") or {}
         ).items()
     }
+    previous_external_transfer_signatures: set[tuple[str, str, Decimal]] = set()
+    previous_external_transfer_transactions: dict[tuple[str, str, Decimal], int] = {}
+    for item in context.get("previous_external_transfer_signatures") or ():
+        try:
+            executed_iso, coin, quantity_text = item
+            previous_external_transfer_signatures.add(
+                (str(executed_iso), str(coin).upper(), Decimal(str(quantity_text)))
+            )
+        except (TypeError, ValueError, InvalidOperation):
+            continue
+    for item in context.get("previous_external_transfer_transactions") or ():
+        try:
+            executed_iso, coin, quantity_text, transaction_id = item
+            signature = (
+                str(executed_iso),
+                str(coin).upper(),
+                Decimal(str(quantity_text)),
+            )
+            previous_external_transfer_signatures.add(signature)
+            previous_external_transfer_transactions[signature] = int(transaction_id)
+        except (TypeError, ValueError, InvalidOperation):
+            continue
     same_file_imported = bool(context.get("same_file_imported"))
     existing_instruments = {
         str(symbol).upper(): int(instrument_id)
         for symbol, instrument_id in (context.get("existing_instruments") or {}).items()
     }
+    existing_holdings: list[tuple[str, datetime, Decimal]] = []
+    for item in context.get("existing_holdings") or ():
+        try:
+            coin, executed_iso, delta_text = item
+            existing_holdings.append(
+                (
+                    str(coin).upper(),
+                    datetime.fromisoformat(str(executed_iso)),
+                    Decimal(str(delta_text)),
+                )
+            )
+        except (TypeError, ValueError, InvalidOperation):
+            continue
+    existing_cost_known = {
+        str(coin).upper(): bool(flag)
+        for coin, flag in (context.get("existing_cost_known") or {}).items()
+    }
+    existing_opening_balance_coins = {
+        str(coin).upper()
+        for coin in (context.get("existing_opening_balance_coins") or ())
+    }
     effective_file_hash = file_hash or parsed.file_hash or ""
 
-    rows = parsed.rows
+    # Work on a defensive copy: plan construction mutates row status/flags in
+    # place, but the caller's ParsedBinanceFile must stay reusable/idempotent.
+    rows = [
+        replace(
+            row,
+            decision_codes=list(row.decision_codes),
+            warnings=list(row.warnings),
+            errors=list(row.errors),
+        )
+        for row in parsed.rows
+    ]
     rows_by_index = {row.index: row for row in rows}
     _mark_within_file_duplicate_candidates(rows)
     trade_events = _build_trade_events(rows)
@@ -2167,12 +2949,33 @@ def build_binance_plan(
         previous_pending_candidate_keys=previous_pending_candidate_keys,
         previous_pending_groups=previous_pending_groups,
     )
+    initial_opening_required = {
+        item["coin"]
+        for item in _build_coin_reconciliation(rows)
+        if item["ledger_opening_balance_required"]
+    }
     events.sort(
         key=lambda event: (
             event.get("executed_at") or "",
             event["event_group_id"],
         )
     )
+    opening_balances = _apply_auto_policy(
+        rows,
+        events,
+        verified_prices=verified_prices,
+        initial_opening_required=initial_opening_required,
+        existing_holdings=existing_holdings,
+        existing_cost_known=existing_cost_known,
+        existing_opening_balance_coins=existing_opening_balance_coins,
+        previous_external_transfer_signatures=previous_external_transfer_signatures,
+        previous_external_transfer_transactions=previous_external_transfer_transactions,
+    )
+    opening_balances = [
+        opening
+        for opening in opening_balances
+        if opening.get("candidate_key") not in previous_pending_candidate_keys
+    ]
     pairing_notes = [
         *small_asset_pairing_notes,
         *swap_pairing_notes,
@@ -2300,30 +3103,69 @@ def build_binance_plan(
     convert_valuation_required_count = sum(
         1 for item in valuation_requirements if item["kind"] == "SWAP"
     )
+    def _pending_rows_for(event: dict) -> list[int]:
+        new_rows = event.get("new_source_rows")
+        if new_rows is not None:
+            return [int(index) for index in new_rows]
+        return [int(index) for index in event.get("source_rows", [])]
+
+    pending_events = [e for e in events if e["kind"] == "DUAL_INVESTMENT_PENDING"]
+    events_by_id_for_pending = {e["event_group_id"]: e for e in pending_events}
+    filtered_pending_items: list[dict] = []
+    for item in pending_items:
+        event = events_by_id_for_pending.get(item["event_group_id"])
+        if event is None or event.get("auto_action") != "pending":
+            continue
+        event_pending_status = str(
+            event.get("pending_status") or item.get("pending_status") or ""
+        )
+        if item.get("pending_status") != event_pending_status:
+            item = dict(item)
+            item["pending_status"] = event_pending_status
+        pending_rows = sorted(_pending_rows_for(event))
+        if pending_rows != sorted(item["source_rows"]):
+            if item.get("source_rows") is not None:
+                item = dict(item)
+            item["source_rows"] = pending_rows
+            source_keys = "|".join(
+                sorted(
+                    rows_by_index[index].source_event_candidate_key or ""
+                    for index in pending_rows
+                    if index in rows_by_index
+                )
+            )
+            coin = str(event.get("coin") or item.get("coin") or "")
+            item["candidate_key"] = hashlib.sha256(
+                f"{item['pending_kind']}|{coin}|{source_keys}".encode()
+            ).hexdigest()
+        item["overlap_status"] = event.get("overlap_status", "new")
+        item["overlap_matched_rows"] = event.get("overlap_matched_rows", [])
+        filtered_pending_items.append(item)
+    pending_items = filtered_pending_items
     pending_items.sort(
         key=lambda item: (
             item["source_rows"][0] if item["source_rows"] else 0,
             item["candidate_key"],
         )
     )
-    pending_events = [e for e in events if e["kind"] == "DUAL_INVESTMENT_PENDING"]
-    events_by_id_for_pending = {e["event_group_id"]: e for e in pending_events}
-    for item in pending_items:
-        event = events_by_id_for_pending.get(item["event_group_id"])
-        if event is not None:
-            item["overlap_status"] = event.get("overlap_status", "new")
-            item["overlap_matched_rows"] = event.get("overlap_matched_rows", [])
+    pending_action_events = [
+        event for event in events if event.get("auto_action") == "pending"
+    ]
     candidate_pending_events = [
-        e for e in pending_events if e.get("pending_status") == PENDING_CANDIDATE_STATUS
+        e
+        for e in pending_action_events
+        if e["kind"] == "DUAL_INVESTMENT_PENDING"
+        and e.get("pending_status") == PENDING_CANDIDATE_STATUS
     ]
     unresolved_pending_events = [
-        e for e in pending_events if e.get("pending_status") == PENDING_UNRESOLVED_STATUS
+        e
+        for e in pending_action_events
+        if e["kind"] == "DUAL_INVESTMENT_PENDING"
+        and e.get("pending_status") == PENDING_UNRESOLVED_STATUS
     ]
     pending_row_count = sum(1 for row in rows if row.status in _PENDING_STATUSES)
-    candidate_pending_rows = sum(len(e.get("source_rows", [])) for e in candidate_pending_events)
-    unresolved_pending_rows = sum(
-        len(e.get("source_rows", [])) for e in unresolved_pending_events
-    )
+    candidate_pending_rows = sum(len(_pending_rows_for(e)) for e in candidate_pending_events)
+    unresolved_pending_rows = sum(len(_pending_rows_for(e)) for e in unresolved_pending_events)
     pending_summary = {
         "pending_rows": pending_row_count,
         "candidate_pending_rows": candidate_pending_rows,
@@ -2366,6 +3208,76 @@ def build_binance_plan(
         }
         for item in pending_items
     ]
+    auto_pending_events = [
+        event
+        for event in pending_action_events
+        if event["kind"] != "DUAL_INVESTMENT_PENDING"
+    ]
+    auto_import_events = [
+        event for event in events if event.get("auto_action") == "import"
+    ]
+    for event in auto_pending_events:
+        candidate_matches.append(_pending_audit_event_entry(event, rows_by_index))
+    for opening in opening_balances:
+        if opening.get("action") != "pending":
+            continue
+        candidate_matches.append(
+            {
+                "candidate_key": opening["candidate_key"],
+                "event_group_id": f"opening-{opening['coin']}",
+                "kind": "OPENING_BALANCE",
+                "status": PENDING_OPENING_BALANCE,
+                "coin": opening["coin"],
+                "principal_quantity": None,
+                "settlement_quantity": None,
+                "yield_quantity": None,
+                "source_rows": [],
+                "details": {
+                    "reason": opening.get("reason"),
+                    "message": _row_decision_message(str(opening.get("reason"))),
+                    "pending_status": PENDING_OPENING_BALANCE,
+                },
+            }
+        )
+    auto_pending_rows_count = sum(
+        len(_pending_rows_for(event)) for event in pending_action_events
+    )
+    auto_pending_summary = {
+        "pending_events": len(pending_action_events),
+        "pending_rows": auto_pending_rows_count,
+        "planned_import_events": len(auto_import_events),
+        "planned_import_rows": sum(
+            len(event.get("source_rows", [])) for event in auto_import_events
+        ),
+        "opening_balance_planned": sum(
+            1 for item in opening_balances if item.get("action") == "import"
+        ),
+        "opening_balance_pending": sum(
+            1 for item in opening_balances if item.get("action") == "pending"
+        ),
+        "by_status": dict(
+            sorted(
+                Counter(
+                    str(event.get("pending_status") or event.get("status"))
+                    for event in pending_action_events
+                ).items()
+            )
+        ),
+        "by_reason": dict(
+            sorted(
+                Counter(
+                    str(event.get("auto_reason") or "unknown")
+                    for event in pending_action_events
+                ).items()
+            )
+        ),
+        "by_kind": dict(
+            sorted(Counter(event["kind"] for event in pending_action_events).items())
+        ),
+        "planned_import_by_kind": dict(
+            sorted(Counter(event["kind"] for event in auto_import_events).items())
+        ),
+    }
     plan_core = _plan_core(
         file_hash=effective_file_hash,
         rows=rows,
@@ -2373,6 +3285,7 @@ def build_binance_plan(
         same_file_imported=same_file_imported,
         existing_instruments=existing_instruments,
         verified_prices=verified_prices,
+        opening_balances=opening_balances,
     )
     plan_hash = hashlib.sha256(
         json.dumps(plan_core, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
@@ -2393,8 +3306,8 @@ def build_binance_plan(
     timezone_hint = _timezone_hint_from_file_name(file_name)
     file_warnings: list[str] = list(parsed.file_warnings)
     file_warnings.append(
-        "Timezone: kaynak duvar saati korunuyor; dosya adındaki UTC+3 bilgisi yalnız "
-        "bilgi amaçlı gösteriliyor, UTC dönüşümü için açık kullanıcı onayı gerekir."
+        "Timezone: kaynak duvar saati korunuyor; dosya adındaki saat dilimi bilgisi yalnız "
+        "bilgi amaçlı gösteriliyor, UTC dönüşümü uygulanmıyor."
     )
     file_warnings.append(
         "Binance CSV'de benzersiz işlem kimliği yoktur. Dosya hash'i aynıysa kesin duplicate; "
@@ -2413,8 +3326,8 @@ def build_binance_plan(
         "Simple Earn subscription/redemption, staking purchase/redemption ve Spot↔Funding "
         "satırları toplam portföy iç hareketi olarak ledger dışı bırakıldı; gelir/gider "
         "sayılmadı.",
-        "Belirsiz Convert, token migration ve Thirdparty Wallet Transfer ile eksik değerli "
-        "ödüller kullanıcı kararı/değerlemesi gerektiriyor.",
+        "Belirsiz Convert, token migration, Thirdparty Wallet Transfer ve eksik değerli "
+        "ödüller kullanıcıya sorulmadan pending audit'te tutulur; güvenli işlemler aktarılır.",
         f"DI/Dual Savings satırları ({pending_row_count}) pending audit olarak tutuluyor: "
         f"{len(candidate_pending_events)} aday çevrim ({PENDING_CANDIDATE_STATUS}), "
         f"{len(unresolved_pending_events)} belirsiz grup ({PENDING_UNRESOLVED_STATUS}); "
@@ -2426,6 +3339,12 @@ def build_binance_plan(
     error_count = status_counts.get("error", 0)
     unsupported_count = status_counts.get("unsupported", 0)
     exact_overlap_rows = sum(1 for row in rows if row.overlap_status == "exact")
+    already_imported_source_rows = sum(
+        1 for row in rows if row.previous_overlap_kind == "imported"
+    )
+    already_pending_source_rows = sum(
+        1 for row in rows if row.previous_overlap_kind == "pending"
+    )
     already_imported_events = sum(
         1 for event in events if event.get("overlap_status") == "already_imported"
     )
@@ -2440,20 +3359,26 @@ def build_binance_plan(
             f"Dosyada {error_count} hata ve {unsupported_count} desteklenmeyen satır var; "
             "düzeltilmeden içe aktarılamaz."
         )
-    if decision_items:
-        commit_blocked_reasons.append(
-            f"{len(decision_items)} kullanıcı kararı gerektiren öğe var."
-        )
-    if valuation_requirements:
-        commit_blocked_reasons.append(
-            f"{len(valuation_requirements)} ödül/dönüşüm değerlemesi bekliyor."
-        )
-    # DI/Dual Savings pending audit rows never block verified Spot/Earn imports.
+    # Pending/ambiguous rows are preserved as pending audit and never block the
+    # verified partial import; only file-hash duplicate and parse errors block.
 
+    matched_imported_transaction_ids = {
+        previous_imported_transactions[row.source_event_candidate_key]
+        for row in rows
+        if row.source_event_candidate_key in previous_imported_transactions
+        and row.overlap_status == "exact"
+    }
+    for event in events:
+        matched_id = event.get("external_transfer_matched_transaction_id")
+        if matched_id is not None:
+            matched_imported_transaction_ids.add(int(matched_id))
     overlap_summary = {
         "same_file_imported": same_file_imported,
         "previous_candidate_keys": len(previous_keys),
         "exact_overlap_rows": exact_overlap_rows,
+        "already_imported_source_rows": already_imported_source_rows,
+        "already_pending_source_rows": already_pending_source_rows,
+        "already_imported_transactions": len(matched_imported_transaction_ids),
         "already_imported_events": already_imported_events,
         "partial_overlap_events": partial_overlap_events,
     }
@@ -2488,7 +3413,9 @@ def build_binance_plan(
             if event["kind"] == "SMALL_ASSET_EXCHANGE"
             and event.get("valuation_status") == "unknown"
         ),
-        "already_imported_rows": exact_overlap_rows,
+        "already_imported_source_rows": already_imported_source_rows,
+        "already_pending_source_rows": already_pending_source_rows,
+        "already_imported_transactions": len(matched_imported_transaction_ids),
         "partial_overlap_events": partial_overlap_events,
         "pending_rows": pending_row_count,
         "candidate_pending_rows": candidate_pending_rows,
@@ -2497,6 +3424,15 @@ def build_binance_plan(
         "unresolved_pending_events": len(unresolved_pending_events),
         "pending_candidate_status": PENDING_CANDIDATE_STATUS,
         "pending_unresolved_status": PENDING_UNRESOLVED_STATUS,
+        "auto_pending_events": auto_pending_summary["pending_events"],
+        "auto_pending_rows": auto_pending_summary["pending_rows"],
+        "auto_pending_by_status": auto_pending_summary["by_status"],
+        "auto_pending_by_reason": auto_pending_summary["by_reason"],
+        "auto_pending_by_kind": auto_pending_summary["by_kind"],
+        "planned_import_events": auto_pending_summary["planned_import_events"],
+        "planned_import_rows": auto_pending_summary["planned_import_rows"],
+        "opening_balance_planned": auto_pending_summary["opening_balance_planned"],
+        "opening_balance_pending": auto_pending_summary["opening_balance_pending"],
         "same_file_imported": same_file_imported,
         "plan_hash": plan_hash,
     }
@@ -2529,11 +3465,19 @@ def build_binance_plan(
         "error": error_count,
         "unsupported": unsupported_count,
         "duplicate_possible": binance_summary["duplicate_candidate_rows"],
-        "already_imported_rows": exact_overlap_rows,
+        "already_imported_source_rows": already_imported_source_rows,
+        "already_pending_source_rows": already_pending_source_rows,
+        "already_imported_transactions": len(matched_imported_transaction_ids),
         "partial_overlap_events": partial_overlap_events,
         "pending_rows": pending_row_count,
         "candidate_pending_events": len(candidate_pending_events),
         "unresolved_pending_events": len(unresolved_pending_events),
+        "auto_pending_events": auto_pending_summary["pending_events"],
+        "auto_pending_rows": auto_pending_summary["pending_rows"],
+        "planned_import_events": auto_pending_summary["planned_import_events"],
+        "planned_import_rows": auto_pending_summary["planned_import_rows"],
+        "opening_balance_planned": auto_pending_summary["opening_balance_planned"],
+        "opening_balance_pending": auto_pending_summary["opening_balance_pending"],
     }
 
     legacy_rows = [_row_to_preview(row) for row in rows]
@@ -2545,10 +3489,10 @@ def build_binance_plan(
         "header": [column for column in parsed.header if column != "User ID"],
         "source_timezone_hint": timezone_hint,
         "timezone_applied": False,
-        "timezone_confirmation_required": True,
+        "timezone_confirmation_required": False,
         "timezone_note": (
-            "Varsayılan duvar saati korunur; UTC+3 bilgisi dosya adından gelir. "
-            "UTC dönüşümü yalnız açık kullanıcı onayıyla commit aşamasında uygulanabilir."
+            "Kaynak CSV duvar saati korunur; dosya adındaki saat dilimi bilgisi yalnız "
+            "bilgi amaçlıdır ve UTC dönüşümü uygulanmaz."
         ),
         "stage1_read_only": False,
         "commit_enabled": True,
@@ -2559,6 +3503,8 @@ def build_binance_plan(
         "overlap": overlap_summary,
         "pending_summary": pending_summary,
         "pending_items": pending_items,
+        "auto_pending_summary": auto_pending_summary,
+        "opening_balances": opening_balances,
         "reward_summary": {
             "total_events": event_count(events, "REWARD"),
             "by_category": dict(sorted(reward_category_counts.items())),
@@ -2594,8 +3540,9 @@ def build_binance_plan(
                 "sıra numarasıyla korunur."
             ),
             (
-                "Kısmi/çelişkili olay çakışması kullanıcı kararı olmadan commit'i engeller; "
-                "ham kullanıcı kimliği/cüzdan referansı/remark audit'e yazılmaz."
+                "Kısmi/çelişkili olay çakışması otomatik silinmez/birleştirilmez; pending "
+                "audit'e alınır ve ham kullanıcı kimliği/cüzdan referansı/remark audit'e "
+                "yazılmaz."
             ),
         ],
     }
@@ -2629,6 +3576,8 @@ def build_binance_plan(
         "candidate_matches": candidate_matches,
         "decision_items": decision_items,
         "valuation_requirements": valuation_requirements,
+        "opening_balances": opening_balances,
+        "auto_pending_summary": auto_pending_summary,
         "overlap": overlap_summary,
         "same_file_imported": same_file_imported,
         "existing_instruments": existing_instruments,

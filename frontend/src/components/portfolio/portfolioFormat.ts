@@ -60,6 +60,8 @@ export const PORTFOLIO_WARNING_LABELS: Record<string, string> = {
   stale_price: "Fiyat verisi güncel değil",
   stale_fx: "Döviz kuru güncel değil",
   unknown_cost_basis: "Maliyet tabanı bilinmiyor (açılış)",
+  pending_import_quantities:
+    "Kaynak aktarımı tamamlanmadı; doğrulanmış miktar nihai değil",
 };
 
 export const TRANSACTION_TYPE_OPTIONS: {

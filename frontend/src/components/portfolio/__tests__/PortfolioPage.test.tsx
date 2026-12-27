@@ -499,6 +499,63 @@ describe("PortfolioPage", () => {
     );
   });
 
+  it("shows pending quantity separately and partial total without treating missing positions as zero", async () => {
+    const position = makePosition({
+      symbol: "USDT",
+      name: "USDT",
+      currency: "USD",
+      quantity: 100,
+      pending_quantity: 5,
+      pending_source_row_count: 1,
+      quantity_status: "partial",
+      current_price: null,
+      market_value: null,
+      market_value_display: null,
+      market_value_reporting: null,
+      unrealized_pnl: null,
+      unrealized_pnl_display: null,
+      unrealized_pnl_reporting: null,
+      warnings: ["pending_import_quantities", "missing_price", "unknown_cost_basis"],
+    });
+    const overview = makeOverview({
+      positions: [position],
+      summary: {
+        total_value: null,
+        total_positions_value: null,
+        total_value_reporting: null,
+        total_positions_value_reporting: null,
+        total_cost_basis_reporting: null,
+        unrealized_pnl_reporting: null,
+        realized_pnl_reporting: null,
+        valued_positions_value_reporting: 0,
+        partial_total_value_reporting: 86448,
+        unvalued_position_count: 1,
+        total_value_complete: false,
+        pending_import_source_rows: 1,
+        pending_import_position_count: 1,
+        missing_price_count: 1,
+        warnings: ["pending_import_quantities", "missing_price", "unknown_cost_basis"],
+      },
+    });
+    installFetch(createState({ overview }));
+    renderPortfolio();
+
+    expect(await screen.findByTestId("portfolio-pending-import-banner")).toHaveTextContent(
+      "Binance kaynak aktarımı tamamlanmadı",
+    );
+    const row = await screen.findByTestId("position-row-USDT");
+    expect(within(row).getByText("Kısmi kaynak — nihai değil")).toBeInTheDocument();
+    expect(within(row).getByText(/Pending: \+5/)).toBeInTheDocument();
+    expect(within(row).getByText(/1 satır/)).toBeInTheDocument();
+    expect(within(row).getByText("100")).toBeInTheDocument();
+    expect(screen.getByTestId("summary-partial-total")).toHaveTextContent(
+      "Bilinen kısmi değer (tüm portföy değildir)",
+    );
+    expect(screen.getByTestId("summary-partial-total")).toHaveTextContent(
+      "1 pozisyon değerlenemedi",
+    );
+  });
+
   it("shows an API error state and retries the overview request", async () => {
     const state = createState({ failOverviewNetwork: true });
     const fetchMock = installFetch(state);

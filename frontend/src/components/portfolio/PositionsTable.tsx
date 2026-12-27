@@ -86,7 +86,7 @@ export function PositionsTable({ positions, displayCurrency }: PositionsTablePro
             <thead className="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
               <tr>
                 <th className="px-4 py-2 font-medium">Varlık</th>
-                <th className="px-4 py-2 text-right font-medium">Miktar</th>
+                <th className="px-4 py-2 text-right font-medium">Doğrulanmış Miktar</th>
                 <th className="px-4 py-2 text-right font-medium">Ort. Maliyet</th>
                 <th className="px-4 py-2 text-right font-medium">Güncel Fiyat</th>
                 <th className="px-4 py-2 text-right font-medium">Piyasa Değeri</th>
@@ -125,9 +125,25 @@ export function PositionsTable({ positions, displayCurrency }: PositionsTablePro
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="font-medium">{formatQuantity(position.quantity)}</div>
+                      {position.quantity_status === "partial" ? (
+                        <div className="text-xs font-medium text-indigo-700">
+                          Kısmi kaynak — nihai değil
+                        </div>
+                      ) : null}
                       <div className="text-xs text-slate-500">
                         Alınan: {formatQuantity(position.total_bought_quantity)}
                       </div>
+                      {position.pending_source_row_count > 0 ? (
+                        <div className="mt-1 text-xs text-indigo-700">
+                          Pending:{" "}
+                          {position.pending_quantity == null
+                            ? "—"
+                            : `${position.pending_quantity > 0 ? "+" : ""}${formatQuantity(
+                                position.pending_quantity,
+                              )}`}
+                          {" "}({position.pending_source_row_count} satır)
+                        </div>
+                      ) : null}
                     </td>
                     <td className="px-4 py-3 text-right font-medium">
                       {formatMoney(position.avg_cost, position.currency)}

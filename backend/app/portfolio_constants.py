@@ -61,6 +61,10 @@ REWARD_VALUATION_METHODS: Final[tuple[str, ...]] = (
     "manual_value",
     "zero_cost",
 )
+# Explicit settlement-asset conversion assumptions.  USDT is valued at 1 USD
+# by the M10.1 accounting decision; this is an assumption, not a market rate.
+SETTLEMENT_CONVERSION_METHODS: Final[tuple[str, ...]] = ("PEG_ASSUMPTION",)
+
 # Small Asset Exchange valuation is optional: when known it is a positive USD
 # value verified manually or from a verified price; unknown stays NULL (never 0).
 SMALL_ASSET_VALUATION_METHODS: Final[tuple[str, ...]] = (

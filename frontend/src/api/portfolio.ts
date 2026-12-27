@@ -109,6 +109,12 @@ export interface PortfolioSummary {
   account_count: number;
   missing_price_count: number;
   missing_fx_count: number;
+  valued_positions_value_reporting: number | null;
+  partial_total_value_reporting: number | null;
+  unvalued_position_count: number;
+  total_value_complete: boolean;
+  pending_import_source_rows: number;
+  pending_import_position_count: number;
   warnings: string[];
   warning_details: WarningDetail[];
 }
@@ -148,6 +154,9 @@ export interface PortfolioPosition {
   detail: string | null;
   currency: Currency;
   quantity: number;
+  pending_quantity: number | null;
+  pending_source_row_count: number;
+  quantity_status: "complete" | "partial";
   total_bought_quantity: number;
   avg_cost: number | null;
   cost_basis: number | null;
@@ -258,6 +267,13 @@ export interface TransactionRecord {
   fee_quantity: number | null;
   total_value: number | null;
   valuation_method: string | null;
+  settlement_conversion_method: string | null;
+  fee_audits: {
+    instrument_id?: number;
+    symbol?: string;
+    quantity?: string;
+    treatment?: string;
+  }[];
   transfer_group_id: string | null;
   note: string | null;
   created_at: string;
@@ -661,6 +677,11 @@ export interface BinanceEvent {
   yield_quantity?: string | null;
   raw_signed_net?: string | null;
   overlap_matched_rows?: number[];
+  auto_action?: string | null;
+  auto_reason?: string | null;
+  auto_total_value?: string | null;
+  auto_valuation_method?: string | null;
+  external_transfer_source?: string | null;
 }
 
 export interface BinancePendingItem {
@@ -747,6 +768,8 @@ export interface BinancePreview {
     same_file_imported?: boolean;
     previous_candidate_keys?: number;
     exact_overlap_rows?: number;
+    already_imported_source_rows?: number;
+    already_imported_transactions?: number;
     already_imported_events?: number;
     partial_overlap_events?: number;
   };
@@ -764,6 +787,29 @@ export interface BinancePreview {
     ledger_effect?: string;
   };
   pending_items?: BinancePendingItem[];
+  auto_pending_summary?: {
+    pending_events?: number;
+    pending_rows?: number;
+    planned_import_events?: number;
+    planned_import_rows?: number;
+    opening_balance_planned?: number;
+    opening_balance_pending?: number;
+    by_status?: Record<string, number>;
+    by_reason?: Record<string, number>;
+    by_kind?: Record<string, number>;
+    planned_import_by_kind?: Record<string, number>;
+  };
+  opening_balances?: Array<{
+    coin: string;
+    quantity?: string | null;
+    status: string;
+    action: string;
+    reason: string;
+    executed_at?: string | null;
+    source_rows?: number[];
+    pending_status?: string | null;
+    candidate_key?: string | null;
+  }>;
   reward_summary?: {
     total_events?: number;
     by_category?: Record<string, number>;

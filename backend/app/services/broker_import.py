@@ -784,7 +784,12 @@ def _simulate(
         instruments = portfolio_service._load_instruments(session)  # noqa: SLF001
         for inst in instruments.values():
             asset_currencies[AssetKey("instrument", inst.id)] = inst.currency
-        result = calculate_ledger(accounts, transactions, asset_currencies)
+        result = calculate_ledger(
+            accounts,
+            transactions,
+            asset_currencies,
+            peg_assumption_asset_keys=portfolio_service.usdt_peg_asset_keys(instruments),
+        )
         positions = {}
         realized_by_symbol: dict[str, Decimal] = {}
         for (asset, _account_id), state in result.asset_states.items():

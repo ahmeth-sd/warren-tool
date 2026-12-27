@@ -72,8 +72,26 @@ export function PortfolioSummaryCards({ summary }: PortfolioSummaryCardsProps) {
         {summary.total_value_reporting == null ? (
           <p className="mt-1 text-xs text-amber-700">
             Eksik fiyat veya döviz kuru nedeniyle toplam değer hesaplanamıyor; eksik veriler tahmin
-            edilmez.
+            edilmez. Aşağıdaki kısmi tutar tüm portföy değildir.
           </p>
+        ) : null}
+        {summary.total_value_reporting == null &&
+        summary.partial_total_value_reporting != null ? (
+          <div
+            className="mt-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900"
+            data-testid="summary-partial-total"
+          >
+            <div className="flex justify-between gap-3">
+              <span>Bilinen kısmi değer (tüm portföy değildir)</span>
+              <span className="font-semibold">
+                {formatMoney(summary.partial_total_value_reporting, currency)}
+              </span>
+            </div>
+            <p className="mt-1">
+              {summary.unvalued_position_count} pozisyon değerlenemedi; bu tutar yalnızca fiyatı
+              bilinen pozisyonlar ve nakitten oluşur.
+            </p>
+          </div>
         ) : null}
         <dl className="mt-3 space-y-1 text-xs">
           <div className="flex justify-between gap-3">
@@ -82,6 +100,14 @@ export function PortfolioSummaryCards({ summary }: PortfolioSummaryCardsProps) {
               {formatMoney(summary.total_positions_value_reporting, currency)}
             </dd>
           </div>
+          {summary.total_value_reporting == null ? (
+            <div className="flex justify-between gap-3">
+              <dt className="text-slate-500">Değerlenen pozisyonlar</dt>
+              <dd className="font-medium">
+                {formatMoney(summary.valued_positions_value_reporting, currency)}
+              </dd>
+            </div>
+          ) : null}
           <div className="flex justify-between gap-3">
             <dt className="text-slate-500">Nakit</dt>
             <dd className="font-medium">

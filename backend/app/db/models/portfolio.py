@@ -305,6 +305,8 @@ class PortfolioTransaction(Base):
     )
     total_value: Mapped[Decimal | None] = mapped_column(ScaledDecimal(DECIMAL_SCALE), nullable=True)
     valuation_method: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    settlement_conversion_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    fee_audit_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
     transfer_group_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)

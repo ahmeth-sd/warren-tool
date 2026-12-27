@@ -14,6 +14,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.time import utc_now_naive
 from app.db.models import ImportBatch, PortfolioTransaction
 from app.services import import_audit
 from app.services import portfolio as portfolio_service
@@ -145,6 +146,7 @@ def commit_import_plan(session: Session, plan: BulkImportPlan) -> BulkImportResu
         error_count=0,
         pending_count=plan.pending_count,
         summary=plan.summary,
+        completed_at=utc_now_naive(),
     )
     source_rows: list[dict[str, Any]] = []
     for spec in plan.source_rows:

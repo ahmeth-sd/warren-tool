@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.time import utc_now_naive
-from app.db.models import FxRate, Instrument, OHLCVBar
+from app.db.models import FxRate, Instrument, OHLCVBar, PortfolioTransaction
 from app.main import create_app
 from app.providers.base import MarketDataProviderError, ProviderBar
 from app.services.instruments import seed_initial_instruments
@@ -2162,6 +2162,7 @@ def test_crypto_transactions_validate_and_round_trip_api(
             "instrument_id": btc_id,
             "secondary_instrument_id": usdt_id,
             "secondary_quantity": 1000,
+            "settlement_conversion_method": "PEG_ASSUMPTION",
             "fee": 5,
             "fee_instrument_id": bnb_id,
             "fee_quantity": 1,
@@ -2180,10 +2181,12 @@ def test_crypto_transactions_validate_and_round_trip_api(
         instrument_id=btc_id,
         secondary_instrument_id=usdt_id,
         secondary_quantity=1000,
+        settlement_conversion_method="PEG_ASSUMPTION",
         fee_instrument_id=bnb_id,
         fee_quantity=1,
     )
     assert buy["secondary_instrument_id"] == usdt_id
+    assert buy["settlement_conversion_method"] == "PEG_ASSUMPTION"
     assert buy["secondary_quantity"] == pytest.approx(1000)
     assert buy["fee_instrument_id"] == bnb_id
     assert buy["fee_quantity"] == pytest.approx(1)
@@ -2199,6 +2202,7 @@ def test_crypto_transactions_validate_and_round_trip_api(
             "instrument_id": btc_id,
             "secondary_instrument_id": usdt_id,
             "secondary_quantity": 1000,
+            "settlement_conversion_method": "PEG_ASSUMPTION",
             "fee_instrument_id": bnb_id,
             "fee_quantity": 1,
         },
@@ -2796,7 +2800,7 @@ def test_generic_transaction_edit_delete_rejects_transfer_and_advanced_records(
     account = make_account(client, "K1 USD", "USD")
     target_account = make_account(client, "K1 Hedef", "USD")
     btc_id = _add_crypto_instrument(factory, "K1BTC", "K1 Bitcoin")
-    usdt_id = _add_crypto_instrument(factory, "K1USDT", "K1 Tether")
+    usdt_id = _add_crypto_instrument(factory, "USDT", "Tether")
     bnb_id = _add_crypto_instrument(factory, "K1BNB", "K1 BNB")
     eth_id = _add_crypto_instrument(factory, "K1ETH", "K1 Ethereum")
     old_id = _add_crypto_instrument(factory, "K1OLD", "K1 Old")
@@ -2846,6 +2850,7 @@ def test_generic_transaction_edit_delete_rejects_transfer_and_advanced_records(
         instrument_id=btc_id,
         secondary_instrument_id=usdt_id,
         secondary_quantity=1000,
+        settlement_conversion_method="PEG_ASSUMPTION",
         fee_instrument_id=bnb_id,
         fee_quantity=1,
     )
@@ -3137,3 +3142,169 @@ def test_reward_income_missing_fx_is_null_with_warning_via_api(
     assert summary["reward_income_reporting"] is None
     assert "missing_fx" in summary["warnings"]
     assert "missing_historical_fx" in summary["warnings"]
+
+
+def test_usdt_settlement_requires_explicit_peg_assumption_without_silent_one_to_one(
+    portfolio_context: tuple[TestClient, FakeProvider, sessionmaker[Session], dict[str, int]],
+) -> None:
+    client, _provider, factory, _ids = portfolio_context
+    account = make_account(client, "Binance USD", "USD")
+    btc_id = _add_crypto_instrument(factory, "BTC", "Bitcoin")
+    usdt_id = _add_crypto_instrument(factory, "USDT", "Tether")
+    base_payload = {
+        "account_id": account["id"],
+        "currency": "USD",
+        "fx_rate": 1,
+    }
+    post_tx(
+        client,
+        **base_payload,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T10:00:00",
+        quantity=1000,
+        unit_price=0,
+        instrument_id=usdt_id,
+        total_value=1000,
+        valuation_method="cost_basis",
+    )
+    # Without an explicit conversion assumption the ledger must not silently
+    # value the USDT leg at 1:1 (or zero).
+    missing = client.post(
+        f"{BASE}/transactions",
+        json={
+            **base_payload,
+            "transaction_type": "BUY",
+            "executed_at": "2026-01-02T10:00:00",
+            "quantity": 0.01,
+            "unit_price": 10000,
+            "instrument_id": btc_id,
+            "secondary_instrument_id": usdt_id,
+            "secondary_quantity": 100,
+            "fee": 0,
+        },
+    )
+    assert missing.status_code == 422, missing.text
+    assert "PEG_ASSUMPTION" in missing.json()["detail"]
+    with factory() as session:
+        transactions = session.scalars(select(PortfolioTransaction)).all()
+        assert [tx.transaction_type for tx in transactions] == ["OPENING_BALANCE"]
+    response = client.post(
+        f"{BASE}/transactions",
+        json={
+            **base_payload,
+            "transaction_type": "BUY",
+            "executed_at": "2026-01-02T10:00:00",
+            "quantity": 0.01,
+            "unit_price": 10000,
+            "instrument_id": btc_id,
+            "secondary_instrument_id": usdt_id,
+            "secondary_quantity": 100,
+            "settlement_conversion_method": "PEG_ASSUMPTION",
+            "fee": 0,
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["settlement_conversion_method"] == "PEG_ASSUMPTION"
+    # A non-USDT method on a trade without a secondary asset is rejected too.
+    invalid_method = client.post(
+        f"{BASE}/transactions",
+        json={
+            **base_payload,
+            "transaction_type": "BUY",
+            "executed_at": "2026-01-03T10:00:00",
+            "quantity": 0.01,
+            "unit_price": 10000,
+            "instrument_id": btc_id,
+            "fee": 0,
+            "settlement_conversion_method": "PEG_ASSUMPTION",
+        },
+    )
+    assert invalid_method.status_code == 422
+
+    eth_id = _add_crypto_instrument(factory, "ETH", "Ethereum")
+    post_tx(
+        client,
+        **base_payload,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T11:00:00",
+        quantity=1000,
+        unit_price=0,
+        instrument_id=eth_id,
+        total_value=1000,
+        valuation_method="cost_basis",
+    )
+    non_usdt_peg = client.post(
+        f"{BASE}/transactions",
+        json={
+            **base_payload,
+            "transaction_type": "BUY",
+            "executed_at": "2026-01-03T10:00:00",
+            "quantity": 0.01,
+            "unit_price": 10000,
+            "instrument_id": btc_id,
+            "secondary_instrument_id": eth_id,
+            "secondary_quantity": 10,
+            "settlement_conversion_method": "PEG_ASSUMPTION",
+            "fee": 0,
+        },
+    )
+    assert non_usdt_peg.status_code == 422, non_usdt_peg.text
+    assert "USDT/USD" in non_usdt_peg.json()["detail"]
+    # Legacy non-USDT secondary valuation remains supported without the USDT
+    # peg label.
+    legacy_non_usdt = client.post(
+        f"{BASE}/transactions",
+        json={
+            **base_payload,
+            "transaction_type": "BUY",
+            "executed_at": "2026-01-04T10:00:00",
+            "quantity": 0.01,
+            "unit_price": 10000,
+            "instrument_id": btc_id,
+            "secondary_instrument_id": eth_id,
+            "secondary_quantity": 10,
+            "fee": 0,
+        },
+    )
+    assert legacy_non_usdt.status_code == 201, legacy_non_usdt.text
+    assert legacy_non_usdt.json()["settlement_conversion_method"] is None
+    # A manual asset secondary cannot borrow the USDT peg assumption either.
+    manual = client.post(
+        f"{BASE}/manual-assets",
+        json={
+            "symbol": "PEGGED",
+            "name": "Manual Pegged Asset",
+            "asset_type": "other",
+            "currency": "USD",
+        },
+    )
+    assert manual.status_code == 201, manual.text
+    manual_id = manual.json()["id"]
+    post_tx(
+        client,
+        **base_payload,
+        transaction_type="OPENING_BALANCE",
+        executed_at="2026-01-01T12:00:00",
+        quantity=1000,
+        unit_price=0,
+        manual_asset_id=manual_id,
+        total_value=1000,
+        valuation_method="cost_basis",
+    )
+    manual_peg = client.post(
+        f"{BASE}/transactions",
+        json={
+            **base_payload,
+            "transaction_type": "BUY",
+            "executed_at": "2026-01-05T10:00:00",
+            "quantity": 0.01,
+            "unit_price": 10000,
+            "instrument_id": btc_id,
+            "secondary_manual_asset_id": manual_id,
+            "secondary_quantity": 10,
+            "settlement_conversion_method": "PEG_ASSUMPTION",
+            "fee": 0,
+        },
+    )
+    assert manual_peg.status_code == 422, manual_peg.text
+    assert "USDT/USD" in manual_peg.json()["detail"]

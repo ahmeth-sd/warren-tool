@@ -1132,12 +1132,19 @@ def crypto_tx(
     fee_quantity: str | None = None,
     total_value: str | None = None,
     valuation_method: str | None = None,
+    settlement_conversion_method: str | None = None,
     transfer_group_id: str | None = None,
     currency: str = "USD",
     fx_rate: str = "1",
     account_id: int = 1,
     hour: int = 10,
 ) -> LedgerTransaction:
+    if (
+        settlement_conversion_method is None
+        and tx_type in {"BUY", "SELL"}
+        and secondary_instrument_id == 3
+    ):
+        settlement_conversion_method = "PEG_ASSUMPTION"
     return LedgerTransaction(
         id=tx_id,
         account_id=account_id,
@@ -1156,6 +1163,7 @@ def crypto_tx(
         fee_quantity=D(fee_quantity) if fee_quantity is not None else None,
         total_value=D(total_value) if total_value is not None else None,
         valuation_method=valuation_method,
+        settlement_conversion_method=settlement_conversion_method,
         transfer_group_id=transfer_group_id,
     )
 
@@ -1195,6 +1203,7 @@ def test_crypto_pair_wac_quote_realized_pnl_and_separate_stablecoin_cost() -> No
             ),
         ],
         CRYPTO_USD,
+        peg_assumption_asset_keys=frozenset({USDT}),
     )
     btc = ledger.asset_states[(BTC, 1)]
     usdt = ledger.asset_states[(USDT, 1)]
@@ -1264,6 +1273,7 @@ def test_differing_asset_fee_reported_once_and_fee_asset_tracked_separately() ->
             ),
         ],
         CRYPTO_USD,
+        peg_assumption_asset_keys=frozenset({USDT}),
     )
     btc = ledger.asset_states[(BTC, 1)]
     usdt = ledger.asset_states[(USDT, 1)]
@@ -1331,6 +1341,7 @@ def test_differing_asset_fee_fx_effect_is_kept_in_fee_asset_and_reporting() -> N
         ],
         CRYPTO_USD,
         reporting_currency="TRY",
+        peg_assumption_asset_keys=frozenset({USDT}),
     )
     btc = ledger.asset_states[(BTC, 1)]
     usdt = ledger.asset_states[(USDT, 1)]
@@ -3318,3 +3329,105 @@ def test_small_asset_exchange_validation_rules() -> None:
             ],
             CRYPTO_USD,
         )
+
+
+def test_settlement_conversion_assumption_is_required_and_peg_is_usdt_only() -> None:
+    usdt_opening = crypto_tx(
+        1,
+        "OPENING_BALANCE",
+        1,
+        "100",
+        "0",
+        instrument_id=3,
+        total_value="100",
+        valuation_method="cost_basis",
+    )
+    missing_method = crypto_tx(
+        2,
+        "BUY",
+        2,
+        "1",
+        "10",
+        instrument_id=1,
+        secondary_instrument_id=3,
+        secondary_quantity="10",
+        settlement_conversion_method="",
+    )
+    with pytest.raises(InvalidLedgerEntryError, match="PEG_ASSUMPTION"):
+        calculate_ledger(
+            {1: LedgerAccount(1, "USD")},
+            [usdt_opening, missing_method],
+            CRYPTO_USD,
+            peg_assumption_asset_keys=frozenset({USDT}),
+        )
+    explicit_peg = crypto_tx(
+        2,
+        "BUY",
+        2,
+        "1",
+        "10",
+        instrument_id=1,
+        secondary_instrument_id=3,
+        secondary_quantity="10",
+        settlement_conversion_method="PEG_ASSUMPTION",
+    )
+    result = calculate_ledger(
+        {1: LedgerAccount(1, "USD")},
+        [usdt_opening, explicit_peg],
+        CRYPTO_USD,
+        peg_assumption_asset_keys=frozenset({USDT}),
+    )
+    state = result.asset_states[(BTC, 1)]
+    assert state.quantity == D("1")
+    assert state.cost_basis_asset == D("10")
+
+    eth_opening = crypto_tx(
+        3,
+        "OPENING_BALANCE",
+        1,
+        "100",
+        "0",
+        instrument_id=2,
+        total_value="100",
+        valuation_method="cost_basis",
+    )
+    wrong_peg = crypto_tx(
+        4,
+        "BUY",
+        2,
+        "1",
+        "10",
+        instrument_id=1,
+        secondary_instrument_id=2,
+        secondary_quantity="10",
+        settlement_conversion_method="PEG_ASSUMPTION",
+    )
+    with pytest.raises(InvalidLedgerEntryError, match="USDT/USD"):
+        calculate_ledger(
+            {1: LedgerAccount(1, "USD")},
+            [eth_opening, wrong_peg],
+            CRYPTO_USD,
+            peg_assumption_asset_keys=frozenset({USDT}),
+        )
+    # Legacy non-USDT secondary trades keep the pre-M10.1 behavior without
+    # being mislabeled as a USDT peg assumption.
+    legacy_quote = crypto_tx(
+        4,
+        "BUY",
+        2,
+        "1",
+        "10",
+        instrument_id=1,
+        secondary_instrument_id=2,
+        secondary_quantity="10",
+        settlement_conversion_method=None,
+    )
+    legacy_result = calculate_ledger(
+        {1: LedgerAccount(1, "USD")},
+        [eth_opening, legacy_quote],
+        CRYPTO_USD,
+        peg_assumption_asset_keys=frozenset({USDT}),
+    )
+    legacy_state = legacy_result.asset_states[(BTC, 1)]
+    assert legacy_state.quantity == D("1")
+    assert legacy_state.cost_basis_asset == D("10")

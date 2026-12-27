@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.time import utc_now_naive
 from app.db.models import (
     FxRate,
+    ImportBatch,
+    ImportSourceRow,
     Instrument,
     ManualAsset,
     ManualAssetValuation,
@@ -25,6 +27,9 @@ from app.db.models import (
 )
 from app.portfolio_constants import (
     ACCOUNT_TYPES,
+    CRYPTO_ASSET_TYPE,
+    CRYPTO_CURRENCY,
+    CRYPTO_EXCHANGE,
     DECIMAL_SCALE,
     DUAL_ASSET_TRANSACTION_TYPES,
     EXTERNAL_TRANSFER_TYPES,
@@ -36,6 +41,7 @@ from app.portfolio_constants import (
     PAIRED_TRANSFER_TYPES,
     PORTFOLIO_STALE_AFTER_DAYS,
     REWARD_VALUATION_METHODS,
+    SETTLEMENT_CONVERSION_METHODS,
     SUPPORTED_CURRENCIES,
     TRANSACTION_TYPES,
     TRANSFER_SEMANTIC_TYPES,
@@ -95,6 +101,8 @@ class TransactionInput:
     fee_quantity: Decimal | None = None
     total_value: Decimal | None = None
     valuation_method: str | None = None
+    settlement_conversion_method: str | None = None
+    fee_audit_json: list[dict[str, Any]] | None = None
     transfer_group_id: str | None = None
     note: str | None = None
 
@@ -865,7 +873,27 @@ def _to_ledger_transaction(tx: PortfolioTransaction) -> LedgerTransaction:
         fee_quantity=tx.fee_quantity,
         total_value=tx.total_value,
         valuation_method=tx.valuation_method,
+        settlement_conversion_method=tx.settlement_conversion_method,
         transfer_group_id=tx.transfer_group_id,
+    )
+
+
+def is_usdt_usd_peg_instrument(instrument: Instrument | None) -> bool:
+    """Return True only for the canonical crypto USDT/USD instrument."""
+    return bool(
+        instrument is not None
+        and instrument.asset_type == CRYPTO_ASSET_TYPE
+        and instrument.exchange == CRYPTO_EXCHANGE
+        and instrument.currency == CRYPTO_CURRENCY
+        and instrument.symbol.upper() == "USDT"
+    )
+
+
+def usdt_peg_asset_keys(instruments: Mapping[int, Instrument]) -> frozenset[AssetKey]:
+    return frozenset(
+        AssetKey("instrument", instrument.id)
+        for instrument in instruments.values()
+        if is_usdt_usd_peg_instrument(instrument)
     )
 
 
@@ -886,7 +914,12 @@ def _replay_ledger(
     for asset in manual_assets.values():
         asset_currencies[AssetKey("manual_asset", asset.id)] = asset.currency
     try:
-        calculate_ledger(ledger_accounts, transactions, asset_currencies)
+        calculate_ledger(
+            ledger_accounts,
+            transactions,
+            asset_currencies,
+            peg_assumption_asset_keys=usdt_peg_asset_keys(instruments),
+        )
     except InsufficientPositionError as exc:
         raise PortfolioValidationError(str(exc)) from exc
     except InvalidLedgerEntryError as exc:
@@ -917,6 +950,7 @@ def _ledger_candidate_from_values(
         fee_quantity=values["fee_quantity"],
         total_value=values["total_value"],
         valuation_method=values["valuation_method"],
+        settlement_conversion_method=values.get("settlement_conversion_method"),
         transfer_group_id=values["transfer_group_id"],
     )
 
@@ -1057,6 +1091,30 @@ def _validate_transaction_payload(
                 and secondary_manual_asset_id == manual_asset_id
             ):
                 raise PortfolioValidationError("İkincil varlık birincil varlıkla aynı olamaz.")
+
+    settlement_conversion_method = payload.settlement_conversion_method
+    if settlement_conversion_method is not None:
+        settlement_conversion_method = settlement_conversion_method.strip().upper() or None
+    secondary_is_usdt_peg = bool(
+        secondary_instrument_id is not None
+        and is_usdt_usd_peg_instrument(instruments.get(secondary_instrument_id))
+    )
+    if tx_type in {"BUY", "SELL"} and secondary_currency is not None:
+        if secondary_is_usdt_peg:
+            if settlement_conversion_method not in SETTLEMENT_CONVERSION_METHODS:
+                raise PortfolioValidationError(
+                    "USDT/USD ikincil varlıklı alış/satışta açık dönüşüm varsayımı gerekir. "
+                    "Desteklenen yöntem: PEG_ASSUMPTION."
+                )
+        elif settlement_conversion_method is not None:
+            raise PortfolioValidationError(
+                "PEG_ASSUMPTION yalnızca USDT/USD ikincil enstrümanı için kullanılabilir; "
+                "diğer coin veya manuel varlıklar bu varsayımı kullanamaz."
+            )
+    elif settlement_conversion_method is not None:
+        raise PortfolioValidationError(
+            "Dönüşüm varsayımı yalnız ikincil varlıklı BUY/SELL işlemlerinde kullanılabilir."
+        )
 
     fee_instrument_id = payload.fee_instrument_id
     fee_manual_asset_id = payload.fee_manual_asset_id
@@ -1354,6 +1412,8 @@ def _validate_transaction_payload(
         "fee_quantity": fee_quantity,
         "total_value": total_value,
         "valuation_method": valuation_method,
+        "settlement_conversion_method": settlement_conversion_method,
+        "fee_audit_json": payload.fee_audit_json or None,
         "transfer_group_id": transfer_group_id,
         "note": _clean_text(payload.note),
     }
@@ -1627,6 +1687,47 @@ def _latest_instrument_quotes(
     return quotes
 
 
+def _pending_binance_quantities(
+    session: Session,
+) -> tuple[dict[str, tuple[Decimal, int]], int]:
+    """Return pending signed quantity deltas by coin without touching the ledger.
+
+    Rows are deduplicated by semantic candidate key across batches; a pending
+    row whose key was later imported is not counted as pending.  These values
+    are display-only and are never fed into cost-basis or realized P&L logic.
+    """
+    rows = session.execute(
+        select(ImportSourceRow, ImportBatch.broker)
+        .join(ImportBatch, ImportBatch.id == ImportSourceRow.batch_id)
+        .where(ImportBatch.broker == "BINANCE")
+    ).all()
+    imported_keys = {
+        row.source_event_candidate_key
+        for row, _broker in rows
+        if row.action == "imported" and row.source_event_candidate_key
+    }
+    pending_by_key: dict[str, ImportSourceRow] = {}
+    for row, _broker in rows:
+        if row.action != "pending":
+            continue
+        key = row.source_event_candidate_key or f"source-row:{row.id}"
+        if key in imported_keys:
+            continue
+        pending_by_key.setdefault(key, row)
+    by_coin: dict[str, tuple[Decimal, int]] = {}
+    for row in pending_by_key.values():
+        if not row.coin or row.change_text is None:
+            continue
+        try:
+            change = Decimal(row.change_text)
+        except Exception:  # noqa: BLE001 - malformed legacy audit row is ignored for display
+            continue
+        coin = row.coin.upper()
+        current_qty, current_count = by_coin.get(coin, (ZERO, 0))
+        by_coin[coin] = (current_qty + change, current_count + 1)
+    return by_coin, len(pending_by_key)
+
+
 def build_portfolio_overview(
     session: Session,
     display_currency: str,
@@ -1663,6 +1764,7 @@ def build_portfolio_overview(
         asset_currencies,
         reporting_currency=reporting,
         reporting_fx=fx_table,
+        peg_assumption_asset_keys=usdt_peg_asset_keys(instruments),
     )
 
     asset_meta: dict[AssetKey, AssetMeta] = {}
@@ -1793,9 +1895,30 @@ def build_portfolio_overview(
             }
         )
 
+    pending_by_coin, pending_import_rows = _pending_binance_quantities(session)
     position_views: list[dict[str, Any]] = []
+    pending_position_count = 0
     for position in view.positions:
         is_instrument = position.asset.kind == "instrument"
+        instrument = instruments.get(position.asset.id) if is_instrument else None
+        is_crypto = bool(
+            instrument is not None
+            and instrument.asset_type == "crypto"
+            and instrument.exchange == "CRYPTO"
+        )
+        pending_quantity: Decimal | None = None
+        pending_row_count = 0
+        quantity_status = "complete"
+        position_warnings = list(position.warnings)
+        if is_crypto:
+            pending_value = pending_by_coin.get(position.symbol.upper(), (ZERO, 0))
+            pending_quantity = quantize_output(pending_value[0])
+            pending_row_count = pending_value[1]
+            if pending_row_count > 0:
+                quantity_status = "partial"
+                pending_position_count += 1
+                if "pending_import_quantities" not in position_warnings:
+                    position_warnings.insert(0, "pending_import_quantities")
         position_views.append(
             {
                 "asset_kind": position.asset_kind,
@@ -1806,6 +1929,9 @@ def build_portfolio_overview(
                 "detail": position.detail,
                 "currency": position.currency,
                 "quantity": position.quantity,
+                "pending_quantity": pending_quantity,
+                "pending_source_row_count": pending_row_count,
+                "quantity_status": quantity_status,
                 "total_bought_quantity": position.total_bought_quantity,
                 "avg_cost": position.avg_cost,
                 "cost_basis": position.cost_basis,
@@ -1834,7 +1960,7 @@ def build_portfolio_overview(
                 "fx_effect_reporting": position.fx_effect_reporting,
                 "reward_income_reporting": position.reward_income_reporting,
                 "return_pct_reporting": position.return_pct_reporting,
-                "warnings": position.warnings,
+                "warnings": position_warnings,
                 "warning_details": [
                     {
                         "code": detail.code,
@@ -1878,6 +2004,23 @@ def build_portfolio_overview(
         for currency, entry in sorted(cash_balances_map.items())
     ]
 
+    valued_positions_value_reporting = ZERO
+    unvalued_position_count = 0
+    for position in position_views:
+        if position["market_value_reporting"] is None:
+            unvalued_position_count += 1
+        else:
+            valued_positions_value_reporting += position["market_value_reporting"]
+    partial_total_value_reporting = (
+        quantize_output(valued_positions_value_reporting + summary.total_cash_value_reporting)
+        if summary.total_cash_value_reporting is not None
+        else None
+    )
+    total_value_complete = summary.total_value_reporting is not None
+    summary_warnings = list(summary.warnings)
+    if pending_import_rows > 0 and "pending_import_quantities" not in summary_warnings:
+        summary_warnings.append("pending_import_quantities")
+
     return {
         "display_currency": display,
         "reporting_currency": reporting,
@@ -1920,7 +2063,15 @@ def build_portfolio_overview(
             "account_count": summary.account_count,
             "missing_price_count": summary.missing_price_count,
             "missing_fx_count": summary.missing_fx_count,
-            "warnings": summary.warnings,
+            "valued_positions_value_reporting": quantize_output(
+                valued_positions_value_reporting
+            ),
+            "partial_total_value_reporting": partial_total_value_reporting,
+            "unvalued_position_count": unvalued_position_count,
+            "total_value_complete": total_value_complete,
+            "pending_import_source_rows": pending_import_rows,
+            "pending_import_position_count": pending_position_count,
+            "warnings": summary_warnings,
             "warning_details": [
                 {
                     "code": detail.code,

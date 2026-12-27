@@ -137,6 +137,24 @@ export function PortfolioPage({ onOpenInvestor }: PortfolioPageProps = {}) {
             </div>
           ) : null}
 
+          {(overview.summary.pending_import_source_rows ?? 0) > 0 ? (
+            <div
+              role="status"
+              data-testid="portfolio-pending-import-banner"
+              className="rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-3 text-sm text-indigo-950"
+            >
+              <p className="font-medium">Binance kaynak aktarımı tamamlanmadı</p>
+              <p className="mt-1">
+                {overview.summary.pending_import_source_rows} pending kaynak satırı ledger dışında;
+                {(overview.summary.pending_import_position_count ?? 0) > 0
+                  ? ` ${overview.summary.pending_import_position_count} pozisyonun doğrulanmış miktarı nihai kaynak bakiyesi değildir.`
+                  : " doğrulanmış pozisyon miktarları nihai kaynak bakiyesi değildir."}
+                Pending miktarlar maliyet/K-Z hesabına dahil edilmez; ayrı “Pending” sütununda
+                gösterilir.
+              </p>
+            </div>
+          ) : null}
+
           {isEmpty ? (
             <div
               data-testid="portfolio-empty-state"

@@ -1,10 +1,8 @@
 import { useMemo, useState } from "react";
 import type {
-  BinanceDecisionItem,
   BinanceEventDecision,
   BinanceValuationInput,
   ImportPreview,
-  ImportRow,
   PortfolioAccountView,
 } from "../../api/portfolio";
 import { formatPortfolioDateTime } from "./portfolioFormat";
@@ -24,73 +22,10 @@ interface BinanceImportPreviewProps {
   commitError: string | null;
 }
 
-interface SwapPairDraft {
-  inIndex: string;
-  usdValue: string;
-}
-
-interface DecisionDraft {
-  action: string;
-  valuation: string;
-  valuationMethod: string;
-  pairs: Record<string, SwapPairDraft>;
-}
-
-interface RewardValuationDraft {
-  mode: string;
-  price: string;
-}
-
-interface DecisionOption {
-  value: string;
-  label: string;
-}
-
-function actionOptions(decisionCode: string): DecisionOption[] {
-  switch (decisionCode) {
-    case "token_migration_confirmation_required":
-      return [
-        { value: "confirm", label: "Onayla (token migration)" },
-        { value: "skip", label: "Atla" },
-      ];
-    case "transfer_counterparty_decision_required":
-      return [
-        { value: "confirm", label: "Dış transfer olarak onayla" },
-        { value: "skip", label: "Atla" },
-      ];
-    case "convert_valuation_not_1to1":
-      return [
-        { value: "classify_swap", label: "Swap olarak sınıflandır" },
-        { value: "skip", label: "Atla" },
-      ];
-    case "convert_pairing_ambiguous":
-      return [
-        { value: "classify_swaps", label: "Eşleştir (çoklu swap)" },
-        { value: "skip", label: "Atla" },
-      ];
-    default:
-      return [{ value: "skip", label: "Atla" }];
-  }
-}
-
-function decisionKey(item: BinanceDecisionItem, index: number): string {
-  return `${item.event_group_id ?? `row-${item.source_rows.join("-")}`}::${item.decision_code}::${index}`;
-}
-
-function parseDecimalText(value: string): number | undefined {
-  const trimmed = value.trim().replace(",", ".");
-  if (!trimmed) return undefined;
-  const parsed = Number(trimmed);
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-function rowChange(row: ImportRow): number {
-  const parsed = Number((row.change ?? "").replace(",", "."));
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function rowLabel(row: ImportRow): string {
-  return `#${row.source_row_number ?? row.index} ${row.coin ?? row.symbol ?? "?"} ${row.change ?? ""}`;
+function formatCounts(counts: Record<string, number> | undefined): string {
+  return Object.entries(counts ?? {})
+    .map(([key, count]) => `${key}: ${count}`)
+    .join(" · ");
 }
 
 export function BinanceImportPreview({
@@ -104,9 +39,6 @@ export function BinanceImportPreview({
 }: BinanceImportPreviewProps) {
   const data = preview.binance;
   const [page, setPage] = useState(0);
-  const [decisionDrafts, setDecisionDrafts] = useState<Record<string, DecisionDraft>>({});
-  const [rewardDrafts, setRewardDrafts] = useState<Record<string, RewardValuationDraft>>({});
-  const [smallAssetDrafts, setSmallAssetDrafts] = useState<Record<string, string>>({});
   const [confirming, setConfirming] = useState(false);
 
   const rows = preview.rows;
@@ -116,10 +48,6 @@ export function BinanceImportPreview({
     () => rows.slice(safePage * ROW_PAGE_SIZE, (safePage + 1) * ROW_PAGE_SIZE),
     [rows, safePage],
   );
-  const rowsByIndex = useMemo(
-    () => new Map(rows.map((row) => [row.source_row_number ?? row.index, row])),
-    [rows],
-  );
 
   if (!data) {
     return null;
@@ -128,13 +56,8 @@ export function BinanceImportPreview({
   const summary = data.summary;
   const pendingSummary = data.pending_summary ?? {};
   const pendingItems = data.pending_items ?? [];
-  const actionableDecisions = data.decision_items.filter(
-    (item) => item.decision_code !== "reward_valuation_required",
-  );
-  const rewardGroups = data.reward_valuation_groups ?? [];
-  const smallAssetEvents = data.events.filter(
-    (event) => event.kind === "SMALL_ASSET_EXCHANGE" && event.status === "classified",
-  );
+  const autoPending = data.auto_pending_summary ?? {};
+  const openingBalances = data.opening_balances ?? [];
   const accountSelected = Boolean(accountByCurrency[data.account_currency ?? "USD"]);
   const sameFileImported = Boolean(data.overlap?.same_file_imported);
   const hasErrors = (summary.error ?? 0) > 0 || (summary.unsupported ?? 0) > 0;
@@ -142,154 +65,13 @@ export function BinanceImportPreview({
     data.commit_enabled && accountSelected && !isCommitting && !sameFileImported && !hasErrors;
   const blockedReasons = data.commit_blocked_reasons ?? [];
 
-  const updateDecision = (key: string, patch: Partial<DecisionDraft>) => {
-    setDecisionDrafts((prev) => {
-      const current: DecisionDraft = prev[key] ?? {
-        action: "",
-        valuation: "",
-        valuationMethod: "manual_value",
-        pairs: {},
-      };
-      return { ...prev, [key]: { ...current, ...patch } };
-    });
-  };
-
-  const updatePair = (key: string, outIndex: number, patch: Partial<SwapPairDraft>) => {
-    setDecisionDrafts((prev) => {
-      const current: DecisionDraft = prev[key] ?? {
-        action: "",
-        valuation: "",
-        valuationMethod: "manual_value",
-        pairs: {},
-      };
-      const pairKey = String(outIndex);
-      const currentPair = current.pairs[pairKey] ?? { inIndex: "", usdValue: "" };
-      return {
-        ...prev,
-        [key]: {
-          ...current,
-          pairs: { ...current.pairs, [pairKey]: { ...currentPair, ...patch } },
-        },
-      };
-    });
-  };
-
-  const rewardGroupKey = (group: {
-    coin: string | null;
-    date: string;
-    reward_category: string;
-  }) => `${group.coin ?? ""}|${group.date}|${group.reward_category}`;
-
-  const buildPayload = (): {
-    event_decisions: BinanceEventDecision[];
-    valuations: BinanceValuationInput[];
-  } => {
-    const eventDecisions: BinanceEventDecision[] = [];
-    actionableDecisions.forEach((item, index) => {
-      if (!item.event_group_id) return;
-      const draft = decisionDrafts[decisionKey(item, index)];
-      if (!draft?.action) return;
-      const decision: BinanceEventDecision = {
-        event_group_id: item.event_group_id,
-        decision_code: item.decision_code,
-        action: draft.action,
-      };
-      if (draft.action === "classify_swap") {
-        const valuation = parseDecimalText(draft.valuation);
-        if (valuation !== undefined) {
-          decision.valuation = valuation;
-          decision.valuation_method = "manual_value";
-        }
-      }
-      if (draft.action === "classify_reward") {
-        if (draft.valuationMethod === "zero_cost") {
-          decision.valuation = 0;
-          decision.valuation_method = "zero_cost";
-        } else {
-          const valuation = parseDecimalText(draft.valuation);
-          if (valuation !== undefined) {
-            decision.valuation = valuation;
-            decision.valuation_method = "manual_value";
-          }
-        }
-      }
-      if (draft.action === "classify_swaps") {
-        const eventRowIndexes = new Set(item.source_rows);
-        const negativeRows = item.source_rows
-          .map((sourceIndex) => rowsByIndex.get(sourceIndex))
-          .filter(
-            (row): row is ImportRow =>
-              row !== undefined && eventRowIndexes.has(row.index),
-          )
-          .filter((row) => rowChange(row) < 0);
-        const pairs = negativeRows.flatMap((row) => {
-          const pair = draft.pairs[String(row.index)];
-          const usdValue = parseDecimalText(pair?.usdValue ?? "");
-          if (!pair?.inIndex || usdValue === undefined) return [];
-          return [
-            {
-              out_index: row.index,
-              in_index: Number(pair.inIndex),
-              usd_value: usdValue,
-            },
-          ];
-        });
-        if (pairs.length > 0) decision.pairs = pairs;
-      }
-      eventDecisions.push(decision);
-    });
-
-    const valuations: BinanceValuationInput[] = [];
-    for (const group of rewardGroups) {
-      const key = rewardGroupKey(group);
-      const draft = rewardDrafts[key];
-      if (!draft || !group.coin) continue;
-      if (draft.mode === "zero_cost") {
-        valuations.push({
-          coin: group.coin,
-          date: group.date,
-          total_value: 0,
-          valuation_method: "zero_cost",
-        });
-        continue;
-      }
-      const price = parseDecimalText(draft.price);
-      if (price !== undefined) {
-        valuations.push({
-          coin: group.coin,
-          date: group.date,
-          price,
-          valuation_method: "manual_value",
-        });
-      }
-    }
-    for (const event of smallAssetEvents) {
-      const value = parseDecimalText(smallAssetDrafts[event.event_group_id] ?? "");
-      if (value === undefined) continue;
-      valuations.push({
-        event_group_id: event.event_group_id,
-        total_value: value,
-        valuation_method: "manual_value",
-      });
-    }
-    return { event_decisions: eventDecisions, valuations };
-  };
-
   const submit = () => {
-    const payload = buildPayload();
-    void Promise.resolve(onCommit(payload)).finally(() => setConfirming(false));
-  };
-
-  const eventForDecision = (item: BinanceDecisionItem, index: number) => {
-    const draft = decisionDrafts[decisionKey(item, index)];
-    if (draft?.action !== "classify_swaps" || !item.event_group_id) return null;
-    const eventRows = item.source_rows
-      .map((sourceIndex) => rowsByIndex.get(sourceIndex))
-      .filter((row): row is ImportRow => row !== undefined);
-    const negativeRows = eventRows.filter((row) => rowChange(row) < 0);
-    const positiveRows = eventRows.filter((row) => rowChange(row) > 0);
-    if (negativeRows.length === 0 || positiveRows.length === 0) return null;
-    return { negativeRows, positiveRows };
+    void Promise.resolve(
+      onCommit({
+        event_decisions: [],
+        valuations: [],
+      }),
+    ).finally(() => setConfirming(false));
   };
 
   return (
@@ -311,9 +93,6 @@ export function BinanceImportPreview({
           İşlem türü: {summary.operation_count ?? 0} · Coin: {summary.coin_count ?? 0}
         </span>
         <span className="rounded-full bg-amber-100 px-3 py-1 font-medium text-amber-800">
-          Kullanıcı kararı: {summary.needs_user_decision ?? 0}
-        </span>
-        <span className="rounded-full bg-amber-100 px-3 py-1 font-medium text-amber-800">
           Değerleme bekleyen: {summary.needs_valuation ?? summary.reward_valuation_required ?? 0}
         </span>
         <span className="rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
@@ -326,16 +105,32 @@ export function BinanceImportPreview({
           İç hareket (ledger dışı): {summary.internal_no_ledger ?? 0}
         </span>
         <span className="rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
-          Already imported: {summary.already_imported_rows ?? 0}
+          Already imported source-row: {summary.already_imported_source_rows ?? 0}
+        </span>
+        <span className="rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
+          Already imported transaction:{" "}
+          {data.overlap?.already_imported_transactions ??
+            summary.already_imported_transactions ??
+            0}
+        </span>
+        <span className="rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
+          Toplam pending: {summary.pending_rows ?? autoPending.pending_rows ?? 0} satır
         </span>
         <span className="rounded-full bg-indigo-100 px-3 py-1 font-medium text-indigo-800">
-          Pending audit: {pendingSummary.pending_rows ?? summary.pending_rows ?? 0}
+          DI/DS pending audit: {pendingSummary.pending_rows ?? 0} satır
         </span>
         <span className="rounded-full bg-indigo-50 px-3 py-1 font-medium text-indigo-700">
-          Aday çevrim: {pendingSummary.candidate_pending_events ?? 0}
+          DI/DS aday çevrim: {pendingSummary.candidate_pending_events ?? 0} olay
         </span>
         <span className="rounded-full bg-amber-100 px-3 py-1 font-medium text-amber-800">
-          Belirsiz pending: {pendingSummary.unresolved_pending_events ?? 0}
+          DI/DS belirsiz: {pendingSummary.unresolved_pending_events ?? 0} olay
+        </span>
+        <span className="rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
+          Otomatik pending (DI/DS dahil): {autoPending.pending_events ?? 0} olay ·{" "}
+          {autoPending.pending_rows ?? 0} satır
+        </span>
+        <span className="rounded-full bg-emerald-50 px-3 py-1 font-medium text-emerald-700">
+          Aktarılacak: {autoPending.planned_import_events ?? 0} olay
         </span>
         {(summary.error ?? 0) > 0 ? (
           <span className="rounded-full bg-red-100 px-3 py-1 font-medium text-red-800">
@@ -357,25 +152,23 @@ export function BinanceImportPreview({
 
       <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900">
         <p className="font-medium">
-          Aşama 3.2 — pending audit + doğrulanmış Spot/Earn aktarımı
+          Otomatik karar politikası — güvenli kısmi import, pending audit korunur
         </p>
         <p className="mt-1 text-xs">
-          Aynı plan/plan_hash yeniden doğrulanır; işlemler, enstrümanlar, batch, kaynak satır
-          audit ve pending aday eşleşme kayıtları tek transaction içinde yazılır. DI/Dual
-          Savings satırları principal transferi, yield geliri veya opening balance üretmeden
-          pending audit olarak korunur; doğrulanmış diğer hareketlerin importunu engellemez.
-          Eksik karar/değerleme varsa commit reddedilir. Kaynak saat dilimi:{" "}
-          <span className="font-medium">{data.source_timezone_hint}</span>.
-          {data.timezone_applied
-            ? " UTC dönüşümü uygulandı."
-            : " Duvar saati korunuyor; UTC dönüşümü açık kullanıcı onayı gerektirir."}
+          Aynı plan/plan_hash yeniden doğrulanır; doğrulanmış işlemler, gerekli kripto
+          enstrümanları, otomatik açılış bakiyeleri, batch, kaynak satır audit ve pending aday
+          eşleşme kayıtları tek transaction içinde yazılır. Belirsiz/eksik değerli kayıtlar
+          kullanıcıya sorulmadan pending audit&apos;te tutulur; fiyat, sıfır maliyet veya yapay
+          dengeleme üretilmez. Kaynak saat dilimi:{" "}
+          <span className="font-medium">{data.source_timezone_hint}</span>. Kaynak duvar saati
+          korunur; UTC dönüşümü uygulanmaz.
         </p>
         <p className="mt-1 break-all text-xs" data-testid="binance-plan-hash">
           Plan hash: <span className="font-mono">{data.plan_hash ?? preview.plan_hash ?? "—"}</span>
         </p>
         {sameFileImported ? (
           <p className="mt-1 text-xs font-medium text-red-700">
-            Bu dosya hash'i daha önce içe aktarıldı; tekrar aktarım engellendi.
+            Bu dosya hash&apos;i daha önce içe aktarıldı; tekrar aktarım engellendi.
           </p>
         ) : null}
         {(summary.small_asset_exchange_events ?? 0) > 0 ? (
@@ -453,13 +246,69 @@ export function BinanceImportPreview({
         </div>
       </div>
 
+      {openingBalances.length > 0 ? (
+        <div data-testid="binance-opening-balances">
+          <h4 className="text-sm font-semibold text-slate-800">
+            Açılış Bakiyeleri ({openingBalances.length})
+          </h4>
+          <p className="mt-1 text-xs text-slate-500">
+            Sentetik açılış bakiyesi üretilmez. Açılış yalnız doğrulanmış miktar ve kaynakla
+            oluşturulur; doğrulanmamış açılışlar pending audit&apos;te kalır ve maliyet tabanı
+            NULL kabul edilir.
+          </p>
+          <div className="mt-2 max-h-48 overflow-auto rounded-lg border border-slate-200">
+            <table className="min-w-full text-left text-xs">
+              <thead className="sticky top-0 bg-slate-50">
+                <tr>
+                  <th className="px-2 py-1.5">Coin</th>
+                  <th className="px-2 py-1.5">Miktar</th>
+                  <th className="px-2 py-1.5">Durum</th>
+                  <th className="px-2 py-1.5">Neden</th>
+                  <th className="px-2 py-1.5">Tarih</th>
+                </tr>
+              </thead>
+              <tbody>
+                {openingBalances.map((opening) => (
+                  <tr key={opening.coin} className="border-t border-slate-100 align-top">
+                    <td className="px-2 py-1.5 font-medium">{opening.coin}</td>
+                    <td className="px-2 py-1.5">{opening.quantity ?? "—"}</td>
+                    <td className="px-2 py-1.5">{opening.status}</td>
+                    <td className="px-2 py-1.5">{opening.reason}</td>
+                    <td className="whitespace-nowrap px-2 py-1.5">
+                      {opening.executed_at ? formatPortfolioDateTime(opening.executed_at) : "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
+
+      {(autoPending.pending_events ?? 0) > 0 ? (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+          <h4 className="text-sm font-semibold text-amber-950">Otomatik Pending Özeti</h4>
+          <p className="mt-1">
+            Pending olay: {autoPending.pending_events ?? 0} · satır:{" "}
+            {autoPending.pending_rows ?? 0} · planlanan import olayı:{" "}
+            {autoPending.planned_import_events ?? 0}
+          </p>
+          <p className="mt-1">Durumlar: {formatCounts(autoPending.by_status)}</p>
+          <p className="mt-1">Nedenler: {formatCounts(autoPending.by_reason)}</p>
+          <p className="mt-1">Türler: {formatCounts(autoPending.by_kind)}</p>
+          <p className="mt-1">
+            Planlanan import türleri: {formatCounts(autoPending.planned_import_by_kind)}
+          </p>
+        </div>
+      ) : null}
+
       {pendingItems.length > 0 ? (
         <div data-testid="binance-pending-audit">
           <h4 className="text-sm font-semibold text-slate-800">
             Pending Audit — DI / Dual Savings ({pendingItems.length})
           </h4>
           <p className="mt-1 text-xs text-slate-500">
-            Bu satırlar ledger'a yazılmaz; principal transferi, yield geliri veya opening
+            Bu satırlar ledger&apos;a yazılmaz; principal transferi, yield geliri veya opening
             balance üretilmez. Aday eşleşme ve belirsiz gruplar kaynak satırlarıyla birlikte
             denetim için saklanır.
           </p>
@@ -510,6 +359,10 @@ export function BinanceImportPreview({
       {data.reward_summary ? (
         <div>
           <h4 className="text-sm font-semibold text-slate-800">Ödül Geliri Özeti</h4>
+          <p className="mt-1 text-xs text-slate-500">
+            Eksik değerli ödüller kaybolmaz; miktarları kaynak satırlarıyla pending audit&apos;te
+            korunur. Fiyat veya otomatik sıfır maliyet uydurulmaz.
+          </p>
           <div className="mt-2 flex flex-wrap gap-2 text-xs">
             <span className="rounded-full bg-slate-100 px-3 py-1 text-slate-700">
               Toplam ödül olayı: {data.reward_summary.total_events ?? 0}
@@ -525,312 +378,6 @@ export function BinanceImportPreview({
                 {category}: {count}
               </span>
             ))}
-          </div>
-        </div>
-      ) : null}
-
-      {rewardGroups.length > 0 ? (
-        <div>
-          <h4 className="text-sm font-semibold text-slate-800">
-            Ödül Değerleme Grupları ({rewardGroups.length})
-          </h4>
-          <p className="mt-1 text-xs text-slate-500">
-            Doğrulanmış saklı fiyatı olmayan ödüller için coin/tarih bazında birim USD fiyatı
-            girin veya açıkça sıfır maliyet seçin. Otomatik sıfır maliyet kullanılmaz.
-          </p>
-          <div className="mt-2 max-h-64 overflow-auto rounded-lg border border-amber-200">
-            <table className="min-w-full text-left text-xs">
-              <thead className="sticky top-0 bg-amber-50">
-                <tr>
-                  <th className="px-2 py-1.5">Coin</th>
-                  <th className="px-2 py-1.5">Tarih</th>
-                  <th className="px-2 py-1.5">Kategori</th>
-                  <th className="px-2 py-1.5">Adet</th>
-                  <th className="px-2 py-1.5">Toplam miktar</th>
-                  <th className="px-2 py-1.5">Birim USD fiyat</th>
-                  <th className="px-2 py-1.5">Açık sıfır maliyet</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rewardGroups.map((group) => {
-                  const key = rewardGroupKey(group);
-                  const draft = rewardDrafts[key] ?? { mode: "manual_value", price: "" };
-                  return (
-                    <tr key={key} className="border-t border-amber-100 align-top">
-                      <td className="px-2 py-1.5 font-medium">{group.coin ?? "—"}</td>
-                      <td className="px-2 py-1.5">{group.date}</td>
-                      <td className="px-2 py-1.5">{group.reward_category}</td>
-                      <td className="px-2 py-1.5">{group.count}</td>
-                      <td className="px-2 py-1.5">{group.total_quantity}</td>
-                      <td className="px-2 py-1.5">
-                        <input
-                          type="text"
-                          inputMode="decimal"
-                          aria-label={`Ödül ${group.coin ?? ""} ${group.date} birim USD fiyatı`}
-                          value={draft.price}
-                          disabled={draft.mode === "zero_cost"}
-                          onChange={(event) =>
-                            setRewardDrafts((prev) => ({
-                              ...prev,
-                              [key]: { mode: "manual_value", price: event.target.value },
-                            }))
-                          }
-                          className="w-24 rounded border border-slate-200 px-1 py-1 disabled:bg-slate-100"
-                        />
-                      </td>
-                      <td className="px-2 py-1.5">
-                        <input
-                          type="checkbox"
-                          aria-label={`Ödül ${group.coin ?? ""} ${group.date} açık sıfır maliyet`}
-                          checked={draft.mode === "zero_cost"}
-                          onChange={(event) =>
-                            setRewardDrafts((prev) => ({
-                              ...prev,
-                              [key]: {
-                                mode: event.target.checked ? "zero_cost" : "manual_value",
-                                price: event.target.checked ? "" : draft.price,
-                              },
-                            }))
-                          }
-                        />
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      ) : null}
-
-      {smallAssetEvents.length > 0 ? (
-        <div>
-          <h4 className="text-sm font-semibold text-slate-800">
-            Small Assets Exchange (BNB) ({smallAssetEvents.length})
-          </h4>
-          <p className="mt-1 text-xs text-slate-500">
-            USD değeri isteğe bağlıdır. Değer girilmezse kaynak miktar/maliyeti orantısal
-            kaldırılır, K/Z NULL ve BNB maliyeti bilinmeyen (NULL) kalır; asla sıfır maliyet
-            sayılmaz.
-          </p>
-          <div className="mt-2 max-h-64 overflow-auto rounded-lg border border-slate-200">
-            <table className="min-w-full text-left text-xs">
-              <thead className="sticky top-0 bg-slate-50">
-                <tr>
-                  <th className="px-2 py-1.5">Olay</th>
-                  <th className="px-2 py-1.5">Tarih</th>
-                  <th className="px-2 py-1.5">Kaynak</th>
-                  <th className="px-2 py-1.5">BNB</th>
-                  <th className="px-2 py-1.5">Değer durumu</th>
-                  <th className="px-2 py-1.5">USD toplam değer (opsiyonel)</th>
-                </tr>
-              </thead>
-              <tbody>
-                {smallAssetEvents.map((event) => (
-                  <tr key={event.event_group_id} className="border-t border-slate-100 align-top">
-                    <td className="px-2 py-1.5 font-mono text-[10px]">{event.event_group_id}</td>
-                    <td className="whitespace-nowrap px-2 py-1.5">
-                      {formatPortfolioDateTime(event.executed_at)}
-                    </td>
-                    <td className="px-2 py-1.5">
-                      {event.source_coin} {event.source_quantity}
-                    </td>
-                    <td className="px-2 py-1.5">{event.bnb_quantity}</td>
-                    <td className="px-2 py-1.5">
-                      {event.valuation_status ?? "unknown"}
-                      {event.total_value ? ` (${event.total_value})` : ""}
-                    </td>
-                    <td className="px-2 py-1.5">
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        aria-label={`Small Asset ${event.event_group_id} USD toplam değer`}
-                        value={smallAssetDrafts[event.event_group_id] ?? ""}
-                        onChange={(eventChange) =>
-                          setSmallAssetDrafts((prev) => ({
-                            ...prev,
-                            [event.event_group_id]: eventChange.target.value,
-                          }))
-                        }
-                        className="w-24 rounded border border-slate-200 px-1 py-1"
-                      />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      ) : null}
-
-      {actionableDecisions.length > 0 ? (
-        <div>
-          <h4 className="text-sm font-semibold text-slate-800">
-            Kullanıcı Kararı Gerektiren Olaylar ({actionableDecisions.length})
-          </h4>
-          <div className="mt-2 max-h-80 overflow-auto rounded-lg border border-amber-200">
-            <table className="min-w-full text-left text-xs">
-              <thead className="sticky top-0 bg-amber-50">
-                <tr>
-                  <th className="px-2 py-1.5">Karar</th>
-                  <th className="px-2 py-1.5">Tür</th>
-                  <th className="px-2 py-1.5">Satırlar</th>
-                  <th className="px-2 py-1.5">Coin</th>
-                  <th className="px-2 py-1.5">Tarih</th>
-                  <th className="px-2 py-1.5">Açıklama</th>
-                  <th className="px-2 py-1.5">Karar / Değer</th>
-                </tr>
-              </thead>
-              <tbody>
-                {actionableDecisions.map((item, index) => {
-                  const key = decisionKey(item, index);
-                  const draft = decisionDrafts[key] ?? {
-                    action: "",
-                    valuation: "",
-                    valuationMethod: "manual_value",
-                    pairs: {},
-                  };
-                  const options = actionOptions(item.decision_code);
-                  const pairEditor = eventForDecision(item, index);
-                  return (
-                    <tr key={key} className="border-t border-amber-100 align-top">
-                      <td className="px-2 py-1.5 font-medium">{item.decision_code}</td>
-                      <td className="px-2 py-1.5">{item.kind}</td>
-                      <td className="px-2 py-1.5">{item.source_rows.join(", ")}</td>
-                      <td className="px-2 py-1.5">{item.coins.join(", ") || "—"}</td>
-                      <td className="whitespace-nowrap px-2 py-1.5">
-                        {formatPortfolioDateTime(item.executed_at)}
-                      </td>
-                      <td className="px-2 py-1.5">{item.message}</td>
-                      <td className="space-y-1 px-2 py-1.5">
-                        <select
-                          aria-label={`Karar ${item.decision_code} ${item.event_group_id ?? index}`}
-                          value={draft.action}
-                          onChange={(event) =>
-                            updateDecision(key, { action: event.target.value })
-                          }
-                          className="rounded border border-slate-300 bg-white px-1 py-1"
-                        >
-                          <option value="">Seçilmedi</option>
-                          {options.map((option) => (
-                            <option key={option.value} value={option.value}>
-                              {option.label}
-                            </option>
-                          ))}
-                        </select>
-                        {draft.action === "classify_swap" ? (
-                          <label className="block text-[11px] text-slate-600">
-                            USD toplam değer
-                            <input
-                              type="text"
-                              inputMode="decimal"
-                              aria-label={`Swap USD değeri ${item.event_group_id ?? index}`}
-                              value={draft.valuation}
-                              onChange={(event) =>
-                                updateDecision(key, { valuation: event.target.value })
-                              }
-                              className="mt-0.5 block w-24 rounded border border-slate-200 px-1 py-1"
-                            />
-                          </label>
-                        ) : null}
-                        {draft.action === "classify_reward" ? (
-                          <div className="space-y-1">
-                            <label className="block text-[11px] text-slate-600">
-                              USD toplam değer
-                              <input
-                                type="text"
-                                inputMode="decimal"
-                                aria-label={`Dual Savings USD değeri ${item.event_group_id ?? index}`}
-                                value={draft.valuation}
-                                disabled={draft.valuationMethod === "zero_cost"}
-                                onChange={(event) =>
-                                  updateDecision(key, {
-                                    valuation: event.target.value,
-                                    valuationMethod: "manual_value",
-                                  })
-                                }
-                                className="mt-0.5 block w-24 rounded border border-slate-200 px-1 py-1 disabled:bg-slate-100"
-                              />
-                            </label>
-                            <label className="flex items-center gap-1 text-[11px] text-slate-600">
-                              <input
-                                type="checkbox"
-                                aria-label={`Dual Savings açık sıfır maliyet ${item.event_group_id ?? index}`}
-                                checked={draft.valuationMethod === "zero_cost"}
-                                onChange={(event) =>
-                                  updateDecision(key, {
-                                    valuationMethod: event.target.checked
-                                      ? "zero_cost"
-                                      : "manual_value",
-                                  })
-                                }
-                              />
-                              Açık sıfır maliyet
-                            </label>
-                          </div>
-                        ) : null}
-                        {pairEditor ? (
-                          <div className="space-y-1">
-                            {pairEditor.negativeRows.map((outRow) => {
-                              const pairKey = String(outRow.index);
-                              const pair = draft.pairs[pairKey] ?? {
-                                inIndex: "",
-                                usdValue: "",
-                              };
-                              return (
-                                <div key={pairKey} className="flex flex-wrap items-center gap-1">
-                                  <span className="text-[11px] font-medium">
-                                    {rowLabel(outRow)} →
-                                  </span>
-                                  <select
-                                    aria-label={`Convert hedef ${outRow.index}`}
-                                    value={pair.inIndex}
-                                    onChange={(event) =>
-                                      updatePair(key, outRow.index, {
-                                        inIndex: event.target.value,
-                                      })
-                                    }
-                                    className="rounded border border-slate-200 bg-white px-1 py-0.5 text-[11px]"
-                                  >
-                                    <option value="">Hedef seç</option>
-                                    {pairEditor.positiveRows.map((inRow) => (
-                                      <option
-                                        key={inRow.index}
-                                        value={inRow.index}
-                                        disabled={Object.values(draft.pairs).some(
-                                          (existing) =>
-                                            existing.inIndex === String(inRow.index) &&
-                                            existing !== pair,
-                                        )}
-                                      >
-                                        {rowLabel(inRow)}
-                                      </option>
-                                    ))}
-                                  </select>
-                                  <input
-                                    type="text"
-                                    inputMode="decimal"
-                                    aria-label={`Convert USD değeri ${outRow.index}`}
-                                    placeholder="USD"
-                                    value={pair.usdValue}
-                                    onChange={(event) =>
-                                      updatePair(key, outRow.index, {
-                                        usdValue: event.target.value,
-                                      })
-                                    }
-                                    className="w-16 rounded border border-slate-200 px-1 py-0.5 text-[11px]"
-                                  />
-                                </div>
-                              );
-                            })}
-                          </div>
-                        ) : null}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
           </div>
         </div>
       ) : null}
@@ -975,9 +522,9 @@ export function BinanceImportPreview({
         ) : (
           <div className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3">
             <p className="text-sm text-amber-900">
-              Plan doğrulanacak; seçilen kararlar/değerlemelerle işlemler, kripto enstrümanları,
-              batch ve kaynak satır audit kayıtları tek transaction içinde yazılacak. Onaylıyor
-              musunuz?
+              Plan doğrulanacak; doğrulanmış işlemler, otomatik açılış bakiyeleri, kripto
+              enstrümanları, batch, kaynak satır audit ve pending audit kayıtları tek transaction
+              içinde yazılacak. Onaylıyor musunuz?
             </p>
             <button
               type="button"

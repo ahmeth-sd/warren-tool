@@ -236,7 +236,9 @@ def test_all_known_operations_and_event_grouping() -> None:
     assert preview["binance"]["summary"]["unresolved_pending_events"] == 1
 
     buy = next(event for event in events if event["kind"] == "BUY")
-    assert buy["status"] == "classified"
+    assert buy["status"] == "pending_review"
+    assert buy["auto_action"] == "pending"
+    assert buy["pending_status"] == "PENDING_TRADE_INVENTORY"
     assert buy["base_coin"] == "BTC"
     assert buy["settlement_coin"] == "USDT"
     assert buy["fee_coin"] == "BTC"
@@ -245,7 +247,8 @@ def test_all_known_operations_and_event_grouping() -> None:
 
     sells = [event for event in events if event["kind"] == "SELL"]
     assert len(sells) == 2
-    assert all(event["status"] == "classified" for event in sells)
+    assert all(event["status"] == "pending_review" for event in sells)
+    assert all(event["pending_status"] == "PENDING_TRADE_INVENTORY" for event in sells)
     assert all(
         event["pairing"]["method"].startswith("matched_by_price_invariant") for event in sells
     )
@@ -253,7 +256,9 @@ def test_all_known_operations_and_event_grouping() -> None:
 
     small_events = [event for event in events if event["kind"] == "SMALL_ASSET_EXCHANGE"]
     small = small_events[0]
-    assert small["status"] == "classified"
+    assert small["status"] == "pending_review"
+    assert small["auto_action"] == "pending"
+    assert small["pending_status"] == "PENDING_SOURCE_INVENTORY"
     assert small["pairing"]["method"] == "remark_bnb_pair"
     assert small["remark_safe"] == "MYCOIN to BNB"
     assert small["source_coin"] == "MYCOIN"
@@ -261,26 +266,31 @@ def test_all_known_operations_and_event_grouping() -> None:
     assert preview["binance"]["summary"]["swap_events"] == 2
     swaps = [event for event in events if event["kind"] == "SWAP"]
     ambiguous = next(event for event in swaps if event["pairing"]["ambiguous"])
-    assert ambiguous["status"] == "needs_user_decision"
+    assert ambiguous["status"] == "pending_review"
+    assert ambiguous["pending_status"] == "PENDING_CONVERT_PAIRING"
     assert ambiguous["decision_codes"] == ["convert_pairing_ambiguous"]
     assert len(ambiguous["source_rows"]) == 4
     single_convert = next(
         event
         for event in swaps
-        if event["status"] == "needs_user_decision"
+        if event["status"] == "needs_valuation"
         and event["decision_codes"] == ["convert_valuation_not_1to1"]
     )
+    assert single_convert["pending_status"] == "PENDING_CONVERT_VALUATION"
     assert single_convert["pairing"]["ambiguous"] is False
 
     migration = next(event for event in events if event["kind"] == "TOKEN_MIGRATION")
-    assert migration["status"] == "needs_user_decision"
+    assert migration["status"] == "pending_review"
+    assert migration["pending_status"] == "PENDING_TOKEN_MIGRATION_VERIFICATION"
     assert {leg["coin"] for leg in migration["legs"]} == {"OLD", "NEW"}
 
     decision_codes = {item["decision_code"] for item in preview["binance"]["decision_items"]}
     assert decision_codes == {
         "convert_pairing_ambiguous",
         "convert_valuation_not_1to1",
+        "inventory_due_pending_events",
         "reward_valuation_required",
+        "source_inventory_due_pending_events",
         "token_migration_confirmation_required",
         "transfer_counterparty_decision_required",
     }
@@ -300,7 +310,7 @@ def test_all_known_operations_and_event_grouping() -> None:
     # Timezone hint is shown and no conversion is implied.
     assert preview["binance"]["source_timezone_hint"] == "Belirtilmemiş (dosya adı)"
     assert preview["binance"]["timezone_applied"] is False
-    assert preview["binance"]["timezone_confirmation_required"] is True
+    assert preview["binance"]["timezone_confirmation_required"] is False
     assert preview["binance"]["stage1_read_only"] is False
     assert preview["binance"]["commit_enabled"] is True
     assert preview["plan_hash"] == preview["binance"]["plan_hash"]
@@ -513,6 +523,52 @@ def test_binance_commit_requires_matching_file_hash(
 
 # ---------------------------------------------------------------------------
 # Real Binance CSV (local file only; never committed to Git).
+def test_build_plan_is_idempotent_for_same_parsed_object() -> None:
+    content = make_csv(
+        [
+            ["2024-01-01 00:00:00", "Spot", "Transaction Buy", "BTC", "0.01", ""],
+            ["2024-01-01 00:00:00", "Spot", "Transaction Spend", "USDT", "-100", ""],
+        ]
+    )
+    parsed, file_hash = binance_import.parse_binance_csv(content)
+    before = [
+        (
+            row.status,
+            row.ledger_effect,
+            tuple(row.decision_codes),
+            row.event_group_id,
+            row.overlap_status,
+        )
+        for row in parsed.rows
+    ]
+    preview1, plan1 = binance_import.build_binance_plan(
+        parsed,
+        file_name="binance.csv",
+        file_hash=file_hash,
+        context={},
+    )
+    preview2, plan2 = binance_import.build_binance_plan(
+        parsed,
+        file_name="binance.csv",
+        file_hash=file_hash,
+        context={},
+    )
+    after = [
+        (
+            row.status,
+            row.ledger_effect,
+            tuple(row.decision_codes),
+            row.event_group_id,
+            row.overlap_status,
+        )
+        for row in parsed.rows
+    ]
+    assert before == after
+    assert plan1["plan_hash"] == plan2["plan_hash"]
+    assert preview1["summary"] == preview2["summary"]
+    assert preview1["binance"]["opening_balances"] == preview2["binance"]["opening_balances"]
+
+
 # Set BINANCE_REAL_CSV_PATH to the user's exported transaction history.
 # ---------------------------------------------------------------------------
 

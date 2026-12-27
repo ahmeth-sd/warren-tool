@@ -85,6 +85,7 @@ class TransactionCreate(BaseModel):
     fee_quantity: PositiveDecimal | None = None
     total_value: NonNegativeDecimal | None = None
     valuation_method: Annotated[str | None, Field(max_length=20)] = None
+    settlement_conversion_method: Annotated[str | None, Field(max_length=32)] = None
     transfer_group_id: Annotated[str | None, Field(min_length=1, max_length=64)] = None
     note: str | None = None
 
@@ -169,6 +170,8 @@ class TransactionRead(BaseModel):
     fee_quantity: DecimalJSON | None = None
     total_value: DecimalJSON | None = None
     valuation_method: str | None = None
+    settlement_conversion_method: str | None = None
+    fee_audits: list[dict[str, Any]] = Field(default_factory=list)
     transfer_group_id: str | None = None
     note: str | None
     created_at: datetime
@@ -345,6 +348,12 @@ class PortfolioSummaryRead(BaseModel):
     account_count: int
     missing_price_count: int
     missing_fx_count: int
+    valued_positions_value_reporting: DecimalJSON | None = None
+    partial_total_value_reporting: DecimalJSON | None = None
+    unvalued_position_count: int = 0
+    total_value_complete: bool = True
+    pending_import_source_rows: int = 0
+    pending_import_position_count: int = 0
     warnings: list[str] = Field(default_factory=list)
     warning_details: list[WarningDetailRead] = Field(default_factory=list)
 
@@ -384,6 +393,9 @@ class PortfolioPositionRead(BaseModel):
     detail: str | None
     currency: str
     quantity: DecimalJSON
+    pending_quantity: DecimalJSON | None = None
+    pending_source_row_count: int = 0
+    quantity_status: str = "complete"
     total_bought_quantity: DecimalJSON
     avg_cost: DecimalJSON | None
     cost_basis: DecimalJSON | None
@@ -585,6 +597,11 @@ class BinanceEventRead(BaseModel):
     yield_quantity: str | None = None
     raw_signed_net: str | None = None
     overlap_matched_rows: list[int] = Field(default_factory=list)
+    auto_action: str | None = None
+    auto_reason: str | None = None
+    auto_total_value: str | None = None
+    auto_valuation_method: str | None = None
+    external_transfer_source: str | None = None
 
 
 class BinanceDecisionItemRead(BaseModel):
@@ -625,6 +642,8 @@ class BinancePreviewRead(BaseModel):
     overlap: dict[str, Any] = Field(default_factory=dict)
     pending_summary: dict[str, Any] = Field(default_factory=dict)
     pending_items: list[dict[str, Any]] = Field(default_factory=list)
+    auto_pending_summary: dict[str, Any] = Field(default_factory=dict)
+    opening_balances: list[dict[str, Any]] = Field(default_factory=list)
     reward_summary: dict[str, Any] = Field(default_factory=dict)
     reward_valuation_groups: list[dict[str, Any]] = Field(default_factory=list)
     valuation_requirements: list[dict[str, Any]] = Field(default_factory=list)
