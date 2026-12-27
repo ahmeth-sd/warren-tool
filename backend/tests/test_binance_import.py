@@ -220,7 +220,9 @@ def test_all_known_operations_and_event_grouping() -> None:
     kinds = Counter(event["kind"] for event in events)
     assert kinds["BUY"] == 1
     assert kinds["SELL"] == 2
-    assert kinds["SWAP"] == 3  # small assets + 2024 convert + 2026 ambiguous convert
+    assert kinds["SWAP"] == 2  # 2024 convert + 2026 ambiguous convert
+    assert kinds["SMALL_ASSET_EXCHANGE"] == 1
+    assert kinds["REWARD"] == 3
     assert kinds["TOKEN_MIGRATION"] == 1
     assert kinds["ASSET_TRANSFER"] == 1
     assert kinds["INTERNAL_TRANSFER"] == 1
@@ -242,10 +244,15 @@ def test_all_known_operations_and_event_grouping() -> None:
     )
     assert sorted(event["fee_quantity"] for event in sells) == ["0.05", "0.1"]
 
-    swaps = [event for event in events if event["kind"] == "SWAP"]
-    small = next(event for event in swaps if event.get("remark_safe") == "MYCOIN to BNB")
+    small_events = [event for event in events if event["kind"] == "SMALL_ASSET_EXCHANGE"]
+    small = small_events[0]
     assert small["status"] == "classified"
-    assert small["pairing"]["method"] == "remark_pair"
+    assert small["pairing"]["method"] == "remark_bnb_pair"
+    assert small["remark_safe"] == "MYCOIN to BNB"
+    assert small["source_coin"] == "MYCOIN"
+    assert small["valuation_status"] == "unknown"
+    assert preview["binance"]["summary"]["swap_events"] == 2
+    swaps = [event for event in events if event["kind"] == "SWAP"]
     ambiguous = next(event for event in swaps if event["pairing"]["ambiguous"])
     assert ambiguous["status"] == "needs_user_decision"
     assert ambiguous["decision_codes"] == ["convert_pairing_ambiguous"]
@@ -267,6 +274,7 @@ def test_all_known_operations_and_event_grouping() -> None:
         "convert_pairing_ambiguous",
         "convert_valuation_not_1to1",
         "dual_savings_confirmation_required",
+        "reward_valuation_required",
         "token_migration_confirmation_required",
         "transfer_counterparty_decision_required",
     }
@@ -287,8 +295,9 @@ def test_all_known_operations_and_event_grouping() -> None:
     assert preview["binance"]["source_timezone_hint"] == "Belirtilmemiş (dosya adı)"
     assert preview["binance"]["timezone_applied"] is False
     assert preview["binance"]["timezone_confirmation_required"] is True
-    assert preview["binance"]["stage1_read_only"] is True
-    assert preview["binance"]["commit_enabled"] is False
+    assert preview["binance"]["stage1_read_only"] is False
+    assert preview["binance"]["commit_enabled"] is True
+    assert preview["plan_hash"] == preview["binance"]["plan_hash"]
 
 
 def test_malformed_and_unknown_rows_are_kept_not_silently_dropped() -> None:
@@ -311,7 +320,7 @@ def test_malformed_and_unknown_rows_are_kept_not_silently_dropped() -> None:
     assert preview["binance"]["summary"]["total_rows"] == 9
     statuses = Counter(row["status"] for row in preview["rows"])
     assert statuses["error"] == 7
-    assert statuses["classified"] == 1
+    assert statuses["needs_valuation"] == 1
     unsupported = [row for row in preview["rows"] if row["status"] == "unsupported"]
     assert len(unsupported) == 1
     assert unsupported[0]["operation"] == "Mystery Operation"
@@ -376,8 +385,10 @@ def test_binance_preview_api_read_only_no_leak_no_network(
     body = response.json()
     assert body["broker"] == "Binance"
     assert body["format_type"] == "transaction_history"
-    assert body["binance"]["stage1_read_only"] is True
-    assert body["binance"]["commit_enabled"] is False
+    assert body["binance"]["stage1_read_only"] is False
+    assert body["binance"]["commit_enabled"] is True
+    assert body["plan_hash"] == body["binance"]["plan_hash"]
+    assert body["currencies"] == ["USD"]
     assert body["summary"]["total"] == 2
     assert len(body["rows"]) == 2
     assert body["binance"]["source_timezone_hint"] == "UTC+3 (dosya adı)"
@@ -393,7 +404,7 @@ def test_binance_preview_api_read_only_no_leak_no_network(
     assert provider.metadata_requests == []
 
 
-def test_binance_commit_is_disabled_in_stage1(
+def test_binance_commit_requires_matching_file_hash(
     import_context: tuple[TestClient, sessionmaker[Session], FakeProvider],
 ) -> None:
     client, factory, _provider = import_context
@@ -401,6 +412,7 @@ def test_binance_commit_is_disabled_in_stage1(
     content = make_csv([["2024-01-01 00:00:00", "Spot", "Cash Voucher", "USDT", "1", ""]])
     payload = {
         "file_hash": "0" * 64,
+        "plan_hash": "0" * 64,
         "account_by_currency": {},
         "rows": [],
         "allow_duplicate_indexes": [],
@@ -411,7 +423,7 @@ def test_binance_commit_is_disabled_in_stage1(
         data={"payload": json.dumps(payload)},
     )
     assert response.status_code == 422
-    assert "salt okunur" in response.json()["detail"]
+    assert "hash" in response.json()["detail"].lower()
     assert db_snapshot(factory) == before
 
 
@@ -423,13 +435,16 @@ def test_binance_commit_is_disabled_in_stage1(
 REAL_CSV = os.environ.get("BINANCE_REAL_CSV_PATH", "")
 
 
-def _raw_csv_summary(path: Path) -> tuple[int, set[str], set[str], str, list[str]]:
+def _raw_csv_summary(
+    path: Path,
+) -> tuple[int, set[str], Counter[str], set[str], str, list[str]]:
     text_content = path.read_text(encoding="utf-8-sig")
     records = list(csv.reader(text_content.splitlines()))
     header = records[0]
     index = {name: i for i, name in enumerate(header)}
     data_rows = [row for row in records[1:] if len(row) > index["Operation"]]
     operations = {row[index["Operation"]] for row in data_rows}
+    operation_counts = Counter(row[index["Operation"]] for row in data_rows)
     coins = {row[index["Coin"]] for row in data_rows if row[index["Coin"]]}
     user_id = data_rows[0][index["User ID"]] if data_rows else ""
     raw_refs = [
@@ -437,7 +452,7 @@ def _raw_csv_summary(path: Path) -> tuple[int, set[str], set[str], str, list[str
         for row in data_rows
         if row[index["Remark"]].startswith("Ref - ") or row[index["Remark"]].startswith("P_")
     ]
-    return len(data_rows), operations, coins, user_id, raw_refs
+    return len(data_rows), operations, operation_counts, coins, user_id, raw_refs
 
 
 @pytest.mark.skipif(
@@ -450,7 +465,20 @@ def test_real_binance_preview(
     client, factory, provider = import_context
     csv_path = Path(REAL_CSV)
     raw_bytes = csv_path.read_bytes()
-    row_count, operations, coins, user_id, raw_refs = _raw_csv_summary(csv_path)
+    row_count, operations, operation_counts, coins, user_id, raw_refs = _raw_csv_summary(
+        csv_path
+    )
+    expected_unsupported = sum(
+        count
+        for operation, count in operation_counts.items()
+        if operation not in binance_import._OPERATION_SPECS  # noqa: SLF001
+    )
+    expected_rewards = sum(
+        count
+        for operation, count in operation_counts.items()
+        if operation in binance_import._REWARD_CATEGORIES  # noqa: SLF001
+    )
+    expected_small_assets = operation_counts.get("Small Assets Exchange BNB", 0) // 2
     before = db_snapshot(factory)
     response = preview_csv(client, raw_bytes, filename=csv_path.name)
     assert response.status_code == 200, response.text
@@ -461,7 +489,7 @@ def test_real_binance_preview(
     assert body["binance"]["summary"]["operation_count"] == len(operations)
     assert body["binance"]["summary"]["coin_count"] == len(coins)
     assert body["binance"]["summary"]["error"] == 0
-    assert body["binance"]["summary"]["unsupported"] == 0
+    assert body["binance"]["summary"]["unsupported"] == expected_unsupported
     assert sum(body["binance"]["classification_counts"].values()) == row_count
     assert sum(body["binance"]["status_counts"].values()) == row_count
     decision_codes = {item["decision_code"] for item in body["binance"]["decision_items"]}
@@ -471,11 +499,24 @@ def test_real_binance_preview(
         "token_migration_confirmation_required",
         "dual_savings_confirmation_required",
         "transfer_counterparty_decision_required",
+        "reward_valuation_required",
     } <= decision_codes
     assert body["binance"]["source_timezone_hint"] == "UTC+3 (dosya adı)"
     assert body["binance"]["timezone_applied"] is False
-    assert body["binance"]["stage1_read_only"] is True
-    assert body["binance"]["commit_enabled"] is False
+    assert body["binance"]["stage1_read_only"] is False
+    assert body["binance"]["commit_enabled"] is True
+    assert body["plan_hash"] == body["binance"]["plan_hash"]
+    assert body["binance"]["summary"]["small_asset_exchange_events"] == expected_small_assets
+    assert body["binance"]["summary"]["small_asset_unknown_value"] == expected_small_assets
+    assert body["binance"]["summary"]["reward_events"] == expected_rewards
+    assert body["binance"]["summary"]["reward_valuation_required"] == expected_rewards
+    assert (
+        body["binance"]["classification_counts"].get("UNCERTAIN_REWARD", 0)
+        == operation_counts.get("Dual Savings Settlement", 0)
+    )
+    assert body["binance"]["overlap"]["same_file_imported"] is False
+    if expected_unsupported:
+        assert body["binance"]["commit_blocked_reasons"]
     response_text = response.text
     if user_id:
         assert user_id not in response_text

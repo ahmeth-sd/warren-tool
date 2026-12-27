@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 from sqlalchemy.orm import Session
 
-from app.services import binance_import, broker_import
+from app.services import binance_commit, binance_import, broker_import
 
 
 class ImportAdapter(Protocol):
@@ -30,6 +30,7 @@ class ImportAdapter(Protocol):
         parsed: Any,
         *,
         file_name: str,
+        file_hash: str | None = None,
     ) -> dict[str, Any]: ...
 
     def ensure_committable(self) -> None: ...
@@ -55,7 +56,7 @@ class ParsedImport:
 
 class BinanceImportAdapter:
     broker = "BINANCE"
-    commit_enabled = False
+    commit_enabled = True
 
     def detect(self, data: bytes) -> bool:
         return binance_import.is_binance_csv(data)
@@ -69,15 +70,18 @@ class BinanceImportAdapter:
         parsed: Any,
         *,
         file_name: str,
+        file_hash: str | None = None,
     ) -> dict[str, Any]:
-        del session
-        return binance_import.build_binance_preview(parsed, file_name=file_name)
+        effective_hash = file_hash or getattr(parsed, "file_hash", "") or ""
+        return binance_commit.build_preview(
+            session,
+            parsed,
+            file_hash=effective_hash,
+            file_name=file_name,
+        )
 
     def ensure_committable(self) -> None:
-        raise binance_import.BinanceImportError(
-            "Binance CSV içe aktarma Aşama 1'de salt okunur önizleme ile sınırlıdır; "
-            "commit henüz desteklenmiyor."
-        )
+        return None
 
     def commit(
         self,
@@ -89,9 +93,14 @@ class BinanceImportAdapter:
         file_name: str,
         file_size: int,
     ) -> dict[str, Any]:
-        del session, parsed, file_hash, body, file_name, file_size
-        self.ensure_committable()
-        raise AssertionError("unreachable")
+        return binance_commit.commit_import(
+            session,
+            parsed,
+            file_hash=file_hash,
+            body=dict(body),
+            file_name=file_name,
+            file_size=file_size,
+        )
 
 
 class IBKRImportAdapter:
@@ -113,8 +122,9 @@ class IBKRImportAdapter:
         parsed: Any,
         *,
         file_name: str,
+        file_hash: str | None = None,
     ) -> dict[str, Any]:
-        del file_name
+        del file_name, file_hash
         return broker_import.build_preview(session, parsed)
 
     def ensure_committable(self) -> None:

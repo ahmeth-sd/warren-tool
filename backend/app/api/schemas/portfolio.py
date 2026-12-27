@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from datetime import date as DateType
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
 
@@ -479,6 +480,8 @@ class ImportRowRead(BaseModel):
     remark_safe: str | None = None
     identity_strength: str | None = None
     duplicate_kind: str | None = None
+    reward_category: str | None = None
+    overlap_status: str | None = None
 
 
 class BinanceOperationCountRead(BaseModel):
@@ -545,6 +548,33 @@ class BinanceEventRead(BaseModel):
     remark_safe: str | None = None
     valuation_note: str | None = None
     identity_strength: str | None = None
+    overlap_status: str | None = None
+    valuation_status: str | None = None
+    valuation_required: bool | None = None
+    valuation_optional: bool | None = None
+    total_value: str | None = None
+    valuation_method: str | None = None
+    verified_price: str | None = None
+    verified_price_available: bool | None = None
+    source_coin: str | None = None
+    source_quantity: str | None = None
+    bnb_quantity: str | None = None
+    source_row_index: int | None = None
+    bnb_row_index: int | None = None
+    reward_category: str | None = None
+    reward_coin: str | None = None
+    reward_quantity: str | None = None
+    operation: str | None = None
+    row_index: int | None = None
+    coin: str | None = None
+    quantity: str | None = None
+    direction: str | None = None
+    out_coin: str | None = None
+    out_quantity: str | None = None
+    in_coin: str | None = None
+    in_quantity: str | None = None
+    out_row_index: int | None = None
+    in_row_index: int | None = None
 
 
 class BinanceDecisionItemRead(BaseModel):
@@ -578,7 +608,15 @@ class BinancePreviewRead(BaseModel):
     timezone_note: str
     stage1_read_only: bool
     commit_enabled: bool
-    summary: dict[str, int]
+    plan_version: str | None = None
+    plan_hash: str | None = None
+    account_currency: str | None = None
+    commit_blocked_reasons: list[str] = Field(default_factory=list)
+    overlap: dict[str, Any] = Field(default_factory=dict)
+    reward_summary: dict[str, Any] = Field(default_factory=dict)
+    reward_valuation_groups: list[dict[str, Any]] = Field(default_factory=list)
+    valuation_requirements: list[dict[str, Any]] = Field(default_factory=list)
+    summary: dict[str, Any]
     classification_counts: dict[str, int]
     status_counts: dict[str, int]
     operation_counts: list[BinanceOperationCountRead]
@@ -603,6 +641,8 @@ class ImportPreviewResponse(BaseModel):
     file_hash: str
     file_name: str
     file_size: int
+    plan_hash: str | None = None
+    commit_blocked_reasons: list[str] = Field(default_factory=list)
     summary: dict[str, int]
     currencies: list[str]
     rows: list[ImportRowRead]
@@ -627,11 +667,39 @@ class ImportRowDecision(BaseModel):
     transaction_type: Annotated[str | None, Field(max_length=20)] = None
 
 
+class BinanceSwapPairDecision(BaseModel):
+    out_index: int
+    in_index: int
+    usd_value: NonNegativeDecimal
+
+
+class BinanceEventDecision(BaseModel):
+    event_group_id: Annotated[str, Field(min_length=1, max_length=64)]
+    decision_code: Annotated[str, Field(min_length=1, max_length=64)]
+    action: Annotated[str, Field(min_length=1, max_length=32)]
+    valuation: NonNegativeDecimal | None = None
+    valuation_method: Annotated[str | None, Field(max_length=20)] = None
+    pairs: list[BinanceSwapPairDecision] = Field(default_factory=list)
+
+
+class BinanceValuationInput(BaseModel):
+    source_index: Annotated[int | None, Field(ge=0)] = None
+    event_group_id: Annotated[str | None, Field(max_length=64)] = None
+    coin: Annotated[str | None, Field(max_length=32)] = None
+    date: DateType | None = None
+    price: NonNegativeDecimal | None = None
+    total_value: NonNegativeDecimal | None = None
+    valuation_method: Annotated[str | None, Field(max_length=20)] = None
+
+
 class ImportCommitPayload(BaseModel):
     file_hash: Annotated[str, Field(min_length=64, max_length=64)]
     account_by_currency: dict[str, int]
     rows: list[ImportRowDecision] = Field(default_factory=list)
     allow_duplicate_indexes: list[int] = Field(default_factory=list)
+    plan_hash: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    event_decisions: list[BinanceEventDecision] = Field(default_factory=list)
+    valuations: list[BinanceValuationInput] = Field(default_factory=list)
 
 
 class ImportCommitResponse(BaseModel):
@@ -640,3 +708,9 @@ class ImportCommitResponse(BaseModel):
     created_ids: list[int]
     by_type: dict[str, int]
     overview: PortfolioOverviewResponse
+    plan_hash: str | None = None
+    batch_id: int | None = None
+    imported_source_rows: int | None = None
+    already_imported_count: int | None = None
+    skipped_rows: int | None = None
+    audit_row_count: int | None = None

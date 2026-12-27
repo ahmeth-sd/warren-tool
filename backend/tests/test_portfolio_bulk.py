@@ -22,7 +22,6 @@ from app.db.models import (
 )
 from app.services import import_adapters, import_audit, portfolio_bulk
 from app.services import portfolio as portfolio_service
-from app.services.binance_import import BinanceImportError
 from app.services.broker_import import BrokerImportError
 from app.services.portfolio import (
     PortfolioConflictError,
@@ -437,9 +436,8 @@ def test_adapter_registry_detects_binance_and_rejects_unknown_provider() -> None
     parsed = import_adapters.parse_import(binance)
     assert parsed.adapter is import_adapters.BINANCE_ADAPTER
     assert parsed.adapter.broker == "BINANCE"
-    assert parsed.adapter.commit_enabled is False
-    with pytest.raises(BinanceImportError, match="salt okunur"):
-        parsed.adapter.ensure_committable()
+    assert parsed.adapter.commit_enabled is True
+    assert parsed.adapter.ensure_committable() is None
 
     with pytest.raises(BrokerImportError, match="formatı tanınmadı"):
         import_adapters.parse_import(b"col1,col2\nvalue1,value2\n")

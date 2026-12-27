@@ -29,6 +29,9 @@ class BulkTransactionCandidate:
     source_index: int
     payload: TransactionInput
     allow_duplicate: bool = False
+    # Additional source rows (e.g. both legs of Small Asset Exchange, trade
+    # fee/spend/revenue rows) linked to the same created transaction.
+    related_source_indexes: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +125,8 @@ def commit_import_plan(session: Session, plan: BulkImportPlan) -> BulkImportResu
     created_by_index: dict[int, int] = {}
     for candidate, transaction in zip(ordered_candidates, transactions, strict=True):
         created_by_index.setdefault(candidate.source_index, transaction.id)
+        for related_index in candidate.related_source_indexes:
+            created_by_index[related_index] = transaction.id
 
     batch = import_audit.create_import_batch(
         session,

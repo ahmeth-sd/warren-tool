@@ -704,7 +704,12 @@ async def preview_broker_import(
     try:
         name, data = await _read_upload(file)
         parsed_import = import_adapters.parse_import(data)
-        preview = parsed_import.adapter.build_preview(db, parsed_import.parsed, file_name=name)
+        preview = parsed_import.adapter.build_preview(
+            db,
+            parsed_import.parsed,
+            file_name=name,
+            file_hash=parsed_import.file_hash,
+        )
     except PortfolioError as exc:
         db.rollback()
         _raise_http(exc)
@@ -776,4 +781,10 @@ async def commit_broker_import(
         created_ids=result["created_ids"],
         by_type=result["by_type"],
         overview=PortfolioOverviewResponse(**result["overview"]),
+        plan_hash=result.get("plan_hash"),
+        batch_id=result.get("batch_id"),
+        imported_source_rows=result.get("imported_source_rows"),
+        already_imported_count=result.get("already_imported_count"),
+        skipped_rows=result.get("skipped_rows"),
+        audit_row_count=result.get("audit_row_count"),
     )
