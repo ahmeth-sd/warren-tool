@@ -58,11 +58,6 @@ function actionOptions(decisionCode: string): DecisionOption[] {
         { value: "confirm", label: "Dış transfer olarak onayla" },
         { value: "skip", label: "Atla" },
       ];
-    case "dual_savings_confirmation_required":
-      return [
-        { value: "classify_reward", label: "Ödül olarak sınıflandır" },
-        { value: "skip", label: "Atla" },
-      ];
     case "convert_valuation_not_1to1":
       return [
         { value: "classify_swap", label: "Swap olarak sınıflandır" },
@@ -131,6 +126,8 @@ export function BinanceImportPreview({
   }
 
   const summary = data.summary;
+  const pendingSummary = data.pending_summary ?? {};
+  const pendingItems = data.pending_items ?? [];
   const actionableDecisions = data.decision_items.filter(
     (item) => item.decision_code !== "reward_valuation_required",
   );
@@ -331,6 +328,15 @@ export function BinanceImportPreview({
         <span className="rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
           Already imported: {summary.already_imported_rows ?? 0}
         </span>
+        <span className="rounded-full bg-indigo-100 px-3 py-1 font-medium text-indigo-800">
+          Pending audit: {pendingSummary.pending_rows ?? summary.pending_rows ?? 0}
+        </span>
+        <span className="rounded-full bg-indigo-50 px-3 py-1 font-medium text-indigo-700">
+          Aday çevrim: {pendingSummary.candidate_pending_events ?? 0}
+        </span>
+        <span className="rounded-full bg-amber-100 px-3 py-1 font-medium text-amber-800">
+          Belirsiz pending: {pendingSummary.unresolved_pending_events ?? 0}
+        </span>
         {(summary.error ?? 0) > 0 ? (
           <span className="rounded-full bg-red-100 px-3 py-1 font-medium text-red-800">
             Hata: {summary.error}
@@ -350,11 +356,15 @@ export function BinanceImportPreview({
       </div>
 
       <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900">
-        <p className="font-medium">Aşama 3 — plan doğrulaması ve atomik Binance aktarımı</p>
+        <p className="font-medium">
+          Aşama 3.2 — pending audit + doğrulanmış Spot/Earn aktarımı
+        </p>
         <p className="mt-1 text-xs">
-          Aynı plan/plan_hash yeniden doğrulanır; işlemler, enstrümanlar, batch ve kaynak satır
-          audit kayıtları tek transaction içinde yazılır. Eksik karar/değerleme varsa commit
-          reddedilir. Kaynak saat dilimi:{" "}
+          Aynı plan/plan_hash yeniden doğrulanır; işlemler, enstrümanlar, batch, kaynak satır
+          audit ve pending aday eşleşme kayıtları tek transaction içinde yazılır. DI/Dual
+          Savings satırları principal transferi, yield geliri veya opening balance üretmeden
+          pending audit olarak korunur; doğrulanmış diğer hareketlerin importunu engellemez.
+          Eksik karar/değerleme varsa commit reddedilir. Kaynak saat dilimi:{" "}
           <span className="font-medium">{data.source_timezone_hint}</span>.
           {data.timezone_applied
             ? " UTC dönüşümü uygulandı."
@@ -442,6 +452,60 @@ export function BinanceImportPreview({
           ))}
         </div>
       </div>
+
+      {pendingItems.length > 0 ? (
+        <div data-testid="binance-pending-audit">
+          <h4 className="text-sm font-semibold text-slate-800">
+            Pending Audit — DI / Dual Savings ({pendingItems.length})
+          </h4>
+          <p className="mt-1 text-xs text-slate-500">
+            Bu satırlar ledger'a yazılmaz; principal transferi, yield geliri veya opening
+            balance üretilmez. Aday eşleşme ve belirsiz gruplar kaynak satırlarıyla birlikte
+            denetim için saklanır.
+          </p>
+          <div className="mt-2 max-h-72 overflow-auto rounded-lg border border-indigo-200">
+            <table className="min-w-full text-left text-xs">
+              <thead className="sticky top-0 bg-indigo-50">
+                <tr>
+                  <th className="px-2 py-1.5">Durum</th>
+                  <th className="px-2 py-1.5">Overlap</th>
+                  <th className="px-2 py-1.5">Tür</th>
+                  <th className="px-2 py-1.5">Coin</th>
+                  <th className="px-2 py-1.5">Satırlar</th>
+                  <th className="px-2 py-1.5">Hesap (ham)</th>
+                  <th className="px-2 py-1.5">Anapara</th>
+                  <th className="px-2 py-1.5">Settlement</th>
+                  <th className="px-2 py-1.5">Yield</th>
+                  <th className="px-2 py-1.5">CSV signed net</th>
+                  <th className="px-2 py-1.5">Not</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pendingItems.map((item) => (
+                  <tr key={item.event_group_id} className="border-t border-indigo-100 align-top">
+                    <td className="px-2 py-1.5 font-medium">{item.pending_status}</td>
+                    <td className="px-2 py-1.5">
+                      {item.overlap_status ?? "new"}
+                      {item.overlap_matched_rows && item.overlap_matched_rows.length > 0
+                        ? ` (${item.overlap_matched_rows.join(", ")})`
+                        : ""}
+                    </td>
+                    <td className="px-2 py-1.5">{item.pending_kind ?? item.kind}</td>
+                    <td className="px-2 py-1.5 font-medium">{item.coin ?? "—"}</td>
+                    <td className="px-2 py-1.5">{item.source_rows.join(", ")}</td>
+                    <td className="px-2 py-1.5">{item.account ?? "—"}</td>
+                    <td className="px-2 py-1.5">{item.principal_quantity ?? "—"}</td>
+                    <td className="px-2 py-1.5">{item.settlement_quantity ?? "—"}</td>
+                    <td className="px-2 py-1.5">{item.yield_quantity ?? "—"}</td>
+                    <td className="px-2 py-1.5">{item.raw_signed_net ?? "—"}</td>
+                    <td className="max-w-[260px] px-2 py-1.5 text-slate-600">{item.note}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
 
       {data.reward_summary ? (
         <div>

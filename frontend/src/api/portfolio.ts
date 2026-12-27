@@ -592,6 +592,8 @@ export interface BinanceCoinReconciliation {
   first_negative_at: string | null;
   first_raw_negative_at: string | null;
   note: string;
+  pending_row_count?: number;
+  pending_net_quantity?: string;
 }
 
 export interface BinanceLeg {
@@ -652,6 +654,36 @@ export interface BinanceEvent {
   in_quantity?: string | null;
   out_row_index?: number | null;
   in_row_index?: number | null;
+  pending_status?: string | null;
+  pending_kind?: string | null;
+  candidate_key?: string | null;
+  principal_quantity?: string | null;
+  yield_quantity?: string | null;
+  raw_signed_net?: string | null;
+  overlap_matched_rows?: number[];
+}
+
+export interface BinancePendingItem {
+  event_group_id: string;
+  candidate_key: string;
+  kind: string;
+  pending_kind?: string | null;
+  pending_status: string;
+  coin: string | null;
+  executed_at?: string | null;
+  executed_at_end?: string | null;
+  account?: string | null;
+  source_rows: number[];
+  principal_quantity?: string | null;
+  settlement_quantity?: string | null;
+  yield_quantity?: string | null;
+  raw_signed_net?: string | null;
+  amount_invariant_checked?: boolean;
+  amount_invariant_matches?: boolean;
+  overlap_status?: string | null;
+  overlap_matched_rows?: number[];
+  note: string;
+  ledger_effect: string;
 }
 
 export interface BinanceRewardValuationGroup {
@@ -718,6 +750,20 @@ export interface BinancePreview {
     already_imported_events?: number;
     partial_overlap_events?: number;
   };
+  pending_summary?: {
+    pending_rows?: number;
+    candidate_pending_rows?: number;
+    unresolved_pending_rows?: number;
+    candidate_pending_events?: number;
+    unresolved_pending_events?: number;
+    already_pending_events?: number;
+    partial_pending_events?: number;
+    new_pending_events?: number;
+    candidate_status?: string;
+    unresolved_status?: string;
+    ledger_effect?: string;
+  };
+  pending_items?: BinancePendingItem[];
   reward_summary?: {
     total_events?: number;
     by_category?: Record<string, number>;
@@ -820,9 +866,13 @@ export interface ImportCommitResult {
   overview: PortfolioOverview;
   plan_hash?: string | null;
   batch_id?: number | null;
+  batch_status?: string | null;
   imported_source_rows?: number | null;
   already_imported_count?: number | null;
   skipped_rows?: number | null;
+  pending_count?: number | null;
+  pending_source_rows?: number | null;
+  candidate_matches_count?: number | null;
   audit_row_count?: number | null;
 }
 

@@ -209,6 +209,37 @@ const binancePreviewData: ImportPreview = {
       already_imported_events: 0,
       partial_overlap_events: 0,
     },
+    pending_summary: {
+      pending_rows: 3,
+      candidate_pending_rows: 3,
+      unresolved_pending_rows: 0,
+      candidate_pending_events: 1,
+      unresolved_pending_events: 0,
+      candidate_status: "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION",
+      unresolved_status: "UNRESOLVED_DECISION",
+      ledger_effect: "PENDING_REVIEW",
+    },
+    pending_items: [
+      {
+        event_group_id: "evt-pending-1",
+        candidate_key: "d".repeat(64),
+        kind: "candidate_cycle",
+        pending_kind: "candidate_cycle",
+        pending_status: "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION",
+        coin: "BNB",
+        executed_at: "2023-01-20T12:33:22",
+        account: "Earn / Spot",
+        source_rows: [1, 2, 3],
+        principal_quantity: "0.001",
+        settlement_quantity: "0.0010057",
+        yield_quantity: "0.0000057",
+        raw_signed_net: "0",
+        amount_invariant_checked: true,
+        amount_invariant_matches: true,
+        note: "Aday eşleşme; ledger kaydı üretilmedi.",
+        ledger_effect: "PENDING_REVIEW",
+      },
+    ],
     reward_summary: {
       total_events: 1,
       by_category: { cash_voucher: 1 },
@@ -409,9 +440,14 @@ describe("ImportPanel", () => {
     );
     expect(screen.getByText(/Broker: Binance/)).toBeInTheDocument();
     expect(screen.getByText(/Toplam satır: 2/)).toBeInTheDocument();
-    expect(screen.getByText(/Aşama 3 — plan doğrulaması/)).toBeInTheDocument();
+    expect(screen.getByText(/Aşama 3\.2 — pending audit/)).toBeInTheDocument();
     expect(screen.getByTestId("binance-plan-hash")).toHaveTextContent("c".repeat(64));
     expect(screen.getByText(/UTC\+3 \(dosya adı\)/)).toBeInTheDocument();
+    expect(screen.getByTestId("binance-pending-audit")).toBeInTheDocument();
+    expect(screen.getByText(/Pending Audit — DI \/ Dual Savings \(1\)/)).toBeInTheDocument();
+    expect(
+      screen.getAllByText("CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION").length,
+    ).toBeGreaterThan(0);
     expect(screen.getByText(/Kullanıcı Kararı Gerektiren Olaylar/)).toBeInTheDocument();
     expect(screen.getAllByText(/convert_pairing_ambiguous/).length).toBeGreaterThan(0);
     expect(screen.getByText(/Kaynak Satırlar \(2\)/)).toBeInTheDocument();

@@ -185,7 +185,8 @@ export function ImportPanel({ accounts, instruments }: ImportPanelProps) {
     setResultMessage(
       `Binance aktarımı tamamlandı: ${result.created_count} işlem oluşturuldu, ` +
         `${result.audit_row_count ?? 0} kaynak satır audit edildi ` +
-        `(${result.already_imported_count ?? 0} zaten içe aktarılmış).`,
+        `(${result.already_imported_count ?? 0} zaten içe aktarılmış, ` +
+        `${result.pending_count ?? 0} pending audit).`,
     );
   };
 
