@@ -5,6 +5,8 @@ import {
   portfolioErrorMessage,
   useCommitBrokerImport,
   usePreviewBrokerImport,
+  type BinanceEventDecision,
+  type BinanceValuationInput,
   type ImportPreview,
   type ImportRow,
   type ImportRowDecision,
@@ -159,6 +161,34 @@ export function ImportPanel({ accounts, instruments }: ImportPanelProps) {
     setConfirming(false);
   };
 
+  const commitBinance = async (payload: {
+    event_decisions: BinanceEventDecision[];
+    valuations: BinanceValuationInput[];
+  }) => {
+    if (!file || !preview || !preview.binance) return;
+    const accountMap: Record<string, number> = {};
+    for (const [currency, accountId] of Object.entries(accountByCurrency)) {
+      if (accountId) accountMap[currency] = Number(accountId);
+    }
+    const result = await commitMutation.mutateAsync({
+      file,
+      payload: {
+        file_hash: preview.file_hash,
+        plan_hash: preview.binance.plan_hash ?? preview.plan_hash ?? undefined,
+        account_by_currency: accountMap,
+        rows: [],
+        allow_duplicate_indexes: [],
+        event_decisions: payload.event_decisions,
+        valuations: payload.valuations,
+      },
+    });
+    setResultMessage(
+      `Binance aktarımı tamamlandı: ${result.created_count} işlem oluşturuldu, ` +
+        `${result.audit_row_count ?? 0} kaynak satır audit edildi ` +
+        `(${result.already_imported_count ?? 0} zaten içe aktarılmış).`,
+    );
+  };
+
   const summary = preview?.summary;
 
   return (
@@ -170,8 +200,9 @@ export function ImportPanel({ accounts, instruments }: ImportPanelProps) {
       <p className="mt-1 text-sm text-slate-600">
         Interactive Brokers (IBKR) Activity Statement / Flex Query veya Binance Transaction
         History CSV dosyanızı yükleyin. Kaynak formatı otomatik tanınır. Dosya yalnızca bu
-        bilgisayardaki backend'de incelenir, kalıcı olarak saklanmaz. IBKR aktarımı açık onay
-        gerektirir; Binance Aşama 1 önizlemesi salt okunurdur ve hiçbir işlem yazmaz.
+        bilgisayardaki backend'de incelenir, kalıcı olarak saklanmaz. IBKR ve Binance
+        aktarımları açık onay gerektirir; Binance Aşama 3 planı eksik karar/değerleme veya
+        çakışma varsa commit'i reddeder.
       </p>
 
       <div className="mt-4 flex flex-wrap items-center gap-3">
@@ -206,7 +237,20 @@ export function ImportPanel({ accounts, instruments }: ImportPanelProps) {
 
       {preview && summary ? (
         preview.binance ? (
-          <BinanceImportPreview key={preview.file_hash} preview={preview} />
+          <BinanceImportPreview
+            key={preview.file_hash}
+            preview={preview}
+            accounts={accounts}
+            accountByCurrency={accountByCurrency}
+            onAccountChange={(currency, value) =>
+              setAccountByCurrency((prev) => ({ ...prev, [currency]: value }))
+            }
+            onCommit={commitBinance}
+            isCommitting={commitMutation.isPending}
+            commitError={
+              commitMutation.isError ? portfolioErrorMessage(commitMutation.error) : null
+            }
+          />
         ) : (
         <div className="mt-5 space-y-4" data-testid="import-preview">
           <div className="flex flex-wrap gap-2 text-xs">

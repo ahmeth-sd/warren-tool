@@ -562,6 +562,8 @@ export interface ImportRow {
   remark_safe?: string | null;
   identity_strength?: string | null;
   duplicate_kind?: string | null;
+  reward_category?: string | null;
+  overlap_status?: string | null;
 }
 
 export interface BinanceOperationCount {
@@ -623,6 +625,55 @@ export interface BinanceEvent {
   remark_safe?: string | null;
   valuation_note?: string | null;
   identity_strength?: string | null;
+  overlap_status?: string | null;
+  valuation_status?: string | null;
+  valuation_required?: boolean | null;
+  valuation_optional?: boolean | null;
+  total_value?: string | null;
+  valuation_method?: string | null;
+  verified_price?: string | null;
+  verified_price_available?: boolean | null;
+  source_coin?: string | null;
+  source_quantity?: string | null;
+  bnb_quantity?: string | null;
+  source_row_index?: number | null;
+  bnb_row_index?: number | null;
+  reward_category?: string | null;
+  reward_coin?: string | null;
+  reward_quantity?: string | null;
+  operation?: string | null;
+  row_index?: number | null;
+  coin?: string | null;
+  quantity?: string | null;
+  direction?: string | null;
+  out_coin?: string | null;
+  out_quantity?: string | null;
+  in_coin?: string | null;
+  in_quantity?: string | null;
+  out_row_index?: number | null;
+  in_row_index?: number | null;
+}
+
+export interface BinanceRewardValuationGroup {
+  coin: string | null;
+  date: string;
+  reward_category: string;
+  operations: string[];
+  source_indexes: number[];
+  count: number;
+  total_quantity: string;
+}
+
+export interface BinanceValuationRequirement {
+  event_group_id: string;
+  source_rows: number[];
+  kind: string;
+  coin: string | null;
+  date: string | null;
+  quantity: string | null;
+  operation: string | null;
+  reward_category: string | null;
+  message: string;
 }
 
 export interface BinanceDecisionItem {
@@ -656,6 +707,25 @@ export interface BinancePreview {
   timezone_note: string;
   stage1_read_only: boolean;
   commit_enabled: boolean;
+  plan_version?: string | null;
+  plan_hash?: string | null;
+  account_currency?: string | null;
+  commit_blocked_reasons?: string[];
+  overlap?: {
+    same_file_imported?: boolean;
+    previous_candidate_keys?: number;
+    exact_overlap_rows?: number;
+    already_imported_events?: number;
+    partial_overlap_events?: number;
+  };
+  reward_summary?: {
+    total_events?: number;
+    by_category?: Record<string, number>;
+    valuation_required?: number;
+    verified_price_events?: number;
+  };
+  reward_valuation_groups?: BinanceRewardValuationGroup[];
+  valuation_requirements?: BinanceValuationRequirement[];
   summary: Record<string, number>;
   classification_counts: Record<string, number>;
   status_counts: Record<string, number>;
@@ -681,6 +751,8 @@ export interface ImportPreview {
   file_hash: string;
   file_name: string;
   file_size: number;
+  plan_hash?: string | null;
+  commit_blocked_reasons?: string[];
   summary: Record<string, number>;
   currencies: string[];
   rows: ImportRow[];
@@ -705,11 +777,39 @@ export interface ImportRowDecision {
   transaction_type?: string;
 }
 
+export interface BinanceSwapPairDecision {
+  out_index: number;
+  in_index: number;
+  usd_value: number;
+}
+
+export interface BinanceEventDecision {
+  event_group_id: string;
+  decision_code: string;
+  action: string;
+  valuation?: number;
+  valuation_method?: string;
+  pairs?: BinanceSwapPairDecision[];
+}
+
+export interface BinanceValuationInput {
+  source_index?: number;
+  event_group_id?: string;
+  coin?: string;
+  date?: string;
+  price?: number;
+  total_value?: number;
+  valuation_method?: string;
+}
+
 export interface ImportCommitPayload {
   file_hash: string;
   account_by_currency: Record<string, number>;
   rows: ImportRowDecision[];
   allow_duplicate_indexes: number[];
+  plan_hash?: string;
+  event_decisions?: BinanceEventDecision[];
+  valuations?: BinanceValuationInput[];
 }
 
 export interface ImportCommitResult {
@@ -718,6 +818,12 @@ export interface ImportCommitResult {
   created_ids: number[];
   by_type: Record<string, number>;
   overview: PortfolioOverview;
+  plan_hash?: string | null;
+  batch_id?: number | null;
+  imported_source_rows?: number | null;
+  already_imported_count?: number | null;
+  skipped_rows?: number | null;
+  audit_row_count?: number | null;
 }
 
 async function postFormData<T>(path: string, form: FormData): Promise<T> {

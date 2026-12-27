@@ -95,6 +95,8 @@ const binancePreviewData: ImportPreview = {
   file_hash: "b".repeat(64),
   file_name: "Binance-Transaction-History-202612222004(UTC+3)-part1-of1.csv",
   file_size: 100,
+  plan_hash: "c".repeat(64),
+  commit_blocked_reasons: ["1 kullanıcı kararı gerektiren öğe var."],
   summary: {
     total: 2,
     swap: 1,
@@ -106,7 +108,7 @@ const binancePreviewData: ImportPreview = {
     unsupported: 0,
     duplicate_possible: 0,
   },
-  currencies: [],
+  currencies: ["USD"],
   rows: [
     {
       index: 1,
@@ -194,8 +196,37 @@ const binancePreviewData: ImportPreview = {
     timezone_applied: false,
     timezone_confirmation_required: true,
     timezone_note: "Duvar saati korunuyor.",
-    stage1_read_only: true,
-    commit_enabled: false,
+    stage1_read_only: false,
+    commit_enabled: true,
+    plan_version: "binance-plan-v1",
+    plan_hash: "c".repeat(64),
+    account_currency: "USD",
+    commit_blocked_reasons: ["1 kullanıcı kararı gerektiren öğe var."],
+    overlap: {
+      same_file_imported: false,
+      previous_candidate_keys: 0,
+      exact_overlap_rows: 0,
+      already_imported_events: 0,
+      partial_overlap_events: 0,
+    },
+    reward_summary: {
+      total_events: 1,
+      by_category: { cash_voucher: 1 },
+      valuation_required: 1,
+      verified_price_events: 0,
+    },
+    reward_valuation_groups: [
+      {
+        coin: "USDT",
+        date: "2024-01-01",
+        reward_category: "cash_voucher",
+        operations: ["Cash Voucher"],
+        source_indexes: [1],
+        count: 1,
+        total_quantity: "1",
+      },
+    ],
+    valuation_requirements: [],
     summary: {
       total_rows: 2,
       operation_count: 2,
@@ -341,11 +372,27 @@ describe("ImportPanel", () => {
     expect(body.get("payload")).toContain("a".repeat(64));
   });
 
-  it("auto-detects a Binance preview as read-only without commit controls", async () => {
+  it("shows Binance Stage 3 preview and commits with explicit decision payload", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       void init;
-      if (String(input).includes("/import/preview")) {
+      const url = String(input);
+      if (url.includes("/import/preview")) {
         return jsonResponse(binancePreviewData);
+      }
+      if (url.includes("/import/commit")) {
+        return jsonResponse({
+          file_hash: "b".repeat(64),
+          created_count: 0,
+          created_ids: [],
+          by_type: {},
+          overview: makeOverview(),
+          plan_hash: "c".repeat(64),
+          batch_id: 5,
+          imported_source_rows: 0,
+          already_imported_count: 0,
+          skipped_rows: 2,
+          audit_row_count: 2,
+        });
       }
       return jsonResponse({}, 404);
     });
@@ -362,12 +409,50 @@ describe("ImportPanel", () => {
     );
     expect(screen.getByText(/Broker: Binance/)).toBeInTheDocument();
     expect(screen.getByText(/Toplam satır: 2/)).toBeInTheDocument();
-    expect(screen.getByText(/Salt okunur önizleme/)).toBeInTheDocument();
+    expect(screen.getByText(/Aşama 3 — plan doğrulaması/)).toBeInTheDocument();
+    expect(screen.getByTestId("binance-plan-hash")).toHaveTextContent("c".repeat(64));
     expect(screen.getByText(/UTC\+3 \(dosya adı\)/)).toBeInTheDocument();
     expect(screen.getByText(/Kullanıcı Kararı Gerektiren Olaylar/)).toBeInTheDocument();
     expect(screen.getAllByText(/convert_pairing_ambiguous/).length).toBeGreaterThan(0);
     expect(screen.getByText(/Kaynak Satırlar \(2\)/)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Seçili .* Aktar/ })).not.toBeInTheDocument();
     expect(screen.queryByTestId("import-preview")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("USD hedef hesabı")).toHaveValue("3");
+    expect(
+      screen.getByLabelText("Ödül USDT 2024-01-01 birim USD fiyatı"),
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Karar convert_pairing_ambiguous evt-swap-1"), {
+      target: { value: "skip" },
+    });
+    fireEvent.change(screen.getByLabelText("Ödül USDT 2024-01-01 birim USD fiyatı"), {
+      target: { value: "1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Binance Aktarımını Onayla..." }));
+    expect(screen.getByText(/Plan doğrulanacak/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Evet, Aktar" }));
+    await waitFor(() => expect(screen.getByTestId("import-result")).toBeInTheDocument());
+    const commitCall = fetchMock.mock.calls.find((call) =>
+      String(call[0]).includes("/import/commit"),
+    );
+    const body = (commitCall?.[1] as RequestInit)?.body as FormData;
+    const payload = JSON.parse(String(body.get("payload"))) as Record<string, unknown>;
+    expect(payload.file_hash).toBe("b".repeat(64));
+    expect(payload.plan_hash).toBe("c".repeat(64));
+    expect(payload.account_by_currency).toEqual({ USD: 3 });
+    expect(payload.event_decisions).toEqual([
+      {
+        event_group_id: "evt-swap-1",
+        decision_code: "convert_pairing_ambiguous",
+        action: "skip",
+      },
+    ]);
+    expect(payload.valuations).toEqual([
+      {
+        coin: "USDT",
+        date: "2024-01-01",
+        price: 1,
+        valuation_method: "manual_value",
+      },
+    ]);
   });
 });
