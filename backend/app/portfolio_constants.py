@@ -23,6 +23,7 @@ TRANSACTION_TYPES: Final[tuple[str, ...]] = (
     "TRANSFER",
     "OPENING_BALANCE",
     "SWAP",
+    "SMALL_ASSET_EXCHANGE",
     "REWARD",
     "ASSET_TRANSFER_IN",
     "ASSET_TRANSFER_OUT",
@@ -41,6 +42,7 @@ ASSET_REQUIRED_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset(
         "SELL",
         "OPENING_BALANCE",
         "SWAP",
+        "SMALL_ASSET_EXCHANGE",
         "REWARD",
         "ASSET_TRANSFER_IN",
         "ASSET_TRANSFER_OUT",
@@ -50,12 +52,20 @@ ASSET_REQUIRED_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset(
         "TOKEN_MIGRATION_OUT",
     }
 )
-DUAL_ASSET_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset({"BUY", "SELL", "SWAP"})
+DUAL_ASSET_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset(
+    {"BUY", "SELL", "SWAP", "SMALL_ASSET_EXCHANGE"}
+)
 FEE_ASSET_TRANSACTION_TYPES: Final[frozenset[str]] = frozenset({"BUY", "SELL", "SWAP"})
 REWARD_VALUATION_METHODS: Final[tuple[str, ...]] = (
     "verified_price",
     "manual_value",
     "zero_cost",
+)
+# Small Asset Exchange valuation is optional: when known it is a positive USD
+# value verified manually or from a verified price; unknown stays NULL (never 0).
+SMALL_ASSET_VALUATION_METHODS: Final[tuple[str, ...]] = (
+    "verified_price",
+    "manual_value",
 )
 # Internal account-to-account asset transfer pair.
 ASSET_TRANSFER_TYPES: Final[frozenset[str]] = frozenset({"ASSET_TRANSFER_IN", "ASSET_TRANSFER_OUT"})
@@ -87,6 +97,7 @@ OPERATION_LABELS_TR: Final[dict[str, str]] = {
     "TRANSFER": "Hesaplar Arası Transfer",
     "OPENING_BALANCE": "Açılış Bakiyesi",
     "SWAP": "Takas (Swap)",
+    "SMALL_ASSET_EXCHANGE": "Küçük Varlık Takası (BNB)",
     "REWARD": "Ödül Geliri",
     "ASSET_TRANSFER_IN": "Varlık Transferi (Giriş)",
     "ASSET_TRANSFER_OUT": "Varlık Transferi (Çıkış)",

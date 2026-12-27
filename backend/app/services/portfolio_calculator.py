@@ -33,6 +33,7 @@ from app.portfolio_constants import (
     PAIRED_TRANSFER_TYPES,
     PORTFOLIO_STALE_AFTER_DAYS,
     REWARD_VALUATION_METHODS,
+    SMALL_ASSET_VALUATION_METHODS,
     SUPPORTED_CURRENCIES,
     TRANSACTION_TYPES,
     TRANSFER_SEMANTIC_TYPES,
@@ -902,10 +903,17 @@ def calculate_ledger(
                     tx.secondary_quantity is None,
                     "İkincil varlık referansı olmadan ikincil miktar girilemez.",
                 )
+            if tx_type == "SMALL_ASSET_EXCHANGE":
+                _require(
+                    tx.secondary_instrument_id is not None
+                    or tx.secondary_manual_asset_id is not None,
+                    "Küçük varlık takası ikincil (BNB) varlık gerektirir.",
+                )
         else:
             _require(
                 secondary_refs == (None, None, None),
-                "İkincil varlık alanları yalnız BUY/SELL/SWAP işlemlerinde kullanılabilir.",
+                "İkincil varlık alanları yalnız BUY/SELL/SWAP/SMALL_ASSET_EXCHANGE "
+                "işlemlerinde kullanılabilir.",
             )
 
         fee_refs = (tx.fee_instrument_id, tx.fee_manual_asset_id, tx.fee_quantity)
@@ -993,17 +1001,34 @@ def calculate_ledger(
                 "Toplam değer/değerleme yöntemi transfer ve token migration işlemlerinde "
                 "kullanılamaz.",
             )
+        elif tx_type == "SMALL_ASSET_EXCHANGE":
+            _require(tx.fee == ZERO, "Küçük varlık takasında ücret alanı 0 olmalıdır.")
+            if tx.total_value is None:
+                _require(
+                    tx.valuation_method is None,
+                    "Değeri bilinmeyen küçük varlık takasında değerleme yöntemi boş olmalıdır.",
+                )
+            else:
+                _require(
+                    tx.total_value > ZERO,
+                    "Değeri bilinen küçük varlık takasında toplam değer pozitif olmalıdır.",
+                )
+                _require(
+                    tx.valuation_method in SMALL_ASSET_VALUATION_METHODS,
+                    "Küçük varlık takası için geçerli değerleme yöntemi gereklidir.",
+                )
         else:
             _require(
                 tx.total_value is None and tx.valuation_method is None,
-                "Toplam değer/değerleme yöntemi yalnız OPENING_BALANCE, REWARD ve "
-                "EXTERNAL_TRANSFER_IN içindir.",
+                "Toplam değer/değerleme yöntemi yalnız OPENING_BALANCE, REWARD, "
+                "SMALL_ASSET_EXCHANGE ve EXTERNAL_TRANSFER_IN içindir.",
             )
 
-        if tx_type in TRANSFER_SEMANTIC_TYPES:
+        if tx_type in TRANSFER_SEMANTIC_TYPES or tx_type == "SMALL_ASSET_EXCHANGE":
             _require(
                 tx.unit_price == ONE,
-                "Transfer ve token migration işlemlerinde birim fiyat 1 olmalıdır.",
+                "Transfer, token migration ve küçük varlık takası işlemlerinde birim fiyat "
+                "1 olmalıdır.",
             )
 
         if tx_type in PAIRED_TRANSFER_TYPES:
@@ -1183,6 +1208,73 @@ def calculate_ledger(
         state.fees_account += fee_account
         account.transaction_count += 1
 
+    def _handle_small_asset_exchange(
+        tx: LedgerTransaction,
+        account: AccountState,
+        state: AssetAccountState,
+        asset_key: AssetKey,
+    ) -> None:
+        secondary_key = _secondary_asset_key(tx)
+        _require(
+            secondary_key is not None,
+            "Küçük varlık takası ikincil (BNB) varlık gerektirir.",
+        )
+        assert secondary_key is not None
+        _require(secondary_key != asset_key, "İkincil varlık birincil varlıkla aynı olamaz.")
+        _require(tx.fee == ZERO, "Küçük varlık takasında ücret alanı 0 olmalıdır.")
+        assert tx.secondary_quantity is not None
+        secondary_qty = tx.secondary_quantity
+        secondary_resolved = _resolve_extra_state(
+            tx.secondary_instrument_id,
+            tx.secondary_manual_asset_id,
+            tx,
+            account,
+            label="İkincil varlık",
+        )
+        assert secondary_resolved is not None
+        _, secondary_state = secondary_resolved
+
+        if tx.total_value is None:
+            # Unknown exchange value: remove source quantity and known WAC
+            # proportionally without fabricating proceeds, then acquire BNB at
+            # unknown cost. Realized P&L becomes unknown and must never be shown
+            # as zero.
+            _remove_cost_basis(tx, account, state, tx.quantity)
+            state.realized_pnl_asset = None
+            state.realized_pnl_account = None
+            state.realized_price_effect_account = None
+            state.realized_fx_effect_account = None
+            state.realized_pnl_reporting = None
+            state.realized_price_effect_reporting = None
+            state.realized_fx_effect_reporting = None
+            _acquire_state(tx, account, secondary_state, secondary_qty, None, tx.fx_rate)
+            account.transaction_count += 1
+            return
+
+        # Known verified/manual USD value: proceeds realize source P&L against
+        # source WAC (unknown source WAC yields NULL P&L) and become the BNB
+        # acquisition cost.
+        proceeds = tx.total_value
+        _dispose_state(tx, account, state, tx.quantity, proceeds)
+        secondary_reporting_rate: Decimal | None | object = _MISSING
+        if reporting is not None:
+            secondary_reporting_rate = _rate_asset_to_reporting(
+                tx,
+                secondary_state.asset_currency,
+                account.currency,
+                state=secondary_state,
+            )
+        _acquire_state(
+            tx,
+            account,
+            secondary_state,
+            secondary_qty,
+            proceeds,
+            tx.fx_rate,
+            reporting_rate=secondary_reporting_rate,
+        )
+        account.transaction_count += 1
+
     for account in accounts.values():
         result.accounts[account.id] = AccountState(account_id=account.id, currency=account.currency)
 
@@ -1315,6 +1407,11 @@ def calculate_ledger(
         if tx_type in ("BUY", "SELL", "SWAP"):
             assert state is not None and asset_key is not None
             _handle_enhanced_trade(tx, account, state, asset_key, tx_type=tx_type)
+            continue
+
+        if tx_type == "SMALL_ASSET_EXCHANGE":
+            assert state is not None and asset_key is not None
+            _handle_small_asset_exchange(tx, account, state, asset_key)
             continue
 
         if tx_type in PAIRED_TRANSFER_TYPES:

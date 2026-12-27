@@ -30,6 +30,7 @@ from app.portfolio_constants import (
     DECIMAL_SCALE,
     FX_SCALE,
     REWARD_VALUATION_METHODS,
+    SMALL_ASSET_VALUATION_METHODS,
     SUPPORTED_CURRENCIES,
     TRANSACTION_TYPES,
 )
@@ -45,18 +46,21 @@ def _sql_in(column: str, values: tuple[str, ...]) -> str:
 
 _TRANSACTION_TYPE_SQL = _sql_in("transaction_type", TRANSACTION_TYPES)
 _ACCOUNT_ASSET_TYPES_SQL = (
-    "('BUY', 'SELL', 'DIVIDEND', 'OPENING_BALANCE', 'SWAP', 'REWARD', "
+    "('BUY', 'SELL', 'DIVIDEND', 'OPENING_BALANCE', 'SWAP', 'SMALL_ASSET_EXCHANGE', 'REWARD', "
     "'ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT', "
     "'EXTERNAL_TRANSFER_IN', 'EXTERNAL_TRANSFER_OUT', "
     "'TOKEN_MIGRATION_IN', 'TOKEN_MIGRATION_OUT')"
 )
 _ASSET_REQUIRED_TYPES_SQL = (
-    "('BUY', 'SELL', 'OPENING_BALANCE', 'SWAP', 'REWARD', "
+    "('BUY', 'SELL', 'OPENING_BALANCE', 'SWAP', 'SMALL_ASSET_EXCHANGE', 'REWARD', "
     "'ASSET_TRANSFER_IN', 'ASSET_TRANSFER_OUT', "
     "'EXTERNAL_TRANSFER_IN', 'EXTERNAL_TRANSFER_OUT', "
     "'TOKEN_MIGRATION_IN', 'TOKEN_MIGRATION_OUT')"
 )
 _REWARD_METHODS_SQL = "(" + ", ".join(f"'{value}'" for value in REWARD_VALUATION_METHODS) + ")"
+_SMALL_ASSET_METHODS_SQL = (
+    "(" + ", ".join(f"'{value}'" for value in SMALL_ASSET_VALUATION_METHODS) + ")"
+)
 
 
 class PortfolioAccount(Base):
@@ -141,7 +145,7 @@ class PortfolioTransaction(Base):
             name="secondary_asset_consistency",
         ),
         CheckConstraint(
-            "transaction_type IN ('BUY', 'SELL', 'SWAP') "
+            "transaction_type IN ('BUY', 'SELL', 'SWAP', 'SMALL_ASSET_EXCHANGE') "
             "OR (secondary_instrument_id IS NULL AND secondary_manual_asset_id IS NULL "
             "AND secondary_quantity IS NULL)",
             name="secondary_only_for_dual_asset_types",
@@ -150,6 +154,15 @@ class PortfolioTransaction(Base):
             "transaction_type != 'SWAP' "
             "OR secondary_instrument_id IS NOT NULL OR secondary_manual_asset_id IS NOT NULL",
             name="swap_requires_secondary_asset",
+        ),
+        CheckConstraint(
+            "transaction_type != 'SMALL_ASSET_EXCHANGE' "
+            "OR secondary_instrument_id IS NOT NULL OR secondary_manual_asset_id IS NOT NULL",
+            name="small_asset_exchange_requires_secondary_asset",
+        ),
+        CheckConstraint(
+            "transaction_type != 'SMALL_ASSET_EXCHANGE' OR unit_price = 100000000",
+            name="small_asset_exchange_unit_price_one",
         ),
         CheckConstraint(
             "NOT (secondary_instrument_id IS NOT NULL "
@@ -187,7 +200,7 @@ class PortfolioTransaction(Base):
         ),
         CheckConstraint(
             "total_value IS NULL OR transaction_type IN "
-            "('OPENING_BALANCE', 'REWARD', 'EXTERNAL_TRANSFER_IN')",
+            "('OPENING_BALANCE', 'REWARD', 'EXTERNAL_TRANSFER_IN', 'SMALL_ASSET_EXCHANGE')",
             name="total_value_only_for_valuation_types",
         ),
         CheckConstraint(
@@ -200,10 +213,19 @@ class PortfolioTransaction(Base):
             "AND (valuation_method IS NULL OR valuation_method = 'cost_basis')) "
             "OR (transaction_type = 'EXTERNAL_TRANSFER_IN' "
             "AND (valuation_method IS NULL OR valuation_method = 'cost_basis')) "
+            f"OR (transaction_type = 'SMALL_ASSET_EXCHANGE' "
+            f"AND (valuation_method IS NULL OR valuation_method IN {_SMALL_ASSET_METHODS_SQL})) "
             "OR (transaction_type NOT IN "
-            "('OPENING_BALANCE', 'REWARD', 'EXTERNAL_TRANSFER_IN') "
+            "('OPENING_BALANCE', 'REWARD', 'EXTERNAL_TRANSFER_IN', 'SMALL_ASSET_EXCHANGE') "
             "AND valuation_method IS NULL)",
             name="valuation_method_consistency",
+        ),
+        CheckConstraint(
+            "transaction_type != 'SMALL_ASSET_EXCHANGE' "
+            "OR (total_value IS NULL AND valuation_method IS NULL) "
+            "OR (total_value IS NOT NULL AND total_value > 0 "
+            "AND COALESCE(valuation_method, '') IN ('verified_price', 'manual_value'))",
+            name="small_asset_exchange_valuation_consistency",
         ),
         CheckConstraint(
             "transaction_type != 'OPENING_BALANCE' "
@@ -361,7 +383,10 @@ class ImportSourceRow(Base):
     __tablename__ = "import_source_rows"
     __table_args__ = (
         CheckConstraint("source_index >= 0", name="source_index_non_negative"),
-        CheckConstraint("action IN ('imported', 'skipped', 'error', 'unsupported')", name="action"),
+        CheckConstraint(
+            "action IN ('imported', 'already_imported', 'skipped', 'error', 'unsupported')",
+            name="action",
+        ),
         UniqueConstraint("batch_id", "source_index", name="uq_import_source_rows_batch_index"),
         Index("ix_import_source_rows_batch_index", "batch_id", "source_index"),
         Index("ix_import_source_rows_transaction_id", "transaction_id"),

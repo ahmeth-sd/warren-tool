@@ -3084,3 +3084,237 @@ def test_token_migration_rejects_same_account_mismatch_fee_and_total_value() -> 
             ],
             {OLD_TOKEN: "USD", NEW_TOKEN: "USD"},
         )
+
+
+# ---------------------------------------------------------------------------
+# M10 Stage 3: Small Asset Exchange accounting
+# ---------------------------------------------------------------------------
+
+
+def test_small_asset_exchange_known_value_realizes_pnl_and_sets_bnb_cost() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=5,
+                total_value="100",
+                valuation_method="cost_basis",
+            ),
+            crypto_tx(
+                2,
+                "SMALL_ASSET_EXCHANGE",
+                2,
+                "4",
+                "1",
+                instrument_id=5,
+                secondary_instrument_id=4,
+                secondary_quantity="0.5",
+                total_value="50",
+                valuation_method="manual_value",
+            ),
+        ],
+        CRYPTO_USD,
+    )
+    source = ledger.asset_states[(OLD_TOKEN, 1)]
+    bnb = ledger.asset_states[(BNB, 1)]
+    assert source.quantity == D("6")
+    assert source.cost_basis_asset == D("60")
+    assert source.realized_pnl_asset == D("10")
+    assert source.realized_pnl_account == D("10")
+    assert source.fees_asset == ZERO
+    assert bnb.quantity == D("0.5")
+    assert bnb.cost_basis_asset == D("50")
+    assert bnb.avg_cost_asset == D("100")
+    assert bnb.realized_pnl_asset == ZERO
+    assert ledger.accounts[1].cash_balance == ZERO
+    assert ledger.accounts[1].fees_total == ZERO
+
+
+def test_small_asset_exchange_unknown_value_removes_wac_and_nulls_realized_pnl() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "TRY")),
+        [
+            crypto_tx(
+                1,
+                "OPENING_BALANCE",
+                1,
+                "10",
+                instrument_id=5,
+                total_value="100",
+                valuation_method="cost_basis",
+                fx_rate="10",
+            ),
+            # Prior known realized P&L must become NULL after unknown-value event.
+            crypto_tx(2, "SELL", 1, "1", "20", instrument_id=5, fx_rate="10", hour=11),
+            crypto_tx(
+                3,
+                "SMALL_ASSET_EXCHANGE",
+                2,
+                "4",
+                "1",
+                instrument_id=5,
+                secondary_instrument_id=4,
+                secondary_quantity="0.5",
+                fx_rate="10",
+            ),
+        ],
+        CRYPTO_USD,
+        reporting_currency="TRY",
+        reporting_fx=FxTable({("USD", "TRY"): D("10")}),
+    )
+    source = ledger.asset_states[(OLD_TOKEN, 1)]
+    bnb = ledger.asset_states[(BNB, 1)]
+    assert source.quantity == D("5")
+    assert source.cost_basis_asset == D("50")
+    assert source.avg_cost_asset == D("10")
+    assert source.realized_pnl_asset is None
+    assert source.realized_pnl_account is None
+    assert source.realized_price_effect_account is None
+    assert source.realized_fx_effect_account is None
+    assert source.realized_pnl_reporting is None
+    assert source.realized_price_effect_reporting is None
+    assert source.realized_fx_effect_reporting is None
+    assert bnb.quantity == D("0.5")
+    assert bnb.cost_basis_asset is None
+    assert bnb.avg_cost_asset is None
+    assert bnb.cost_basis_reporting is None
+
+
+def test_small_asset_exchange_known_value_with_unknown_source_cost_nulls_pnl() -> None:
+    ledger = calculate_ledger(
+        accounts((1, "USD")),
+        [
+            crypto_tx(1, "OPENING_BALANCE", 1, "10", instrument_id=5),
+            crypto_tx(
+                2,
+                "SMALL_ASSET_EXCHANGE",
+                2,
+                "4",
+                "1",
+                instrument_id=5,
+                secondary_instrument_id=4,
+                secondary_quantity="0.5",
+                total_value="50",
+                valuation_method="verified_price",
+            ),
+        ],
+        CRYPTO_USD,
+    )
+    source = ledger.asset_states[(OLD_TOKEN, 1)]
+    bnb = ledger.asset_states[(BNB, 1)]
+    assert source.quantity == D("6")
+    assert source.cost_basis_asset is None
+    assert source.realized_pnl_asset is None
+    assert bnb.quantity == D("0.5")
+    assert bnb.cost_basis_asset == D("50")
+    assert bnb.avg_cost_asset == D("100")
+
+
+def test_small_asset_exchange_validation_rules() -> None:
+    base = [
+        crypto_tx(
+            1,
+            "OPENING_BALANCE",
+            1,
+            "10",
+            instrument_id=5,
+            total_value="100",
+            valuation_method="cost_basis",
+        )
+    ]
+    with pytest.raises(InvalidLedgerEntryError, match="ikincil"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                *base,
+                crypto_tx(
+                    2,
+                    "SMALL_ASSET_EXCHANGE",
+                    2,
+                    "1",
+                    "1",
+                    instrument_id=5,
+                ),
+            ],
+            CRYPTO_USD,
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="birim fiyat 1"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                *base,
+                crypto_tx(
+                    2,
+                    "SMALL_ASSET_EXCHANGE",
+                    2,
+                    "1",
+                    "2",
+                    instrument_id=5,
+                    secondary_instrument_id=4,
+                    secondary_quantity="0.1",
+                ),
+            ],
+            CRYPTO_USD,
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="ücret alan"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                *base,
+                crypto_tx(
+                    2,
+                    "SMALL_ASSET_EXCHANGE",
+                    2,
+                    "1",
+                    "1",
+                    fee="1",
+                    instrument_id=5,
+                    secondary_instrument_id=4,
+                    secondary_quantity="0.1",
+                ),
+            ],
+            CRYPTO_USD,
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="değerleme yöntemi"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                *base,
+                crypto_tx(
+                    2,
+                    "SMALL_ASSET_EXCHANGE",
+                    2,
+                    "1",
+                    "1",
+                    instrument_id=5,
+                    secondary_instrument_id=4,
+                    secondary_quantity="0.1",
+                    total_value="10",
+                ),
+            ],
+            CRYPTO_USD,
+        )
+    with pytest.raises(InvalidLedgerEntryError, match="toplam değer pozitif"):
+        calculate_ledger(
+            accounts((1, "USD")),
+            [
+                *base,
+                crypto_tx(
+                    2,
+                    "SMALL_ASSET_EXCHANGE",
+                    2,
+                    "1",
+                    "1",
+                    instrument_id=5,
+                    secondary_instrument_id=4,
+                    secondary_quantity="0.1",
+                    total_value="0",
+                    valuation_method="zero_cost",
+                ),
+            ],
+            CRYPTO_USD,
+        )

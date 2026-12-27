@@ -1019,7 +1019,8 @@ def _validate_transaction_payload(
     if tx_type not in DUAL_ASSET_TRANSACTION_TYPES:
         if secondary_given:
             raise PortfolioValidationError(
-                "İkincil varlık alanları yalnız BUY/SELL/SWAP işlemlerinde kullanılabilir."
+                "İkincil varlık alanları yalnız BUY/SELL/SWAP/SMALL_ASSET_EXCHANGE "
+                "işlemlerinde kullanılabilir."
             )
         secondary_currency: str | None = None
     else:
@@ -1036,6 +1037,10 @@ def _validate_transaction_payload(
             if tx_type == "SWAP":
                 raise PortfolioValidationError(
                     "Takas birincil ve ikincil varlık birlikte gerektirir."
+                )
+            if tx_type == "SMALL_ASSET_EXCHANGE":
+                raise PortfolioValidationError(
+                    "Küçük varlık takası birincil ve ikincil (BNB) varlık birlikte gerektirir."
                 )
         else:
             if secondary_quantity is None or secondary_quantity <= ZERO:
@@ -1154,10 +1159,29 @@ def _validate_transaction_payload(
                 "Toplam değer/değerleme yöntemi transfer ve token migration işlemlerinde "
                 "kullanılamaz."
             )
+    elif tx_type == "SMALL_ASSET_EXCHANGE":
+        if fee != ZERO:
+            raise PortfolioValidationError("Küçük varlık takasında ücret alanı 0 olmalıdır.")
+        if total_value is None:
+            if valuation_method is not None:
+                raise PortfolioValidationError(
+                    "Değeri bilinmeyen küçük varlık takasında değerleme yöntemi belirtilemez."
+                )
+        else:
+            if total_value <= ZERO:
+                raise PortfolioValidationError(
+                    "Değeri bilinen küçük varlık takasında toplam değer pozitif olmalıdır."
+                )
+            _check_scale(total_value, DECIMAL_SCALE, "Toplam değer")
+            if valuation_method not in ("verified_price", "manual_value"):
+                raise PortfolioValidationError(
+                    "Küçük varlık takası için verified_price veya manual_value değerlemesi "
+                    "gereklidir."
+                )
     elif total_value is not None or valuation_method is not None:
         raise PortfolioValidationError(
-            "Toplam değer/değerleme yöntemi yalnız OPENING_BALANCE, REWARD ve "
-            "EXTERNAL_TRANSFER_IN içindir."
+            "Toplam değer/değerleme yöntemi yalnız OPENING_BALANCE, REWARD, "
+            "SMALL_ASSET_EXCHANGE ve EXTERNAL_TRANSFER_IN içindir."
         )
 
     transfer_group_id = payload.transfer_group_id
@@ -1180,12 +1204,15 @@ def _validate_transaction_payload(
         raise PortfolioValidationError(
             "Transfer ve token migration işlemlerinde birim fiyat 1 olmalıdır."
         )
+    if tx_type == "SMALL_ASSET_EXCHANGE" and unit_price != Decimal("1"):
+        raise PortfolioValidationError("Küçük varlık takasında birim fiyat 1 olmalıdır.")
 
     destination: PortfolioAccount | None = None
     if tx_type in {
         "BUY",
         "SELL",
         "SWAP",
+        "SMALL_ASSET_EXCHANGE",
         "OPENING_BALANCE",
         "REWARD",
         "ASSET_TRANSFER_IN",

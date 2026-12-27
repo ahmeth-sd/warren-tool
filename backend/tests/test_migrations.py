@@ -83,7 +83,7 @@ def test_full_schema_upgrade_and_downgrade(
             version = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert version == "0009_transfer_semantics"
+        assert version == "0010_small_asset_exchange"
 
     finally:
         engine.dispose()
@@ -370,7 +370,7 @@ def test_0006_investor_migration_round_trip_preserves_m8_data(
             count = connection.execute(
                 text("SELECT COUNT(*) FROM portfolio_transactions")
             ).scalar_one()
-        assert version == "0009_transfer_semantics"
+        assert version == "0010_small_asset_exchange"
         assert count == 1
     finally:
         engine.dispose()
@@ -444,7 +444,7 @@ def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
             profiles = connection.execute(
                 text("SELECT COUNT(*) FROM investor_profile_revisions")
             ).scalar_one()
-        assert version == "0009_transfer_semantics"
+        assert version == "0010_small_asset_exchange"
         assert accounts == 1
         assert profiles == 1
     finally:
@@ -479,7 +479,7 @@ def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
             symbols = connection.execute(text("SELECT symbol FROM instruments")).all()
-        assert version == "0009_transfer_semantics"
+        assert version == "0010_small_asset_exchange"
         assert symbols == [("AAPL",)]
     finally:
         engine.dispose()
@@ -978,5 +978,266 @@ def test_0009_constraints_and_downgrade_guard_for_transfer_semantics(
             ).scalar_one()
         assert version == "0009_transfer_semantics"
         assert count == 3
+    finally:
+        engine.dispose()
+
+
+def test_0010_round_trip_preserves_transactions_and_source_rows(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0009_transfer_semantics")
+    _seed_0007_ledger(url)
+    expected = _transaction_snapshot(url)
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO import_batches "
+                    "(id, broker, format_type, file_hash, file_name, file_size, status, "
+                    "total_rows, created_count, skipped_count, error_count, summary_json) "
+                    "VALUES (1, 'BINANCE', 'transaction_history', :hash, 'safe.csv', 10, "
+                    "'committed', 1, 1, 0, 0, '{}')"
+                ),
+                {"hash": "c" * 64},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO import_source_rows "
+                    "(id, batch_id, source_index, status, decision_codes, warnings, errors, "
+                    "action, transaction_id) "
+                    "VALUES (1, 1, 1, 'imported', '[]', '[]', '[]', 'imported', 1)"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "0010_small_asset_exchange")
+    assert _transaction_snapshot(url) == expected
+    engine = _create_engine(url)
+    try:
+        indexes = {index["name"] for index in inspect(engine).get_indexes("portfolio_transactions")}
+        source_indexes = {
+            index["name"] for index in inspect(engine).get_indexes("import_source_rows")
+        }
+        with engine.connect() as connection:
+            fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
+            source = connection.execute(
+                text(
+                    "SELECT batch_id, source_index, action, transaction_id "
+                    "FROM import_source_rows"
+                )
+            ).all()
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert {
+            "ix_portfolio_transactions_fingerprint",
+            "ix_portfolio_transactions_account_executed",
+            "ix_portfolio_transactions_executed_id",
+            "ix_portfolio_transactions_transfer_group",
+        }.issubset(indexes)
+        assert {
+            "ix_import_source_rows_batch_index",
+            "ix_import_source_rows_transaction_id",
+        }.issubset(source_indexes)
+        assert source == [(1, 1, "imported", 1)]
+        assert fk_check == []
+        assert version == "0010_small_asset_exchange"
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, "0009_transfer_semantics")
+    assert _transaction_snapshot(url) == expected
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            source = connection.execute(
+                text(
+                    "SELECT batch_id, source_index, action, transaction_id "
+                    "FROM import_source_rows"
+                )
+            ).all()
+        assert version == "0009_transfer_semantics"
+        assert source == [(1, 1, "imported", 1)]
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "0010_small_asset_exchange")
+    assert _transaction_snapshot(url) == expected
+
+
+def test_0010_small_asset_constraints_already_imported_and_downgrade_guards(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0010_small_asset_exchange")
+    _seed_0007_ledger(url)
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO instruments "
+                    "(id, symbol, exchange, currency, asset_type, name, timezone, is_active) "
+                    "VALUES (2, 'BNB', 'CRYPTO', 'USD', 'crypto', 'BNB', 'UTC', 1)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, secondary_instrument_id, "
+                    "secondary_quantity, total_value, valuation_method, fingerprint) "
+                    "VALUES (10, 1, 'SMALL_ASSET_EXCHANGE', '2026-06-10 10:00:00', "
+                    "100000000, 100000000, 0, 'USD', 1, 1, 2, 50000000, NULL, NULL, "
+                    "'fp-small-unknown')"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, secondary_instrument_id, "
+                    "secondary_quantity, total_value, valuation_method, fingerprint) "
+                    "VALUES (11, 1, 'SMALL_ASSET_EXCHANGE', '2026-06-11 10:00:00', "
+                    "100000000, 100000000, 0, 'USD', 1, 1, 2, 50000000, 12000000000, "
+                    "'manual_value', 'fp-small-known')"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO import_batches "
+                    "(id, broker, format_type, file_hash, file_name, file_size, status, "
+                    "total_rows, created_count, skipped_count, error_count, summary_json) "
+                    "VALUES (1, 'BINANCE', 'transaction_history', :hash, 'safe.csv', 10, "
+                    "'committed', 1, 0, 1, 0, '{}')"
+                ),
+                {"hash": "d" * 64},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO import_source_rows "
+                    "(id, batch_id, source_index, status, decision_codes, warnings, errors, "
+                    "action, transaction_id) "
+                    "VALUES (1, 1, 1, 'already_imported', '[]', '[]', '[]', "
+                    "'already_imported', NULL)"
+                )
+            )
+
+        invalid_sql = [
+            # unit_price must be exactly 1 (scaled 100000000)
+            "VALUES (20, 1, 'SMALL_ASSET_EXCHANGE', '2026-06-12 10:00:00', 100000000, "
+            "200000000, 0, 'USD', 1, 1, 2, 50000000, NULL, NULL, NULL, 'fp-bad-unit')",
+            # fee must be zero for Small Asset Exchange
+            "VALUES (21, 1, 'SMALL_ASSET_EXCHANGE', '2026-06-12 10:00:00', 100000000, "
+            "100000000, 100000000, 'USD', 1, 1, 2, 50000000, NULL, NULL, NULL, 'fp-bad-fee')",
+            # secondary asset/quantity required
+            "VALUES (22, 1, 'SMALL_ASSET_EXCHANGE', '2026-06-12 10:00:00', 100000000, "
+            "100000000, 0, 'USD', 1, 1, NULL, NULL, NULL, NULL, NULL, 'fp-bad-secondary')",
+            # transfer_group_id forbidden
+            "VALUES (23, 1, 'SMALL_ASSET_EXCHANGE', '2026-06-12 10:00:00', 100000000, "
+            "100000000, 0, 'USD', 1, 1, 2, 50000000, NULL, NULL, 'grp', 'fp-bad-group')",
+            # total_value requires valuation_method
+            "VALUES (24, 1, 'SMALL_ASSET_EXCHANGE', '2026-06-12 10:00:00', 100000000, "
+            "100000000, 0, 'USD', 1, 1, 2, 50000000, 100000000, NULL, NULL, 'fp-bad-val')",
+            # known value must be > 0
+            "VALUES (25, 1, 'SMALL_ASSET_EXCHANGE', '2026-06-12 10:00:00', 100000000, "
+            "100000000, 0, 'USD', 1, 1, 2, 50000000, 0, 'manual_value', NULL, 'fp-bad-zero')",
+            # zero_cost not allowed for Small Asset Exchange
+            "VALUES (26, 1, 'SMALL_ASSET_EXCHANGE', '2026-06-12 10:00:00', 100000000, "
+            "100000000, 0, 'USD', 1, 1, 2, 50000000, 0, 'zero_cost', NULL, 'fp-bad-method')",
+            # secondary must differ from primary
+            "VALUES (27, 1, 'SMALL_ASSET_EXCHANGE', '2026-06-12 10:00:00', 100000000, "
+            "100000000, 0, 'USD', 1, 1, 1, 50000000, NULL, NULL, NULL, 'fp-bad-same')",
+        ]
+        insert_prefix = (
+            "INSERT INTO portfolio_transactions "
+            "(id, account_id, transaction_type, executed_at, quantity, unit_price, fee, "
+            "currency, fx_rate, instrument_id, secondary_instrument_id, secondary_quantity, "
+            "total_value, valuation_method, transfer_group_id, fingerprint) "
+        )
+        for index, sql in enumerate(invalid_sql):
+            try:
+                with engine.begin() as connection:
+                    connection.execute(text(insert_prefix + sql))
+            except IntegrityError:
+                continue
+            raise AssertionError(f"0010 invalid case {index} was accepted: {sql}")
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO import_source_rows "
+                    "(id, batch_id, source_index, status, decision_codes, warnings, errors, "
+                    "action, transaction_id) "
+                    "VALUES (2, 1, 2, 'bogus', '[]', '[]', '[]', 'bogus', NULL)"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    with pytest.raises(RuntimeError, match="0010 downgrade reddedildi"):
+        command.downgrade(config, "0009_transfer_semantics")
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "DELETE FROM portfolio_transactions "
+                    "WHERE transaction_type = 'SMALL_ASSET_EXCHANGE'"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    with pytest.raises(RuntimeError, match="0010 downgrade reddedildi"):
+        command.downgrade(config, "0009_transfer_semantics")
+
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("DELETE FROM import_source_rows"))
+            connection.execute(text("DELETE FROM import_batches"))
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, "0009_transfer_semantics")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert version == "0009_transfer_semantics"
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, fingerprint) "
+                    "VALUES (30, 1, 'SMALL_ASSET_EXCHANGE', '2026-06-12 10:00:00', "
+                    "100000000, 100000000, 0, 'USD', 1, 1, 'fp-old-reject')"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "0010_small_asset_exchange")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
+        assert version == "0010_small_asset_exchange"
+        assert fk_check == []
     finally:
         engine.dispose()
