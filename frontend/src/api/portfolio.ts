@@ -748,6 +748,38 @@ export interface BinancePairingNote {
   note: string;
 }
 
+export interface BinancePreviewSummary {
+  total_rows?: number;
+  classified?: number;
+  operation_count?: number;
+  coin_count?: number;
+  needs_valuation?: number;
+  reward_valuation_required?: number;
+  small_asset_exchange_events?: number;
+  reward_events?: number;
+  internal_no_ledger?: number;
+  already_imported_source_rows?: number;
+  already_imported_transactions?: number;
+  strong_ref_rows?: number;
+  duplicate_candidate_rows?: number;
+  error?: number;
+  unsupported?: number;
+  pending_rows?: number;
+  total_pending_source_rows: number;
+  new_pending_source_rows: number;
+  partial_new_pending_source_rows: number;
+  already_pending_source_rows: number;
+  total_pending_events: number;
+  new_pending_event_count: number;
+  already_pending_event_count: number;
+  di_ds_pending_rows: number;
+  di_ds_candidate_rows: number;
+  di_ds_unresolved_rows: number;
+  di_ds_candidate_events: number;
+  di_ds_unresolved_events: number;
+  [key: string]: number | undefined;
+}
+
 export interface BinancePreview {
   broker: string;
   format_type: string;
@@ -775,6 +807,18 @@ export interface BinancePreview {
   };
   pending_summary?: {
     pending_rows?: number;
+    di_ds_pending_rows?: number;
+    di_ds_candidate_rows?: number;
+    di_ds_unresolved_rows?: number;
+    di_ds_candidate_events?: number;
+    di_ds_unresolved_events?: number;
+    total_pending_source_rows?: number;
+    new_pending_source_rows?: number;
+    partial_new_pending_source_rows?: number;
+    already_pending_source_rows?: number;
+    total_pending_events?: number;
+    new_pending_event_count?: number;
+    already_pending_event_count?: number;
     candidate_pending_rows?: number;
     unresolved_pending_rows?: number;
     candidate_pending_events?: number;
@@ -794,6 +838,13 @@ export interface BinancePreview {
     planned_import_rows?: number;
     opening_balance_planned?: number;
     opening_balance_pending?: number;
+    opening_balance_already_pending?: number;
+    opening_balance_total_pending?: number;
+    total_pending_source_rows?: number;
+    new_pending_source_rows?: number;
+    partial_new_pending_source_rows?: number;
+    already_pending_source_rows?: number;
+    total_pending_events?: number;
     by_status?: Record<string, number>;
     by_reason?: Record<string, number>;
     by_kind?: Record<string, number>;
@@ -818,7 +869,7 @@ export interface BinancePreview {
   };
   reward_valuation_groups?: BinanceRewardValuationGroup[];
   valuation_requirements?: BinanceValuationRequirement[];
-  summary: Record<string, number>;
+  summary: BinancePreviewSummary;
   classification_counts: Record<string, number>;
   status_counts: Record<string, number>;
   operation_counts: BinanceOperationCount[];

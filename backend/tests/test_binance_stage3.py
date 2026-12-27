@@ -1635,6 +1635,18 @@ def test_pending_exact_overlap_prevents_duplicate_pending_audit_and_candidate(
     assert body2["binance"]["pending_summary"]["already_pending_events"] == 1
     assert body2["binance"]["pending_summary"]["new_pending_events"] == 0
     assert body2["binance"]["pending_items"] == []
+    repeat_pending = body2["binance"]["pending_summary"]
+    repeat_summary = body2["binance"]["summary"]
+    assert repeat_summary["pending_rows"] == 0
+    assert repeat_pending["di_ds_pending_rows"] == 3
+    assert repeat_pending["di_ds_candidate_events"] == 1
+    assert repeat_pending["new_pending_source_rows"] == 0
+    assert repeat_pending["partial_new_pending_source_rows"] == 0
+    assert repeat_pending["already_pending_source_rows"] == 3
+    assert repeat_pending["total_pending_source_rows"] == 3
+    assert repeat_pending["new_pending_event_count"] == 0
+    assert repeat_pending["already_pending_event_count"] == 1
+    assert repeat_pending["total_pending_events"] == 1
     second = commit_csv(client, second_content, base_payload(body2, account["id"]))
     assert second.status_code == 200, second.text
     result = second.json()
@@ -1708,6 +1720,21 @@ def test_pending_partial_overlap_becomes_pending_audit_without_blocking(
     assert "event_overlap_decision_required" in pending_event["decision_codes"]
     assert pending_event["overlap_matched_rows"] == [1, 2]
     assert b["pending_summary"]["partial_pending_events"] == 1
+    partial_pending = b["pending_summary"]
+    assert partial_pending["new_pending_source_rows"] == 1
+    assert partial_pending["partial_new_pending_source_rows"] == 1
+    assert partial_pending["already_pending_source_rows"] == 2
+    assert partial_pending["total_pending_source_rows"] == 3
+    assert partial_pending["new_pending_event_count"] == 1
+    assert partial_pending["already_pending_event_count"] == 0
+    assert partial_pending["total_pending_events"] == 1
+    assert partial_pending["di_ds_pending_rows"] == 3
+    assert partial_pending["di_ds_candidate_events"] == 0
+    assert partial_pending["di_ds_unresolved_events"] == 1
+    assert partial_pending["di_ds_unresolved_rows"] == 3
+    assert b["summary"]["total_pending_source_rows"] == 3
+    assert b["auto_pending_summary"]["total_pending_source_rows"] == 3
+    assert b["auto_pending_summary"]["partial_new_pending_source_rows"] == 1
     assert any(
         item["decision_code"] == "event_overlap_decision_required" for item in b["decision_items"]
     )
@@ -2306,6 +2333,16 @@ def test_non_di_pending_overlap_is_not_duplicated_across_files(
     assert reward_events[1]["auto_action"] == "pending"
     assert b["auto_pending_summary"]["pending_events"] == 1
     assert b["auto_pending_summary"]["pending_rows"] == 1
+    non_di_pending = b["pending_summary"]
+    assert non_di_pending["di_ds_pending_rows"] == 0
+    assert non_di_pending["new_pending_source_rows"] == 1
+    assert non_di_pending["partial_new_pending_source_rows"] == 0
+    assert non_di_pending["already_pending_source_rows"] == 1
+    assert non_di_pending["total_pending_source_rows"] == 2
+    assert non_di_pending["new_pending_event_count"] == 1
+    assert non_di_pending["already_pending_event_count"] == 1
+    assert non_di_pending["total_pending_events"] == 2
+    assert b["summary"]["pending_rows"] == 0
     second = commit_csv(client, second_content, base_payload(body2, account["id"]))
     assert second.status_code == 200, second.text
     result = second.json()
@@ -2326,6 +2363,62 @@ def test_non_di_pending_overlap_is_not_duplicated_across_files(
             )
         )
         assert match is not None and match.source_rows == [2]
+
+
+def test_pending_totals_mix_new_and_previously_pending_without_double_count(
+    ctx: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, factory = ctx
+    account = make_account(client)
+    old_reward = ["2024-01-01 00:00:00", "Spot", "Cash Voucher", "USDT", "1", ""]
+    new_reward = ["2024-01-02 00:00:00", "Spot", "Cash Voucher", "USDT", "2", ""]
+    first_content = make_csv([*_bnb_candidate_rows(), old_reward])
+    body1 = get_preview(client, first_content)
+    b1 = body1["binance"]
+    assert b1["summary"]["pending_rows"] == 3
+    assert b1["pending_summary"]["di_ds_pending_rows"] == 3
+    assert b1["pending_summary"]["di_ds_candidate_events"] == 1
+    assert b1["pending_summary"]["new_pending_source_rows"] == 4
+    assert b1["pending_summary"]["already_pending_source_rows"] == 0
+    assert b1["pending_summary"]["total_pending_source_rows"] == 4
+    assert b1["pending_summary"]["new_pending_event_count"] == 2
+    assert b1["pending_summary"]["already_pending_event_count"] == 0
+    assert b1["pending_summary"]["total_pending_events"] == 2
+    first = commit_csv(client, first_content, base_payload(body1, account["id"]))
+    assert first.status_code == 200, first.text
+    assert first.json()["pending_count"] == 4
+
+    second_content = make_csv([*_bnb_candidate_rows(), old_reward, new_reward])
+    body2 = get_preview(client, second_content)
+    b2 = body2["binance"]
+    p2 = b2["pending_summary"]
+    assert b2["summary"]["pending_rows"] == 0
+    assert p2["di_ds_pending_rows"] == 3
+    assert p2["di_ds_candidate_events"] == 1
+    assert p2["new_pending_source_rows"] == 1
+    assert p2["partial_new_pending_source_rows"] == 0
+    assert p2["already_pending_source_rows"] == 4
+    assert p2["total_pending_source_rows"] == 5
+    assert p2["new_pending_event_count"] == 1
+    assert p2["already_pending_event_count"] == 2
+    assert p2["total_pending_events"] == 3
+    second = commit_csv(client, second_content, base_payload(body2, account["id"]))
+    assert second.status_code == 200, second.text
+    assert second.json()["pending_count"] == 1
+    assert second.json()["candidate_matches_count"] == 1
+
+    body3 = get_preview(client, second_content)
+    b3 = body3["binance"]
+    p3 = b3["pending_summary"]
+    assert b3["summary"]["pending_rows"] == 0
+    assert p3["new_pending_source_rows"] == 0
+    assert p3["already_pending_source_rows"] == 5
+    assert p3["total_pending_source_rows"] == 5
+    assert p3["new_pending_event_count"] == 0
+    assert p3["already_pending_event_count"] == 3
+    assert p3["total_pending_events"] == 3
+    assert p3["di_ds_pending_rows"] == 3
+    assert p3["partial_new_pending_source_rows"] == 0
 
 
 def test_verified_external_transfer_overlap_remark_duplicate_and_row_order(

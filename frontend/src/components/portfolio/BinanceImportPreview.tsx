@@ -54,7 +54,6 @@ export function BinanceImportPreview({
   }
 
   const summary = data.summary;
-  const pendingSummary = data.pending_summary ?? {};
   const pendingItems = data.pending_items ?? [];
   const autoPending = data.auto_pending_summary ?? {};
   const openingBalances = data.opening_balances ?? [];
@@ -114,19 +113,31 @@ export function BinanceImportPreview({
             0}
         </span>
         <span className="rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
-          Toplam pending: {summary.pending_rows ?? autoPending.pending_rows ?? 0} satır
-        </span>
-        <span className="rounded-full bg-indigo-100 px-3 py-1 font-medium text-indigo-800">
-          DI/DS pending audit: {pendingSummary.pending_rows ?? 0} satır
-        </span>
-        <span className="rounded-full bg-indigo-50 px-3 py-1 font-medium text-indigo-700">
-          DI/DS aday çevrim: {pendingSummary.candidate_pending_events ?? 0} olay
-        </span>
-        <span className="rounded-full bg-amber-100 px-3 py-1 font-medium text-amber-800">
-          DI/DS belirsiz: {pendingSummary.unresolved_pending_events ?? 0} olay
+          Toplam pending: {summary.total_pending_source_rows} satır ·{" "}
+          {summary.total_pending_events} olay
         </span>
         <span className="rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
-          Otomatik pending (DI/DS dahil): {autoPending.pending_events ?? 0} olay ·{" "}
+          Yeni pending: {summary.new_pending_source_rows} satır ·{" "}
+          {summary.new_pending_event_count} olay
+        </span>
+        <span className="rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
+          Kısmi çakışma yeni pending: {summary.partial_new_pending_source_rows} satır
+        </span>
+        <span className="rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
+          Önceden pending: {summary.already_pending_source_rows} satır ·{" "}
+          {summary.already_pending_event_count} olay
+        </span>
+        <span className="rounded-full bg-indigo-100 px-3 py-1 font-medium text-indigo-800">
+          DI/DS pending audit: {summary.di_ds_pending_rows} satır
+        </span>
+        <span className="rounded-full bg-indigo-50 px-3 py-1 font-medium text-indigo-700">
+          DI/DS aday çevrim: {summary.di_ds_candidate_events} olay
+        </span>
+        <span className="rounded-full bg-amber-100 px-3 py-1 font-medium text-amber-800">
+          DI/DS belirsiz: {summary.di_ds_unresolved_events} olay
+        </span>
+        <span className="rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
+          Otomatik pending (yeni): {autoPending.pending_events ?? 0} olay ·{" "}
           {autoPending.pending_rows ?? 0} satır
         </span>
         <span className="rounded-full bg-emerald-50 px-3 py-1 font-medium text-emerald-700">

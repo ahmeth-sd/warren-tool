@@ -666,6 +666,30 @@ def test_real_binance_preview(
     assert body["binance"]["summary"]["candidate_pending_events"] == 30
     assert body["binance"]["summary"]["unresolved_pending_events"] == 3
     assert body["binance"]["summary"]["pending_rows"] == 96
+    binance_summary = body["binance"]["summary"]
+    auto_pending = body["binance"]["auto_pending_summary"]
+    pending_summary = body["binance"]["pending_summary"]
+    assert binance_summary["di_ds_pending_rows"] == 96
+    assert binance_summary["di_ds_candidate_events"] == 30
+    assert binance_summary["di_ds_unresolved_events"] == 3
+    assert binance_summary["new_pending_source_rows"] == auto_pending["pending_rows"] == 5009
+    assert binance_summary["already_pending_source_rows"] == 0
+    assert binance_summary["partial_new_pending_source_rows"] == 0
+    assert (
+        binance_summary["total_pending_source_rows"]
+        == binance_summary["new_pending_source_rows"]
+        + binance_summary["already_pending_source_rows"]
+    )
+    assert binance_summary["total_pending_events"] == (
+        auto_pending["pending_events"] + auto_pending["opening_balance_pending"]
+    )
+    assert binance_summary["new_pending_event_count"] == binance_summary["total_pending_events"]
+    assert binance_summary["already_pending_event_count"] == 0
+    assert pending_summary["total_pending_source_rows"] == 5009
+    assert pending_summary["new_pending_source_rows"] == 5009
+    assert pending_summary["partial_new_pending_source_rows"] == 0
+    assert pending_summary["already_pending_source_rows"] == 0
+    assert pending_summary["total_pending_events"] == binance_summary["total_pending_events"]
     assert body["binance"]["pending_summary"]["candidate_status"] == (
         "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION"
     )

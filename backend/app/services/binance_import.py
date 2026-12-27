@@ -2971,11 +2971,16 @@ def build_binance_plan(
         previous_external_transfer_signatures=previous_external_transfer_signatures,
         previous_external_transfer_transactions=previous_external_transfer_transactions,
     )
-    opening_balances = [
-        opening
-        for opening in opening_balances
-        if opening.get("candidate_key") not in previous_pending_candidate_keys
-    ]
+    normalized_opening_balances: list[dict] = []
+    for opening in opening_balances:
+        if opening.get("candidate_key") in previous_pending_candidate_keys:
+            already_pending_opening = dict(opening)
+            already_pending_opening["action"] = "already_pending"
+            already_pending_opening["overlap_status"] = "already_pending"
+            normalized_opening_balances.append(already_pending_opening)
+        else:
+            normalized_opening_balances.append(opening)
+    opening_balances = normalized_opening_balances
     pairing_notes = [
         *small_asset_pairing_notes,
         *swap_pairing_notes,
@@ -3151,6 +3156,64 @@ def build_binance_plan(
     pending_action_events = [
         event for event in events if event.get("auto_action") == "pending"
     ]
+    already_pending_events_represented = [
+        event for event in events if event.get("auto_action") == "already_pending"
+    ]
+    opening_new_pending = [
+        opening for opening in opening_balances if opening.get("action") == "pending"
+    ]
+    opening_already_pending = [
+        opening for opening in opening_balances if opening.get("action") == "already_pending"
+    ]
+    opening_pending_represented = [*opening_new_pending, *opening_already_pending]
+
+    new_pending_source_rows = sum(
+        len(_pending_rows_for(event)) for event in pending_action_events
+    )
+    partial_new_pending_source_rows = sum(
+        len(_pending_rows_for(event))
+        for event in pending_action_events
+        if event.get("overlap_status") == "partial"
+    )
+    already_pending_source_rows = sum(
+        1 for row in rows if row.previous_overlap_kind == "pending"
+    )
+    total_pending_source_rows = new_pending_source_rows + already_pending_source_rows
+    total_pending_events = (
+        len(pending_action_events)
+        + len(already_pending_events_represented)
+        + len(opening_pending_represented)
+    )
+    new_pending_event_count = len(pending_action_events) + len(opening_new_pending)
+    already_pending_event_count = (
+        len(already_pending_events_represented) + len(opening_already_pending)
+    )
+
+    di_events_represented = [
+        event
+        for event in pending_events
+        if event.get("auto_action") in {"pending", "already_pending"}
+    ]
+    di_candidate_events_represented = [
+        event
+        for event in di_events_represented
+        if event.get("pending_kind") == "candidate_cycle"
+    ]
+    di_unresolved_events_represented = [
+        event
+        for event in di_events_represented
+        if event.get("pending_kind") != "candidate_cycle"
+    ]
+    di_ds_pending_rows = sum(
+        len(event.get("source_rows", [])) for event in di_events_represented
+    )
+    di_ds_candidate_rows = sum(
+        len(event.get("source_rows", [])) for event in di_candidate_events_represented
+    )
+    di_ds_unresolved_rows = sum(
+        len(event.get("source_rows", [])) for event in di_unresolved_events_represented
+    )
+
     candidate_pending_events = [
         e
         for e in pending_action_events
@@ -3163,11 +3226,24 @@ def build_binance_plan(
         if e["kind"] == "DUAL_INVESTMENT_PENDING"
         and e.get("pending_status") == PENDING_UNRESOLVED_STATUS
     ]
+    # Legacy fields keep their historical new-DI/DS-only meaning.
     pending_row_count = sum(1 for row in rows if row.status in _PENDING_STATUSES)
     candidate_pending_rows = sum(len(_pending_rows_for(e)) for e in candidate_pending_events)
     unresolved_pending_rows = sum(len(_pending_rows_for(e)) for e in unresolved_pending_events)
     pending_summary = {
         "pending_rows": pending_row_count,
+        "di_ds_pending_rows": di_ds_pending_rows,
+        "di_ds_candidate_rows": di_ds_candidate_rows,
+        "di_ds_unresolved_rows": di_ds_unresolved_rows,
+        "di_ds_candidate_events": len(di_candidate_events_represented),
+        "di_ds_unresolved_events": len(di_unresolved_events_represented),
+        "total_pending_source_rows": total_pending_source_rows,
+        "new_pending_source_rows": new_pending_source_rows,
+        "partial_new_pending_source_rows": partial_new_pending_source_rows,
+        "already_pending_source_rows": already_pending_source_rows,
+        "total_pending_events": total_pending_events,
+        "new_pending_event_count": new_pending_event_count,
+        "already_pending_event_count": already_pending_event_count,
         "candidate_pending_rows": candidate_pending_rows,
         "unresolved_pending_rows": unresolved_pending_rows,
         "candidate_pending_events": len(candidate_pending_events),
@@ -3255,6 +3331,13 @@ def build_binance_plan(
         "opening_balance_pending": sum(
             1 for item in opening_balances if item.get("action") == "pending"
         ),
+        "opening_balance_already_pending": len(opening_already_pending),
+        "opening_balance_total_pending": len(opening_pending_represented),
+        "total_pending_source_rows": total_pending_source_rows,
+        "new_pending_source_rows": new_pending_source_rows,
+        "partial_new_pending_source_rows": partial_new_pending_source_rows,
+        "already_pending_source_rows": already_pending_source_rows,
+        "total_pending_events": total_pending_events,
         "by_status": dict(
             sorted(
                 Counter(
@@ -3328,9 +3411,9 @@ def build_binance_plan(
         "sayılmadı.",
         "Belirsiz Convert, token migration, Thirdparty Wallet Transfer ve eksik değerli "
         "ödüller kullanıcıya sorulmadan pending audit'te tutulur; güvenli işlemler aktarılır.",
-        f"DI/Dual Savings satırları ({pending_row_count}) pending audit olarak tutuluyor: "
-        f"{len(candidate_pending_events)} aday çevrim ({PENDING_CANDIDATE_STATUS}), "
-        f"{len(unresolved_pending_events)} belirsiz grup ({PENDING_UNRESOLVED_STATUS}); "
+        f"DI/Dual Savings satırları ({di_ds_pending_rows}) pending audit olarak tutuluyor: "
+        f"{len(di_candidate_events_represented)} aday çevrim ({PENDING_CANDIDATE_STATUS}), "
+        f"{len(di_unresolved_events_represented)} belirsiz grup ({PENDING_UNRESOLVED_STATUS}); "
         "principal transferi, yield geliri veya opening balance üretilmedi.",
         "Small Assets Exchange ayrı SMALL_ASSET_EXCHANGE türüdür; token migration veya "
         "sıradan SWAP olarak etiketlenmez.",
@@ -3341,9 +3424,6 @@ def build_binance_plan(
     exact_overlap_rows = sum(1 for row in rows if row.overlap_status == "exact")
     already_imported_source_rows = sum(
         1 for row in rows if row.previous_overlap_kind == "imported"
-    )
-    already_pending_source_rows = sum(
-        1 for row in rows if row.previous_overlap_kind == "pending"
     )
     already_imported_events = sum(
         1 for event in events if event.get("overlap_status") == "already_imported"
@@ -3414,10 +3494,21 @@ def build_binance_plan(
             and event.get("valuation_status") == "unknown"
         ),
         "already_imported_source_rows": already_imported_source_rows,
-        "already_pending_source_rows": already_pending_source_rows,
         "already_imported_transactions": len(matched_imported_transaction_ids),
         "partial_overlap_events": partial_overlap_events,
         "pending_rows": pending_row_count,
+        "di_ds_pending_rows": di_ds_pending_rows,
+        "di_ds_candidate_rows": di_ds_candidate_rows,
+        "di_ds_unresolved_rows": di_ds_unresolved_rows,
+        "di_ds_candidate_events": len(di_candidate_events_represented),
+        "di_ds_unresolved_events": len(di_unresolved_events_represented),
+        "total_pending_source_rows": total_pending_source_rows,
+        "new_pending_source_rows": new_pending_source_rows,
+        "partial_new_pending_source_rows": partial_new_pending_source_rows,
+        "already_pending_source_rows": already_pending_source_rows,
+        "total_pending_events": total_pending_events,
+        "new_pending_event_count": new_pending_event_count,
+        "already_pending_event_count": already_pending_event_count,
         "candidate_pending_rows": candidate_pending_rows,
         "unresolved_pending_rows": unresolved_pending_rows,
         "candidate_pending_events": len(candidate_pending_events),
@@ -3466,10 +3557,21 @@ def build_binance_plan(
         "unsupported": unsupported_count,
         "duplicate_possible": binance_summary["duplicate_candidate_rows"],
         "already_imported_source_rows": already_imported_source_rows,
-        "already_pending_source_rows": already_pending_source_rows,
         "already_imported_transactions": len(matched_imported_transaction_ids),
         "partial_overlap_events": partial_overlap_events,
         "pending_rows": pending_row_count,
+        "di_ds_pending_rows": di_ds_pending_rows,
+        "di_ds_candidate_rows": di_ds_candidate_rows,
+        "di_ds_unresolved_rows": di_ds_unresolved_rows,
+        "di_ds_candidate_events": len(di_candidate_events_represented),
+        "di_ds_unresolved_events": len(di_unresolved_events_represented),
+        "total_pending_source_rows": total_pending_source_rows,
+        "new_pending_source_rows": new_pending_source_rows,
+        "partial_new_pending_source_rows": partial_new_pending_source_rows,
+        "already_pending_source_rows": already_pending_source_rows,
+        "total_pending_events": total_pending_events,
+        "new_pending_event_count": new_pending_event_count,
+        "already_pending_event_count": already_pending_event_count,
         "candidate_pending_events": len(candidate_pending_events),
         "unresolved_pending_events": len(unresolved_pending_events),
         "auto_pending_events": auto_pending_summary["pending_events"],

@@ -134,7 +134,10 @@ def collect_context(
             select(ImportSourceRow.source_event_candidate_key).where(
                 ImportSourceRow.batch_id.in_(batch_ids),
                 ImportSourceRow.source_event_candidate_key.is_not(None),
-                ImportSourceRow.action != "pending",
+                # already_pending references are audited as already_imported in
+                # follow-up batches; they must not hide the original pending row
+                # from re-preview counters.
+                ImportSourceRow.action.not_in(("pending", "already_imported")),
             )
         ).all()
         previous_keys = {str(key) for key in keys if key}

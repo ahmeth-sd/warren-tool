@@ -204,11 +204,18 @@ const binancePreviewData: ImportPreview = {
     commit_blocked_reasons: [],
     auto_pending_summary: {
       pending_events: 2,
-      pending_rows: 3,
+      pending_rows: 4,
       planned_import_events: 1,
       planned_import_rows: 1,
-      opening_balance_planned: 1,
-      opening_balance_pending: 0,
+      opening_balance_planned: 0,
+      opening_balance_pending: 1,
+      opening_balance_already_pending: 0,
+      opening_balance_total_pending: 1,
+      total_pending_source_rows: 7,
+      new_pending_source_rows: 4,
+      partial_new_pending_source_rows: 1,
+      already_pending_source_rows: 3,
+      total_pending_events: 4,
       by_status: {
         CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION: 1,
         PENDING_CONVERT_PAIRING: 1,
@@ -242,11 +249,26 @@ const binancePreviewData: ImportPreview = {
       partial_overlap_events: 0,
     },
     pending_summary: {
-      pending_rows: 1,
-      candidate_pending_rows: 1,
+      pending_rows: 3,
+      di_ds_pending_rows: 3,
+      di_ds_candidate_rows: 3,
+      di_ds_unresolved_rows: 0,
+      di_ds_candidate_events: 1,
+      di_ds_unresolved_events: 0,
+      total_pending_source_rows: 7,
+      new_pending_source_rows: 4,
+      partial_new_pending_source_rows: 1,
+      already_pending_source_rows: 3,
+      total_pending_events: 4,
+      new_pending_event_count: 3,
+      already_pending_event_count: 1,
+      candidate_pending_rows: 3,
       unresolved_pending_rows: 0,
       candidate_pending_events: 1,
       unresolved_pending_events: 0,
+      already_pending_events: 0,
+      partial_pending_events: 0,
+      new_pending_events: 1,
       candidate_status: "CANDIDATE_PENDING_MODEL_AND_MAPPING_DECISION",
       unresolved_status: "UNRESOLVED_DECISION",
       ledger_effect: "PENDING_REVIEW",
@@ -303,6 +325,19 @@ const binancePreviewData: ImportPreview = {
       strong_ref_rows: 0,
       already_imported_source_rows: 3,
       already_imported_transactions: 1,
+      pending_rows: 3,
+      di_ds_pending_rows: 3,
+      di_ds_candidate_rows: 3,
+      di_ds_unresolved_rows: 0,
+      di_ds_candidate_events: 1,
+      di_ds_unresolved_events: 0,
+      total_pending_source_rows: 7,
+      new_pending_source_rows: 4,
+      partial_new_pending_source_rows: 1,
+      already_pending_source_rows: 3,
+      total_pending_events: 4,
+      new_pending_event_count: 3,
+      already_pending_event_count: 1,
     },
     classification_counts: { REWARD: 1, SWAP: 1 },
     status_counts: { classified: 1, needs_user_decision: 1 },
@@ -488,11 +523,17 @@ describe("ImportPanel", () => {
     expect(screen.getByText(/PENDING_CONVERT_PAIRING: 1/)).toBeInTheDocument();
     expect(screen.getByText(/Already imported source-row: 3/)).toBeInTheDocument();
     expect(screen.getByText(/Already imported transaction: 1/)).toBeInTheDocument();
-    expect(screen.getByText(/Toplam pending: 3 satır/)).toBeInTheDocument();
-    expect(screen.getByText(/DI\/DS pending audit: 1 satır/)).toBeInTheDocument();
+    expect(binancePreviewData.binance?.summary.pending_rows).toBe(3);
+    expect(screen.getByText(/Toplam pending: 7 satır · 4 olay/)).toBeInTheDocument();
+    expect(screen.getByText(/Yeni pending: 4 satır · 3 olay/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Kısmi çakışma yeni pending: 1 satır/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Önceden pending: 3 satır · 1 olay/)).toBeInTheDocument();
+    expect(screen.getByText(/DI\/DS pending audit: 3 satır/)).toBeInTheDocument();
     expect(screen.getByText(/DI\/DS aday çevrim: 1 olay/)).toBeInTheDocument();
     expect(screen.getByText(/DI\/DS belirsiz: 0 olay/)).toBeInTheDocument();
-    expect(screen.getByText(/Otomatik pending \(DI\/DS dahil\): 2 olay/)).toBeInTheDocument();
+    expect(screen.getByText(/Otomatik pending \(yeni\): 2 olay · 4 satır/)).toBeInTheDocument();
     expect(screen.getByTestId("binance-opening-balances")).toBeInTheDocument();
     expect(
       screen.getAllByText(/opening_quantity_uncertain_due_pending_events/).length,

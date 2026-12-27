@@ -85,7 +85,7 @@ def test_full_schema_upgrade_and_downgrade(
             version = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert version == "0013_fee_audit_instrument_ids"
+        assert version == "0014_restrict_peg_assumption"
 
     finally:
         engine.dispose()
@@ -372,7 +372,7 @@ def test_0006_investor_migration_round_trip_preserves_m8_data(
             count = connection.execute(
                 text("SELECT COUNT(*) FROM portfolio_transactions")
             ).scalar_one()
-        assert version == "0013_fee_audit_instrument_ids"
+        assert version == "0014_restrict_peg_assumption"
         assert count == 1
     finally:
         engine.dispose()
@@ -446,7 +446,7 @@ def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
             profiles = connection.execute(
                 text("SELECT COUNT(*) FROM investor_profile_revisions")
             ).scalar_one()
-        assert version == "0013_fee_audit_instrument_ids"
+        assert version == "0014_restrict_peg_assumption"
         assert accounts == 1
         assert profiles == 1
     finally:
@@ -481,7 +481,7 @@ def test_0007_portfolio_review_migration_round_trip_preserves_existing_data(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
             symbols = connection.execute(text("SELECT symbol FROM instruments")).all()
-        assert version == "0013_fee_audit_instrument_ids"
+        assert version == "0014_restrict_peg_assumption"
         assert symbols == [("AAPL",)]
     finally:
         engine.dispose()
@@ -1596,3 +1596,174 @@ def test_0012_backfills_peg_assumption_fee_audit_and_guards_downgrade(
         assert "instrument_id" not in audits[0]
     finally:
         engine.dispose()
+
+
+def test_0014_clears_only_non_canonical_peg_and_preserves_audits(
+    alembic_config: tuple[Config, str],
+) -> None:
+    config, url = alembic_config
+    command.upgrade(config, "0011_pending_audit_candidates")
+    engine = _create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_accounts "
+                    "(id, name, broker, currency, account_type, is_active) "
+                    "VALUES (1, 'Binance USD', 'Binance', 'USD', 'crypto', 1)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO instruments "
+                    "(id, symbol, exchange, currency, asset_type, name, timezone, is_active) "
+                    "VALUES (2, 'USDT', 'CRYPTO', 'USD', 'crypto', 'USDT', 'UTC', 1), "
+                    "(3, 'TWT', 'CRYPTO', 'USD', 'crypto', 'TWT', 'UTC', 1), "
+                    "(4, 'ETH', 'CRYPTO', 'USD', 'crypto', 'ETH', 'UTC', 1), "
+                    "(5, 'USDT', 'NASDAQ', 'USD', 'equity', 'USDT Equity', "
+                    "'America/New_York', 1), "
+                    "(6, 'USDT', 'BINANCE', 'USD', 'crypto', 'USDT Other Exchange', "
+                    "'UTC', 1)"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO portfolio_transactions "
+                    "(id, account_id, transaction_type, executed_at, quantity, unit_price, "
+                    "fee, currency, fx_rate, instrument_id, secondary_instrument_id, "
+                    "secondary_quantity, fingerprint) "
+                    "VALUES (1, 1, 'BUY', '2022-04-14 19:24:06', 999000000, 106116116, "
+                    "0, 'USD', 1, 3, 2, 1060100000, 'fp-canonical-buy'), "
+                    "(2, 1, 'BUY', '2022-04-15 19:24:06', 100000000, 100000000, "
+                    "0, 'USD', 1, 3, 4, 100000000, 'fp-non-usdt'), "
+                    "(3, 1, 'BUY', '2022-04-16 19:24:06', 100000000, 100000000, "
+                    "0, 'USD', 1, 3, 5, 100000000, 'fp-non-crypto-usdt'), "
+                    "(4, 1, 'SELL', '2022-04-17 19:24:06', 100000000, 100000000, "
+                    "0, 'USD', 1, 3, 6, 100000000, 'fp-other-exchange-usdt'), "
+                    "(5, 1, 'SELL', '2022-04-18 19:24:06', 100000000, 100000000, "
+                    "0, 'USD', 1, 3, 2, 100000000, 'fp-canonical-sell')"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO import_batches "
+                    "(id, broker, format_type, file_hash, file_name, file_size, status, "
+                    "total_rows, created_count, skipped_count, error_count, pending_count, "
+                    "summary_json) "
+                    "VALUES (1, 'BINANCE', 'transaction_history', '"
+                    + "a" * 64
+                    + "', 'b.csv', 10, 'partial', 1, 1, 0, 0, 0, '{}')"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO import_source_rows "
+                    "(batch_id, source_index, operation, coin, change_text, classification, "
+                    "status, decision_codes, warnings, errors, action, transaction_id) "
+                    "VALUES (1, 1, 'Transaction Fee', 'TWT', '-0.01', 'TRADE_FEE', "
+                    "'imported', '[]', '[]', '[]', 'imported', 1)"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "0013_fee_audit_instrument_ids")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            methods = dict(
+                connection.execute(
+                    text(
+                        "SELECT id, settlement_conversion_method "
+                        "FROM portfolio_transactions ORDER BY id"
+                    )
+                ).all()
+            )
+            raw_audit = connection.execute(
+                text("SELECT fee_audit_json FROM portfolio_transactions WHERE id = 1")
+            ).scalar_one()
+        assert methods == {
+            1: "PEG_ASSUMPTION",
+            2: None,
+            3: "PEG_ASSUMPTION",
+            4: "PEG_ASSUMPTION",
+            5: "PEG_ASSUMPTION",
+        }
+        audit_before = json.loads(raw_audit) if isinstance(raw_audit, str) else raw_audit
+        assert audit_before[0]["instrument_id"] == 3
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "0014_restrict_peg_assumption")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            methods = dict(
+                connection.execute(
+                    text(
+                        "SELECT id, settlement_conversion_method "
+                        "FROM portfolio_transactions ORDER BY id"
+                    )
+                ).all()
+            )
+            raw_audit = connection.execute(
+                text("SELECT fee_audit_json FROM portfolio_transactions WHERE id = 1")
+            ).scalar_one()
+            fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
+            integrity = connection.execute(text("PRAGMA integrity_check")).scalar_one()
+        assert methods == {
+            1: "PEG_ASSUMPTION",
+            2: None,
+            3: None,
+            4: None,
+            5: "PEG_ASSUMPTION",
+        }
+        audit_after = json.loads(raw_audit) if isinstance(raw_audit, str) else raw_audit
+        assert audit_after == audit_before
+        assert audit_after[0]["instrument_id"] == 3
+        assert audit_after[0]["symbol"] == "TWT"
+        assert audit_after[0]["quantity"] == "0.01"
+        assert audit_after[0]["treatment"] == "netted_base"
+        assert fk_check == []
+        assert integrity == "ok"
+    finally:
+        engine.dispose()
+
+    # 0014 data correction is intentionally not reversible to invalid PEG rows.
+    command.downgrade(config, "0013_fee_audit_instrument_ids")
+    engine = _create_engine(url)
+    try:
+        with engine.connect() as connection:
+            version = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            methods = dict(
+                connection.execute(
+                    text(
+                        "SELECT id, settlement_conversion_method "
+                        "FROM portfolio_transactions ORDER BY id"
+                    )
+                ).all()
+            )
+            raw_audit = connection.execute(
+                text("SELECT fee_audit_json FROM portfolio_transactions WHERE id = 1")
+            ).scalar_one()
+            fk_check = connection.execute(text("PRAGMA foreign_key_check")).all()
+        assert version == "0013_fee_audit_instrument_ids"
+        assert methods == {
+            1: "PEG_ASSUMPTION",
+            2: None,
+            3: None,
+            4: None,
+            5: "PEG_ASSUMPTION",
+        }
+        audit_after_downgrade = (
+            json.loads(raw_audit) if isinstance(raw_audit, str) else raw_audit
+        )
+        assert audit_after_downgrade[0]["instrument_id"] == 3
+        assert fk_check == []
+    finally:
+        engine.dispose()
+
+    with pytest.raises(RuntimeError, match="0012 downgrade reddedildi"):
+        command.downgrade(config, "0011_pending_audit_candidates")
